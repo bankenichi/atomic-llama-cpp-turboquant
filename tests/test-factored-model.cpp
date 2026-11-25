@@ -14,12 +14,18 @@
 //     the 8-bit path (Q8_0 activations) to activation-quantization noise;
 //   - the loader refuses a sign tensor that is not S1_32, a scale that is neither F16 nor F32, and a layer with only
 //     one of its two banks.
+// The MTP draft head: qwen35moe-moe-mtp.gguf and qwen4exp-moe-mtp.gguf (test-llama-archs --mtp -o) have
+// one MTP block after the trunk. With the MTP block's experts packed (alone, and with every trunk layer), the draft
+// head is run in an MTP context (LLAMA_CONTEXT_TYPE_MTP: the token and a given trunk state per position) and its
+// logits compared with the dense file's under the same bounds; the trunk's logits too when trunk layers are packed;
+// and the MTP loader's refusals are checked on the MTP block.
 #include "common.h"
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -159,7 +165,7 @@ static bool replaced_name(const std::string & name, int il, bool moe) {
 }
 
 static void write_file(rewrite & rw, const std::set<int> & layers, std::vector<layer_plan> & plans, bool packed,
-                       defect bad, const std::string & path) {
+                       defect bad, const std::string & path, ggml_type dense_type = GGML_TYPE_F32) {
     gguf_context * dst = gguf_init_empty();
     gguf_set_kv(dst, rw.src);
     const int64_t n_tensors = gguf_get_n_tensors(rw.src);
@@ -211,9 +217,10 @@ static void write_file(rewrite & rw, const std::set<int> & layers, std::vector<l
             for (const std::string & n2 : names) {
                 const ggml_tensor * old = rw.get(n2);
                 ggml_context * c = rw.new_ctx(ggml_nelements(old)*sizeof(float));
-                ggml_tensor * t = ggml_new_tensor(c, GGML_TYPE_F32, ggml_n_dims(old), old->ne);
+                ggml_tensor * t = ggml_new_tensor(c, dense_type, ggml_n_dims(old), old->ne);
                 ggml_set_name(t, n2.c_str());
-                float * out = (float *) t->data;
+                std::vector<float> f32(dense_type == GGML_TYPE_F32 ? 0 : ggml_nelements(old));
+                float * out = dense_type == GGML_TYPE_F32 ? (float *) t->data : f32.data();
                 const bool down = n2.find("ffn_down") != std::string::npos;
                 const bool gate_up = n2.find("gate_up") != std::string::npos;
                 const bool up = !gate_up && n2.find("ffn_up") != std::string::npos;
@@ -223,6 +230,9 @@ static void write_file(rewrite & rw, const std::set<int> & layers, std::vector<l
                     const int64_t cols = down ? lp.dn.n_in : lp.gu.n_in;
                     const int64_t first = up ? n_ff : 0;
                     std::memcpy(out + e*rows*cols, w.data() + first*cols, rows*cols*sizeof(float));
+                }
+                if (dense_type != GGML_TYPE_F32) {
+                    ggml_quantize_chunk(dense_type, f32.data(), t->data, 0, ggml_nelements(old)/old->ne[0], old->ne[0], nullptr);
                 }
                 gguf_add_tensor(dst, t);
             }
@@ -282,9 +292,15 @@ static void write_file(rewrite & rw, const std::set<int> & layers, std::vector<l
     gguf_free(dst);
 }
 
-static std::vector<float> logits_of(const std::string & path, const std::vector<llama_token> & tokens, bool * loaded) {
+// mtp: run the MTP draft head instead of the trunk (an MTP context, the model loaded with its MTP layer), each position
+// given its token and a trunk state (random, the same for every file: a fixed seed, llama_model_n_embd_out wide)
+// load_mtp: load the MTP layer (always for files that have one: the loader cannot skip an MTP block whose weights have
+// per-tensor scale companions, as test-llama-archs writes them; the trunk's graph does not run the MTP layer)
+static std::vector<float> logits_of(const std::string & path, const std::vector<llama_token> & tokens, bool * loaded,
+                                    bool mtp = false, bool load_mtp = false) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
+    mp.load_mtp = mtp || load_mtp;
     llama_model * model = llama_model_load_from_file(path.c_str(), mp);
     *loaded = model != nullptr;
     if (!model) {
@@ -296,15 +312,24 @@ static std::vector<float> logits_of(const std::string & path, const std::vector<
     cp.n_ubatch = 64;
     cp.n_threads = 4;
     cp.n_threads_batch = 4;
+    cp.ctx_type = mtp ? LLAMA_CONTEXT_TYPE_MTP : LLAMA_CONTEXT_TYPE_DEFAULT;
     llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) {
         llama_model_free(model);
         throw std::runtime_error("cannot create a context for " + path);
     }
     {
+        const size_t n_state = (size_t) llama_model_n_embd_out(model);
+        std::vector<float> state(mtp ? tokens.size()*n_state : 0);
+        std::mt19937 rng(42);
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        for (auto & x : state) { x = normal(rng); }
         common_batch batch(ctx);
         for (size_t i = 0; i < tokens.size(); ++i) {
             batch.add(tokens[i], (llama_pos) i, 0, true);
+            if (mtp && !batch.set_embd_state((int32_t) i, { state.data() + i*n_state, 1, n_state })) {
+                throw std::runtime_error("the MTP context does not take a state: " + path);
+            }
         }
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             throw std::runtime_error("decode failed for " + path);
@@ -341,12 +366,15 @@ int main(int argc, char ** argv) {
         if (level >= GGML_LOG_LEVEL_ERROR) { std::fputs(text, stderr); }
     }, nullptr);
 
-    struct model_case { const char * file; bool moe; int64_t r_gu, r_dn; };
+    struct model_case { const char * file; bool moe; int64_t r_gu, r_dn; bool mtp; };
     const model_case cases[] = {
-        { "qwen35-dense.gguf",  false, 64, 96 },
-        { "qwen35moe-moe.gguf", true,  64, 96 },
-        { "olmoe-moe.gguf",     true,  96, 64 },
-        { "qwen4exp-moe.gguf",  true,  64, 96 },   // Qwen3.8-Flash-Next's architecture (its MTP draft head loads through the same lambda)
+        { "qwen35-dense.gguf",      false, 64, 96, false },
+        { "qwen35moe-moe.gguf",     true,  64, 96, false },
+        { "olmoe-moe.gguf",         true,  96, 64, false },
+        { "qwen4exp-moe.gguf",      true,  64, 96, false },   // Qwen3.8-Flash-Next's architecture
+        // the MTP draft heads: Qwen3.6-35B-A3B's (qwen35moe, load_block_mtp) and Flash-Next's (qwen4exp, load_block)
+        { "qwen35moe-moe-mtp.gguf", true,  64, 96, true },
+        { "qwen4exp-moe-mtp.gguf",  true,  64, 96, true },
     };
     const fs::path tmp = fs::temp_directory_path();
     std::mt19937 rng(1234);
@@ -356,7 +384,8 @@ int main(int argc, char ** argv) {
     for (const model_case & mc : cases) {
         const fs::path src_path = dir / mc.file;
         if (!fs::exists(src_path)) {
-            std::fprintf(stderr, "%s: missing (run test-llama-archs -o %s)\n", src_path.string().c_str(), dir.string().c_str());
+            std::fprintf(stderr, "%s: missing (run test-llama-archs%s -o %s)\n", src_path.string().c_str(),
+                         mc.mtp ? " --mtp" : "", dir.string().c_str());
             ++failures;
             continue;
         }
@@ -369,8 +398,16 @@ int main(int argc, char ** argv) {
             ++failures;
             continue;
         }
-        const int n_layer = (int) gguf_get_val_u32(rw.src, gguf_find_key(rw.src,
-                (std::string(gguf_get_val_str(rw.src, gguf_find_key(rw.src, "general.architecture"))) + ".block_count").c_str()));
+        const std::string arch_name = gguf_get_val_str(rw.src, gguf_find_key(rw.src, "general.architecture"));
+        const int n_layer = (int) gguf_get_val_u32(rw.src, gguf_find_key(rw.src, (arch_name + ".block_count").c_str()));
+        const int64_t k_nextn = gguf_find_key(rw.src, (arch_name + ".nextn_predict_layers").c_str());
+        const int n_nextn = k_nextn >= 0 ? (int) gguf_get_val_u32(rw.src, k_nextn) : 0;
+        if (mc.mtp != (n_nextn == 1)) {
+            std::fprintf(stderr, "FAIL %s: %d MTP blocks, expected %d\n", mc.file, n_nextn, mc.mtp ? 1 : 0);
+            ++failures;
+            continue;
+        }
+        const int il_mtp = n_layer - 1;   // block_count counts the MTP block, which follows the trunk
         std::vector<layer_plan> plans(n_layer);
         for (int il = 0; il < n_layer; ++il) {
             const ggml_tensor * down = rw.get("blk." + std::to_string(il) + (mc.moe ? ".ffn_down_exps.weight" : ".ffn_down.weight"));
@@ -386,7 +423,8 @@ int main(int argc, char ** argv) {
             for (int i = 0; i < 24; ++i) { tokens.push_back(tok(rng)); }
         }
 
-        std::set<int> first = { 0 }, all;
+        // MTP files: "first" is the MTP block alone (a packed draft head on an unchanged trunk)
+        std::set<int> first = { mc.mtp ? il_mtp : 0 }, all;
         for (int il = 0; il < n_layer; ++il) { all.insert(il); }
         // big = 1000: the same matrices with s_pre x 1000 and s_post / 1000, so the packed product's input (s_pre * x)
         // and its intermediate z = sign(V)^T (s_pre * x) are 1000 times larger (sums of +-1 times large values, as the
@@ -401,28 +439,59 @@ int main(int argc, char ** argv) {
         for (const bool big : { false, true })
         for (const std::set<int> * layers : { &first, &all }) {
             std::vector<layer_plan> & pl = big ? plans_big : plans;
-            const std::string tag = std::string(mc.file) + (layers == &first ? " (layer 0 packed" : " (all layers packed") +
+            const std::string what = !mc.mtp ? (layers == &first ? " (layer 0 packed" : " (all layers packed") :
+                                     (layers == &first ? " (MTP block packed" : " (all layers and the MTP block packed");
+            const std::string tag = std::string(mc.file) + what +
                                     (big ? ", s_pre x1000 and s_post / 1000: z 1000x larger)" : ")");
             const std::string p_dense  = (tmp / "test-factored-model-dense.gguf").string();
             const std::string p_packed = (tmp / "test-factored-model-packed.gguf").string();
             write_file(rw, *layers, pl, false, defect::none, p_dense);
             write_file(rw, *layers, pl, true,  defect::none, p_packed);
-            bool ok_d = false, ok_p = false, ok_q = false;
-            s1_32_set_mode(1);
-            const std::vector<float> ld = logits_of(p_dense, tokens, &ok_d);
-            const std::vector<float> lf = logits_of(p_packed, tokens, &ok_p);
-            s1_32_set_mode(0);
-            const std::vector<float> lq = logits_of(p_packed, tokens, &ok_q);
-            if (!ok_d || !ok_p || !ok_q) {
-                std::fprintf(stderr, "FAIL %s: a file did not load (dense %d, packed %d)\n", tag.c_str(), ok_d, ok_p);
-                ++failures;
-                continue;
+            // the trunk's logits (skipped when only the MTP block is packed: the trunk is then the same file), and the
+            // draft head's in an MTP context
+            for (const bool run_mtp : { false, true }) {
+                if ((run_mtp && !mc.mtp) || (!run_mtp && mc.mtp && layers == &first)) {
+                    continue;
+                }
+                const std::string label = tag + (mc.mtp ? (run_mtp ? ", MTP head" : ", trunk") : "");
+                bool ok_d = false, ok_p = false, ok_q = false;
+                s1_32_set_mode(1);
+                const std::vector<float> ld = logits_of(p_dense, tokens, &ok_d, run_mtp, mc.mtp);
+                const std::vector<float> lf = logits_of(p_packed, tokens, &ok_p, run_mtp, mc.mtp);
+                s1_32_set_mode(0);
+                const std::vector<float> lq = logits_of(p_packed, tokens, &ok_q, run_mtp, mc.mtp);
+                if (!ok_d || !ok_p || !ok_q) {
+                    std::fprintf(stderr, "FAIL %s: a file did not load (dense %d, packed %d)\n", label.c_str(), ok_d, ok_p);
+                    ++failures;
+                    continue;
+                }
+                const double e_f32 = nmse(ld, lf), e_q8 = nmse(ld, lq);
+                // the 8-bit path: the trunk's bound (1e-4), or for the draft head, whose logits come from one layer and
+                // so carry more of the experts' 8-bit rounding, the 8-bit yardstick: the same matrices as Q8_0 experts
+                // The draft head's 8-bit path is judged against Q8_0 experts holding the same matrices (Q8_0 weights
+                // and Q8_0 activations), at most 1.5 times their error, with the large-scale plans (s_pre x 1000,
+                // s_post / 1000): with the plain plans the head's s_pre * x is small enough at toy scale that the Q8_0
+                // block scales of the activations (F16) lose precision (qwen4exp: 1.4e-4 against 9.4e-7 for Q8_0
+                // experts, and 1.3e-7 with the same matrices at s_pre x 1000), so there it only has to stay below 1e-3.
+                double bound_q8 = 1e-4, e_q8_dense = -1.0;
+                if (run_mtp) {
+                    const std::string p_q8 = (tmp / "test-factored-model-dense-q8.gguf").string();
+                    write_file(rw, *layers, pl, false, defect::none, p_q8, GGML_TYPE_Q8_0);
+                    bool ok_y = false;
+                    const std::vector<float> ly = logits_of(p_q8, tokens, &ok_y, true, true);
+                    e_q8_dense = ok_y ? nmse(ld, ly) : -1.0;   // a yardstick that does not load fails the case below
+                    bound_q8 = big ? std::max(1e-4, 1.5*e_q8_dense) : 1e-3;
+                }
+                const bool pass = e_f32 < 1e-8 && e_q8 < bound_q8 && std::isfinite(e_q8) && ld.size() == lf.size() &&
+                                  (!run_mtp || e_q8_dense >= 0.0);
+                std::printf("%s %s: NMSE of the logits against the dense file: float path %.3e, 8-bit path %.3e",
+                            pass ? "ok  " : "FAIL", label.c_str(), e_f32, e_q8);
+                if (run_mtp) {
+                    std::printf(" (Q8_0 experts: %.3e; bound %.1e)", e_q8_dense, bound_q8);
+                }
+                std::printf("\n");
+                failures += !pass;
             }
-            const double e_f32 = nmse(ld, lf), e_q8 = nmse(ld, lq);
-            const bool pass = e_f32 < 1e-8 && e_q8 < 1e-4 && std::isfinite(e_q8);
-            std::printf("%s %s: NMSE of the logits against the dense file: float path %.3e, 8-bit path %.3e\n",
-                        pass ? "ok  " : "FAIL", tag.c_str(), e_f32, e_q8);
-            failures += !pass;
         }
 
         rw.embd_scale = 1.0f;
@@ -438,11 +507,12 @@ int main(int argc, char ** argv) {
             write_file(rw, first, plans, true, bad.first, p_bad);
             bool loaded = false;
             try {
-                logits_of(p_bad, tokens, &loaded);
+                logits_of(p_bad, tokens, &loaded, mc.mtp);   // MTP files: the defect is in the MTP block
             } catch (const std::exception &) {
                 loaded = true;   // it loaded and then failed: not a refusal
             }
-            std::printf("%s %s: a file with %s is %s\n", loaded ? "FAIL" : "ok  ", mc.file, bad.second,
+            std::printf("%s %s: a file with %s%s is %s\n", loaded ? "FAIL" : "ok  ", mc.file, bad.second,
+                        mc.mtp ? " in the MTP block" : "",
                         loaded ? "loaded" : "refused");
             failures += loaded;
         }

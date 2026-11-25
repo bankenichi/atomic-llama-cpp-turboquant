@@ -13757,6 +13757,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int n : { 1, 8, 9, 64, 512 }) {
             test_cases.emplace_back(new test_mul_mat_id_large(GGML_TYPE_S1_32, 32, 8, 480, n, 1024, 20000.0f));
         }
+        // the MTP draft heads (Task 33): Flash-Next's (qwen4exp: 512 experts, 10 used, hidden 2560, expert width 640) at
+        // the 0.67 and 1.0 bpw ranks (in-bank 544 and 832, out-bank 320 and 480), and Qwen3.6-35B-A3B's at its 1-bpw ranks
+        // (640 and 384; its head's experts have its trunk's shapes). Both steps of both banks, the head's token counts:
+        // 1-3 drafted tokens and 8 (mat-vec), 9-512 (the catch-up batches of committed tokens); small and large inputs
+        const factor_step head_steps[] = {
+            { 512, 10,  544, 2560 }, { 512, 10, 1280,  544 }, { 512, 10,  320,  640 }, { 512, 10, 2560,  320 },
+            { 512, 10,  832, 2560 }, { 512, 10, 1280,  832 }, { 512, 10,  480,  640 }, { 512, 10, 2560,  480 },
+            { 256,  8,  640, 2048 }, { 256,  8, 1024,  640 }, { 256,  8,  384,  512 }, { 256,  8, 2048,  384 },
+        };
+        for (const factor_step & s : head_steps) {
+            for (int n : { 1, 2, 3, 8, 9, 24, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_S1_32, GGML_TYPE_F32, s.n_mats, s.n_used, false, s.m, n, s.k));
+            }
+            for (int n : { 1, 3, 8, 9, 64, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_id_large(GGML_TYPE_S1_32, s.n_mats, s.n_used, s.m, n, s.k, 2000.0f));
+            }
+        }
+        // the in-bank's first step with its input broadcast to the 10 slots, and the scales' fused gather at the head's
+        // widths: s_pre of the in-bank (2560, views between), s_pre of the out-bank (640), s_post of both (1280, 2560)
+        for (int n : { 1, 3, 9 }) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_S1_32, GGML_TYPE_F32, 512, 10, true, 544, n, 2560));
+        }
+        for (int64_t T : { 1, 3, 9, 64 }) {
+            test_cases.emplace_back(new mg(2560, 512, 10, T, true,  true,  mg::VIEWS_BETWEEN));
+            test_cases.emplace_back(new mg( 640, 512, 10, T, false, false, mg::ADJACENT));
+            test_cases.emplace_back(new mg(1280, 512, 10, T, false, true,  mg::ADJACENT));
+            test_cases.emplace_back(new mg(2560, 512, 10, T, false, true,  mg::ADJACENT));
+        }
     }
 
     // ARC-LAB: ternary int8 coopmat GEMM path (Vulkan, GGML_VK_TERN_I8_MIN_N): rows % 128 == 0, several N incl. partial tiles

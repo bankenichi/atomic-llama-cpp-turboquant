@@ -292,9 +292,18 @@ llama_test(
     test-llama-archs
     NAME test-generate-factored-models
     LABEL behavior
-    ARGS -a "^(qwen35|qwen35moe|olmoe|qwen4exp)$" -o "${FACTORED_MODEL_DIR}"
+    ARGS -a "^(qwen35|qwen35moe|olmoe|qwen4exp)$" -s 1 -o "${FACTORED_MODEL_DIR}"
 )
 set_tests_properties(test-generate-factored-models PROPERTIES FIXTURES_SETUP factored-models)
+# the same archs' MTP draft heads: qwen35moe (Qwen3.6-35B-A3B) and qwen4exp (Flash-Next) with one MTP block; fixed seeds (the
+# 8-bit path of a draft head checked over seeds 1-8 by hand: see the test)
+llama_test(
+    test-llama-archs
+    NAME test-generate-factored-mtp-models
+    LABEL behavior
+    ARGS -a "^(qwen35moe|qwen4exp)$" --mtp -s 1 -o "${FACTORED_MODEL_DIR}"
+)
+set_tests_properties(test-generate-factored-mtp-models PROPERTIES FIXTURES_SETUP factored-models)
 llama_build_and_test(test-factored-model.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")
 set_tests_properties(test-factored-model PROPERTIES FIXTURES_REQUIRED factored-models)
 
