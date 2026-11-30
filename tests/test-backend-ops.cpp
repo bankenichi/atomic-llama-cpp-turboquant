@@ -6177,6 +6177,25 @@ struct test_mul_mat : public test_case {
         return max_nmse_err();
     }
 
+    // NMSE divides by the power of the outputs it gets, and with only a few outputs (the m = 1 decode-tile cases) that
+    // power can be close to zero by cancellation. Backends quantize the activations differently (PQ2_0: the CPU uses
+    // Q8_K, one scale per 256 values; CUDA q8_1, an fp16 scale per 32), so a correct GPU then fails at random:
+    // MUL_MAT(pq2_0, m=1, k=1024) in 14% of draws with n=1 and 5% with n=2. Few outputs are therefore measured
+    // against at least the power the inputs imply, k/9 per output for operands uniform in [-1, 1]; with 16 or more
+    // outputs the realized power is always used.
+    double err(const float * a, const float * b, size_t n_out) override {
+        if (n_out >= 16) {
+            return test_case::err(a, b, n_out);
+        }
+        double mse_a_b = 0.0;
+        double mse_a_0 = 0.0;
+        for (size_t i = 0; i < n_out; i++) {
+            mse_a_b += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+            mse_a_0 += (double) a[i] * a[i];
+        }
+        return mse_a_b / std::max(mse_a_0, (double) n_out * k / 9.0);
+    }
+
     int64_t grad_nmax() override {
         return 20000;
     }
@@ -6353,6 +6372,11 @@ struct test_mul_mat_hadamard : public test_mul_mat {
         : test_mul_mat(type_a, type_b, m, n, k, bs, nr) {
             GGML_ASSERT(type_a == GGML_TYPE_F32);
         }
+
+    // the rows of a are scaled by 1/sqrt(k), so the k/9 output-power floor of test_mul_mat::err does not apply
+    double err(const float * a, const float * b, size_t n_out) override {
+        return test_case::err(a, b, n_out);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
