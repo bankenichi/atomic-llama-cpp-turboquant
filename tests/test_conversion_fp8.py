@@ -9,6 +9,7 @@ Use unittest discovery so the repository root is available for imports.
 
 from __future__ import annotations
 
+import gc
 import json
 from pathlib import Path
 import tempfile
@@ -49,7 +50,11 @@ class OffsetNormModel(Qwen2MoeModel):
 class TestFP8Conversion(unittest.TestCase):
     def convert(self, model_class, tensors, eager=False, check_lazy=False, scan_nvfp4=False, ftype=gguf.LlamaFileType.GUESSED, hparams_override=None, **kwargs):
         with tempfile.TemporaryDirectory() as directory:
-            return self._convert(Path(directory), model_class, tensors, eager, check_lazy, scan_nvfp4, ftype, hparams_override, **kwargs)
+            result = self._convert(Path(directory), model_class, tensors, eager, check_lazy, scan_nvfp4, ftype, hparams_override, **kwargs)
+            # the converter's lazy tensors keep model.safetensors memory-mapped through reference cycles until the
+            # collector runs; Windows cannot delete a mapped file, so collect them before the directory is removed
+            gc.collect()
+            return result
 
     def _convert(self, path, model_class, tensors, eager, check_lazy, scan_nvfp4, ftype, hparams_override, **kwargs):
         hparams = {
