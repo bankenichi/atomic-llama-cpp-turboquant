@@ -5049,7 +5049,20 @@ private:
         // view that are older than the window, measured from that sequence's first position in the view. Sequences
         // that are not in the view keep their rows. The draft context is sized for the window
         // (common_speculative_init), so freed cells are reused and its attention span stays short.
-        if (spec_process && ctx_dft && params_base.speculative.draft.n_window > 0) {
+        // Fork: only for an MTP draft context with memory of its own. The removal works in target positions:
+        // a DFlash/DSpark context keeps a private local position window (AGENTS.md requirement 8) and a Gemma
+        // assistant shares the target's KV through ctx_other, so removing [0, hi) there would drop the wrong rows.
+        const bool draft_window_ok = ctx_dft && llama_get_ctx_other(ctx_dft) == nullptr &&
+            std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                      COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+        if (params_base.speculative.draft.n_window > 0 && ctx_dft && !draft_window_ok) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                SRV_WRN("%s", "--spec-draft-window applies only to an MTP draft context with its own memory; ignored\n");
+            }
+        }
+        if (spec_process && draft_window_ok && params_base.speculative.draft.n_window > 0) {
             std::map<llama_seq_id, llama_pos> seq_pos_min;
             const auto add_pos = [&](llama_seq_id sid, llama_pos pos) {
                 auto it = seq_pos_min.find(sid);

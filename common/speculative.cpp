@@ -5007,6 +5007,19 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        // Fork: a Gemma assistant reads the target's KV through ctx_other, so the server never trims its rows
+        // for --spec-draft-window and depth-max does not bound what it attends to; keep the target's size
+        {
+            char arch[64] = {};
+            if (spec_mtp && cparams.n_ctx < llama_n_ctx(ctx_tgt) &&
+                llama_model_meta_val_str(model_dft, "general.architecture", arch, sizeof(arch)) > 0 &&
+                (std::strcmp(arch, "gemma4-assistant") == 0 || std::strcmp(arch, "gemma4_assistant") == 0)) {
+                LOG_INF("%s: Gemma assistant shares the target KV, draft context keeps the target size %u\n",
+                        __func__, llama_n_ctx(ctx_tgt));
+                cparams.n_ctx = llama_n_ctx(ctx_tgt);
+            }
+        }
+
         // Fork (AGENTS.md requirement 8): a DSpark sidecar is trained for 4096 positions, so its context holds at
         // most 4096 per parallel slot, whatever spec type launched it; the DFlash driver maps the larger target
         // domain into this private window and rolls it over
