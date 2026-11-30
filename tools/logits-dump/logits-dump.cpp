@@ -164,7 +164,7 @@ int main(int argc, char ** argv) {
     cp.n_threads_batch = n_threads;
     cp.flash_attn_type = fa;
     // a CPU model stays on the CPU: with op offload (the default) a GPU build moves large-batch products of host
-    // weights to the GPU, so "the CPU path" would not be one (the evaluation work, job S: the CPU Q8_0 and float runs came out
+    // weights to the GPU, so "the CPU path" would not be one (seen once: the CPU Q8_0 and float runs came out
     // identical because both ran their 64-token S1_32 products on the GPU)
     cp.op_offload      = n_gpu_layers > 0;
     if (kv_f32) {           // --kv-f32: the KV cache at F32, so that no rounding of K and V to F16 differs between files

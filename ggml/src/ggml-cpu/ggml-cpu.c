@@ -514,7 +514,7 @@ const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type
 // Activation precision of S1_32 (sign factor) matrix products, a test and reference switch, off by default:
 //   0  Q8_0 activations (the production path)
 //   1  F32 activations in every S1_32 product (ggml_vec_dot_s1_32_f32): the float reference path for checking a
-//      packed the external project model against its dense export
+//      packed model against its dense export
 //   2  F32 only in each bank's first product (sign(V)^T, tensors named "*_exps_v*"), Q8_0 elsewhere
 //   3  F32 only in each bank's second product (sign(U), tensors named "*_exps_u*"), Q8_0 elsewhere
 // Modes 2 and 3 exist to measure which product the 8-bit path's error comes from. Set from GGML_S1_32_DOT

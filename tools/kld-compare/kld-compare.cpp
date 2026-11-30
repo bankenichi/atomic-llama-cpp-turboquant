@@ -7,7 +7,7 @@
 //
 // Every pair (i < j) is compared as KL(model i || model j); each model decodes each window once.
 //
-// Written for checking the exporter's packed experts (S1_32) against the dense export of the same student and one backend
+// Written for checking packed experts (S1_32) against the dense export of the same student and one backend
 // against another: llama-perplexity scores only the second half of each window and stores the reference as 16-bit
 // log-probabilities, while this tool also gives position 0 (the sink position) and every other position, at full
 // precision, and can compare the models' intermediate tensors.

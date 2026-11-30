@@ -1,4 +1,4 @@
-// S1_32, the sign type of the exporter's binary-factor experts: its contract and its CPU dot product.
+// S1_32, the sign type of the binary-factor experts: its contract and its CPU dot product.
 //
 //  - traits: 32 values per 4-byte block, quantized, named s1_32;
 //  - layout: bit j of the block's uint32 (bit j%8 of byte j/8) is element j, 1 = +1, 0 = -1 (Q1_0's convention);

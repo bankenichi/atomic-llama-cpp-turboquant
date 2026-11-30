@@ -281,7 +281,7 @@ struct llama_layer_switch_lora {
     struct ggml_tensor * b_down = nullptr;
 };
 
-// one expert bank of the exporter's binary-factor experts: per expert e, W_e = diag(s_post_e) * sign(U_e) * sign(V_e)^T * diag(s_pre_e)
+// one expert bank of the binary-factor experts: per expert e, W_e = diag(s_post_e) * sign(U_e) * sign(V_e)^T * diag(s_pre_e)
 //   v      = sign(V)^T, S1_32 [n_in,  r,     n_expert]   (.weight)
 //   u      = sign(U),   S1_32 [r,     n_out, n_expert]   (.weight)
 //   s_pre  = F16 [n_in,  1, n_expert]                     (v's .scale)

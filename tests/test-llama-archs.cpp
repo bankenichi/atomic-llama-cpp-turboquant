@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-// --mtp (with -o, the evaluation work): the archs whose MTP draft head this fork can load packed get one NextN block after
+// --mtp (with -o): the archs whose MTP draft head this fork can load packed get one NextN block after
 // the trunk (block_count = trunk + 1, nextn_predict_layers = 1) and are loaded with their MTP layer
 static bool g_with_mtp = false;
 

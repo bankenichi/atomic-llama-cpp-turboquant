@@ -1,5 +1,5 @@
 // binary-factor experts through llama: a small Granite-MoE model is written twice, once with dense F32 experts
-// and once packed (the eight factored tensors per layer: S1_32 signs, F16 scales, the layout export-packed
+// and once packed (the eight factored tensors per layer: S1_32 signs, F16 scales, the layout the exporter
 // writes), from the same signs and scales; both files are loaded with llama_model_load_from_file and decoded.
 //
 // Checks:
@@ -28,7 +28,7 @@
 namespace {
 
 constexpr int64_t N_VOCAB = 96, N_EMBD = 128, N_HEAD = 4, N_HEAD_KV = 2, N_FF = 64, N_EXPERT = 4, N_USED = 2, N_LAYER = 2;
-constexpr int64_t R_GU = 96, R_DN = 64;   // ranks: multiples of 32, as the external project writes them
+constexpr int64_t R_GU = 96, R_DN = 64;   // ranks: multiples of 32, as the exporter writes them
 constexpr int64_t HEAD_DIM = N_EMBD / N_HEAD;
 
 typedef void (*s1_32_set_mode_t)(int);
