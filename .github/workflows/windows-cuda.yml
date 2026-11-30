@@ -9,8 +9,8 @@ name: Windows CUDA build
 # the executables, the ggml/llama DLLs, the CUDA runtime DLLs and the MSVC runtime DLLs, so it runs
 # from an empty folder on a machine that has only the NVIDIA driver installed. It holds machine code
 # for sm_61 and sm_120 only and no PTX: other GPU generations need another cuda_archs input.
-# After the upload the job builds the remaining targets and runs the CPU part of ctest (the runner
-# has no GPU).
+# After the upload the job builds a CPU-only copy of the tree and runs its ctest (the runner has no
+# GPU and no NVIDIA driver, so the CUDA build's executables cannot start there).
 #
 # Fetch the binaries of a run:
 #   gh run download <run-id> -R <owner>/<repo> -D <folder>
@@ -293,17 +293,31 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: CPU tests (ctest, no GPU on the runner)
-        # after the upload, so a failing test still leaves the binaries of the run
+      - name: CPU tests (ctest of a CPU-only build, no GPU on the runner)
+        # after the upload, so a failing test still leaves the binaries of the run. The CUDA build's executables
+        # import nvcuda.dll, which only the NVIDIA driver installs, so on this runner they do not start at all
+        # (0xc0000135): the tests run from a CPU-only build of the same tree with the same options.
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           if errorlevel 1 exit /b 1
-          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS%
+          set "NINJA=%VSINSTALLDIR%Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+          cmake -S . -B build-cpu -G "Ninja Multi-Config" ^
+            "-DCMAKE_MAKE_PROGRAM=%NINJA%" ^
+            -DGGML_CUDA=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DLLAMA_CURL=OFF ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DBORINGSSL_VERSION=%BORINGSSL_COMMIT% ^
+            -DLLAMA_BUILD_TESTS=ON ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON
           if errorlevel 1 exit /b 1
-          rem the CUDA backend finds no device here; the tests that download models from the network are left out
-          set CUDA_VISIBLE_DEVICES=-1
-          ctest --test-dir build -C Release -j %NUMBER_OF_PROCESSORS% --timeout 900 --output-on-failure ^
+          cmake --build build-cpu --config Release -j %NUMBER_OF_PROCESSORS%
+          if errorlevel 1 exit /b 1
+          rem the tests that download models from the network are left out
+          ctest --test-dir build-cpu -C Release -j %NUMBER_OF_PROCESSORS% --timeout 900 --output-on-failure ^
             -E "^(test-download-model|test-llama-context-model|test-thread-safety|test-gguf-model-data|test-quant-type-selection|test-eval-callback-download-model|test-eval-callback)$"
           if errorlevel 1 exit /b 1
           exit /b 0

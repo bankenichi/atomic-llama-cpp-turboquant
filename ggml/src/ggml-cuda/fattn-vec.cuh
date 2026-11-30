@@ -142,7 +142,7 @@ static __global__ void flash_attn_ext_vec(
     const     half  sparse_v_threshold_h = __float2half(sparse_v_threshold_f);
 #endif
     // Not on Maxwell/Pascal. With a data-dependent branch around the V accumulation (the `continue` below, and the
-    // same test written as an if-block), the sm_61 code that nvcc 12.8 and the 582.78 driver's PTX JIT generate gives
+    // same test written as an if-block), the sm_61 code that nvcc 12.8 and the driver's PTX JIT generate gives
     // NaN/inf for D = 256 with two query columns and quantized V (test-backend-ops FLASH_ATTN_EXT hsk=256 nb=2 on a
     // GTX 1080, 21 of 22 such cases), while the same predicate without the branch, or no skip, is correct. The skip
     // only drops weights below 1e-6, so leaving it out there costs dequant work, not accuracy. Volta and newer keep it
