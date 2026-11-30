@@ -517,6 +517,12 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
             return_type = GGML_TYPE_F16;
         }
         LLAMA_LOG_WARN("-> falling back to %7s\n", ggml_type_name(return_type));
+        if (return_type == GGML_TYPE_PQ1_0) {
+            // Q1_0 (block 128) falls back to Prism's group-64 PQ1_0 (type 144), not to an upstream type: name it, so
+            // nobody ships the result as a plain upstream Q1_0 file
+            LLAMA_LOG_WARN("%s: %s is written as pq1_0 (Prism-private ggml type %d): upstream llama.cpp cannot read this file\n",
+                           __func__, t->name, (int) GGML_TYPE_PQ1_0);
+        }
     }
     return return_type;
 }
