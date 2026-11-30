@@ -3304,6 +3304,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // Dynamic InnerQ activation is intentionally disabled. Changing the K scale
     // after calibration would make already-populated and new KV rows incompatible.
     ggml_tensor * turbo_innerq_scale = nullptr;
+    // the exact KV tail stores K rows without the InnerQ channel scale (llama_kv_cache::cpy_tail_k)
+    GGML_ASSERT((turbo_innerq_scale == nullptr || k_tail == nullptr) && "InnerQ with an exact KV tail: scale the tail's K rows first");
 
     if (k_is_turbo) {
         if (q->ne[0] % 128 != 0) {

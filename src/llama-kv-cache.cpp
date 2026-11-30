@@ -2985,6 +2985,9 @@ ggml_tensor * llama_kv_cache::cpy_tail_k(ggml_context * ctx, ggml_tensor * k_cur
 
     ggml_tensor * k = tail_k[ikv];
 
+    // InnerQ (a per-channel K scale of the turbo quantizer, TURBO_INNERQ) is not applied to the exact rows: the graph
+    // passes no InnerQ scale to Q (build_attn_mha), so exact rows and dequantized rows are in the same basis. If InnerQ
+    // is re-enabled there, build_attn_mha refuses it with a tail until these rows get the same scale.
     k_cur = llama_kv_tail_prepare_row(ctx, k_cur, llama_kv_type_is_turbo(layers[ikv].k->type), k->ne[0]);
 
     if (n_stream > 1) {
