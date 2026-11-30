@@ -229,7 +229,10 @@ the restored rows, so they form one run in a fresh cache.
 - Sliding-window caches (iSWA, hybrid-iSWA), the DSA, MSA and DSV4 caches, caches that share cells with
   another cache, and MLA models (V is a view of K). `--kv-tail` with such a model fails with
   "--kv-tail is not supported for this model's cache".
-- F16/BF16/F32 K and V together (nothing to make exact).
+- F16/BF16/F32 K and V together (nothing to make exact), and one side F16/BF16/F32 with the other
+  quantized: the tail would keep a second copy of the side that is already exact (BF16/F32 rows rounded
+  to F16). Both K and V must be quantized ("the K cache (f16) and the V cache (q4_0) must both be
+  quantized"). The FlashAttention op itself takes any body types; the restriction is the cache's.
 - `--split-mode tensor`: tensor parallelism splits the KV cache along the head axis, while the tail buffers
   and the tail sources of the FlashAttention op have no split rule ("--kv-tail is not supported with
   --split-mode tensor"). The layer and row split modes keep each layer's cache, and so its tail, on one

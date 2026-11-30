@@ -28,7 +28,7 @@
 //       give up their copies, are counted, and the logits still match the reference
 // On the hybrid-idx model every check runs with a quantized K as well (the indexer pool takes the K type; its keys
 // are converted to F16 for the reference, which is exact here because the fixture's indexer selects every cell).
-// plus: the configurations the first version refuses (no flash attention, F16 K and V, --split-mode tensor) fail at
+// plus: the configurations the first version refuses (no flash attention, F16 K and V, one side exact, --split-mode tensor) fail at
 // context creation, and with turbo caches (stored rotated, so not bit-identical) a tail covering the context stays
 // close to an F16 cache.
 //
@@ -1328,7 +1328,20 @@ static void run_model(const std::string & dir, const model_case & mc) {
         llama_context * c2 = make_ctx(model, o2);
         CHECK(c2 == nullptr, "--kv-tail with an F16 cache was accepted");
         llama_free(c2);
-        printf("  refused: no flash attention, F16 K and V\n");
+
+        // one side exact, the other quantized
+        for (const auto & [tk, tv] : { std::pair<ggml_type, ggml_type>{ GGML_TYPE_F16, GGML_TYPE_Q4_0 },
+                                       std::pair<ggml_type, ggml_type>{ GGML_TYPE_Q8_0, GGML_TYPE_F16 },
+                                       std::pair<ggml_type, ggml_type>{ GGML_TYPE_Q4_0, GGML_TYPE_BF16 } }) {
+            ctx_opts om;
+            om.type_k  = tk;
+            om.type_v  = tv;
+            om.kv_tail = 16;
+            llama_context * cm = make_ctx(model, om);
+            CHECK(cm == nullptr, "--kv-tail with %s K and %s V was accepted", ggml_type_name(tk), ggml_type_name(tv));
+            llama_free(cm);
+        }
+        printf("  refused: no flash attention, F16 K and V, one side exact and the other quantized\n");
 
         // --split-mode tensor: the same file loaded over a meta device of the CPU (one device), refused before anything
         // is split

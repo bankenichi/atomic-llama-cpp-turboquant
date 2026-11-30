@@ -2620,7 +2620,17 @@ bool llama_kv_cache::tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_re
             err = "caches without a separate V (MLA) are not supported";
             return false;
         }
-        any_quantized = any_quantized || !llama_kv_tail_type_is_exact(layer.k->type) || !llama_kv_tail_type_is_exact(layer.v->type);
+        const bool k_exact = llama_kv_tail_type_is_exact(layer.k->type);
+        const bool v_exact = llama_kv_tail_type_is_exact(layer.v->type);
+        // one side F16/BF16/F32, the other quantized: the tail would store a second copy of the side that is already
+        // exact (and round BF16/F32 rows to F16)
+        if (k_exact != v_exact) {
+            err = format("the K cache (%s) and the V cache (%s) must both be quantized: the exact side would be stored "
+                    "twice; quantize both (for example -ctk q8_0 -ctv q4_0) or use no --kv-tail",
+                    ggml_type_name(layer.k->type), ggml_type_name(layer.v->type));
+            return false;
+        }
+        any_quantized = any_quantized || !k_exact;
     }
     if (!any_quantized) {
         err = "neither the K nor the V cache is quantized, there is nothing to keep exact";
