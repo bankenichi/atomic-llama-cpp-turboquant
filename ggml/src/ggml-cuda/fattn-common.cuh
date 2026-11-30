@@ -52,6 +52,19 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+// Partial results instead of the final output, for FLASH_ATTN_EXT with an exact KV tail (two kernel runs merged by
+// ggml_cuda_flash_attn_ext_tail). While ggml_cuda_fattn_parts_request is set, launch_fattn (parallel-blocks kernels
+// only, i.e. not stream-k) writes the unnormalised per-block results to `parts` ([row][blocks][DV]) and the per-block
+// (max, sum) to `meta` ([row][blocks]) even with a single block, skips its own combine step and reports the number of
+// blocks it used. Host-side, one request per thread at a time.
+struct ggml_cuda_fattn_parts {
+    float  * parts;
+    float2 * meta;
+    int      max_blocks;
+    int      used_blocks;
+};
+extern thread_local ggml_cuda_fattn_parts * ggml_cuda_fattn_parts_request;
+
 // GGML_CUDA_FA_PREFILL_F16=N: prefill-sized batches (more than 8 queries) over a quantized K/V cache of at most N cells
 // convert K/V to f16 in pool memory sized by the actual KV length and run the f16 MMA kernel; decode keeps the in-place
 // quantized read. Nothing is reserved at load (the reserved f16 copy would be n_ctx cells).
@@ -1428,6 +1441,10 @@ void launch_fattn(
 
     ggml_tensor * KQV = dst;
 
+    // exact KV tail: partial results for ggml_cuda_flash_attn_ext_tail to merge (see ggml_cuda_fattn_parts)
+    ggml_cuda_fattn_parts * parts = ggml_cuda_fattn_parts_request;
+    GGML_ASSERT(!parts || !stream_k);
+
     GGML_ASSERT(Q->type == GGML_TYPE_F32);
     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
 
@@ -1659,11 +1676,16 @@ void launch_fattn(
             }
         }
 
+        if (parts) {
+            parallel_blocks = std::min(parallel_blocks, parts->max_blocks);
+            parts->used_blocks = parallel_blocks;
+        }
+
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
 
-        if (parallel_blocks > 1) {
+        if (parallel_blocks > 1 && !parts) {
             dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
             dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
         }
@@ -1701,7 +1723,8 @@ void launch_fattn(
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+        parts ? parts->parts : !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data,
+        parts ? parts->meta  : dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
@@ -1747,7 +1770,7 @@ void launch_fattn(
                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
         }
-    } else if (parallel_blocks > 1) {
+    } else if (parallel_blocks > 1 && !parts) {
         const dim3 block_dim_combine(DV, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
