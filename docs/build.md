@@ -12,6 +12,12 @@ For a ready-to-run binary instead of building, download the artifact of a run of
 It holds the main tools for `sm_61` and `sm_120`, the CUDA 12.8 runtime and cuBLAS DLLs and the
 MSVC runtime DLLs, so it runs with just the NVIDIA driver installed.
 
+The artifact contains machine code for exactly two GPU generations, `sm_61` (Pascal, e.g.
+GTX 1080) and `sm_120` (Blackwell consumer, e.g. RTX 5080), and no PTX. On any other NVIDIA
+generation (Turing `sm_75`, Ampere `sm_86`, Ada `sm_89`, Hopper, data-center Blackwell `sm_100`)
+the CUDA kernels fail with "no kernel image is available"; build it yourself for those, or start
+the workflow by hand with another `cuda_archs` input (for example `86-real;89-real`).
+
 ## Prerequisites
 
 - **Visual Studio 2022** (Community is fine) with the **Desktop development with C++** workload.

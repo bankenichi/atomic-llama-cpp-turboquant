@@ -77,10 +77,11 @@ Removed names must not return to maintained scripts or current docs:
 
 ## Build and validation
 
-CUDA can fail against bleeding-edge MSVC. Use Visual Studio 2022 v143. CI uses a
-Windows 2022 runner, CUDA, Blackwell code generation, and publishes the complete
-tool suite with CUDA runtime DLLs through the sole workflow
-`.github/workflows/windows-cuda.yml`.
+CUDA can fail against bleeding-edge MSVC. Use Visual Studio 2022 v143. CI is the sole
+workflow `.github/workflows/windows-cuda.yml` on a Windows 2022 runner: CUDA 12.8 with
+Pascal `sm_61` and Blackwell `sm_120` code generation. It publishes nothing; each run
+uploads a workflow artifact (kept 14 days) with the main tools, the CUDA runtime and cuBLAS
+DLLs and the MSVC runtime DLLs, and runs the CPU test subset of `ctest`.
 
 ```powershell
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a
