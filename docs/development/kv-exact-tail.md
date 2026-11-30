@@ -24,6 +24,11 @@ Options, both off by default:
   0 = off (default). With N = 0 nothing below exists and the cache is exactly the plain quantized one.
 - `--kv-head M` (`LLAMA_ARG_KV_HEAD`): the first M positions written to a sequence stay exact for as
   long as they exist. Only read when the tail is on; default 128; 0 disables the head.
+- `--kv-tail-reserve R` (`LLAMA_ARG_KV_TAIL_RESERVE`): the rollback reserve, rows kept exact past the
+  window (below). Default `max(64, N/8)`. Costs R F16 rows per sequence and attention layer, i.e.
+  `R * 2 * (n_embd_k_gqa' + n_embd_v_gqa')` bytes per layer and sequence: on the owner's class of model
+  about 30 KiB per row over all layers, so the default R = 128 at N = 1024 is about 4 MiB per sequence
+  (it is part of the 1,792 slots of the example below).
 
 Rule. For a query at position `p` and a key row at position `j` of the same sequence, the row is read
 exact when an exact copy of it exists and either `p - j < N` or the row is a head row (written at a
@@ -37,14 +42,19 @@ window has its exact copy, so this is exactly "the newest N and the first M posi
 - **The quantized cache stays complete.** Every row is written quantized exactly as today; the exact
   copies are additional. Nothing is ever re-quantized, and a row leaving the tail costs nothing.
 - **Sliding.** When a sequence grows, rows older than `N + R` positions behind its newest position lose
-  their exact copy (`R` = rollback reserve, 64). The extra R rows mean that a rollback of up to R
-  positions (rejected speculative drafts, `seq_rm` of the newest tokens) finds the rows that re-enter the
-  window still exact.
+  their exact copy (`R` = rollback reserve, `--kv-tail-reserve`). The extra R rows mean that a rollback of
+  up to R positions (rejected speculative drafts, `seq_rm` of the newest tokens) finds the rows that
+  re-enter the window still exact.
 - **Deeper rollback.** A rollback deeper than R (for example the server reusing a cached prompt that
-  diverges more than 64 tokens before its end) makes rows re-enter the window whose copies were already
+  diverges more than R tokens before its end) makes rows re-enter the window whose copies were already
   dropped. They are read quantized until they leave the window again; new rows are exact as usual. The
-  cache counts such rows and logs them once per event (`kv tail: ... rows inside the window have no exact
-  copy`). This is the only way the rule above is weaker than "always the newest N".
+  cache counts them for every ubatch (rows of the ubatch's sequences inside the window of one of its
+  queries that have no copy), sums the counts, and logs a warning when such rows appear or grow in number
+  (`kv tail: ... rows inside the window have no exact copy and are read quantized until they leave it`;
+  while the same rows age out, the per-ubatch line is debug output). The counts are available through
+  `llama_kv_tail_missed` (last ubatch) and `llama_kv_tail_missed_total` (sum) in `llama-ext.h`, and
+  `llama_perf_context_print` prints the sum (`kv tail misses`). This is the only way the rule above is
+  weaker than "always the newest N"; a larger R moves the point where it starts.
 - **Context shift** (`seq_rm` of a middle range plus `seq_add` of the rest): the window moves with the
   positions, `p - j` is unchanged for the shifted tail, so its rows stay exact. Exact K rows get the same
   RoPE shift as the quantized rows. Head rows that are removed lose their copy; rows shifted down into
@@ -77,14 +87,14 @@ a multiple of 128). Host-side tables per stream: `cell -> slot`, `slot -> cell`,
 and a free list.
 
 ```
-S = pad256( n_seq_per_stream * (M + N + R) + n_ubatch )      R = 64
+S = pad256( n_seq_per_stream * (M + N + R) + n_ubatch )      R = --kv-tail-reserve, default max(64, N/8)
 bytes = sum over attention layers of  n_stream * S * 2 * (n_embd_k_gqa' + n_embd_v_gqa')
 ```
 
 `n_seq_per_stream` is `n_seq_max` for a unified cache and 1 otherwise. The `n_ubatch` term holds the rows
 of the batch being processed: they need a slot before the rows they push out of the window can be
 released. The padding to 256 lets `n_kv + S` keep the FlashAttention KV stride. Example: 1 sequence,
-N = 1024, M = 128, n_ubatch = 512: `S = pad256(1216 + 512) = 1792` rows. The cache logs the tail size at
+N = 1024, M = 128, R = 128 (the default for N = 1024), n_ubatch = 512: `S = pad256(1280 + 512) = 1792` rows. The cache logs the tail size at
 start-up next to the KV buffer sizes, and it is part of the memory breakdown and the fit estimate.
 
 Rows are written in the domain the attention reads: after the model's RoPE, the K mean-centering bias
@@ -235,7 +245,9 @@ where `v_trans` is 0) instead of misreading it. Loading:
   cache, (c) logits for a prompt longer than N equal a reference that holds exactly the rows older than N
   quantized, built in the test from the context's own state, (d) state round trip with the tail and an
   old state without it, (e) context shift, sequence removal and a rollback inside the tail keep (c),
-  (f) the reported tail size matches the formula.
+  (f) the reported tail size matches the formula (default and explicit reserve), (g) after a rollback
+  within the reserve no row inside the window lacks its copy, after a deeper one the cache counts exactly
+  the rows the reference state finds without a copy (and the logits still match the reference).
 - `test-kv-tail-k` (`--k-sensitive`, the same models written with larger weights, where K changes the
   attention): an all-exact turbo cache equals F16 up to rounding (the exact K rows are in the rotated
   basis) and (c) separates from an off-by-one window.
@@ -253,7 +265,7 @@ attention cache (at most `960 Mi * 2 B = 1,920 MiB`, less by the indexer share, 
 |---|---|---|
 | 256  | 1024 | 30 MiB |
 | 1024 | 1792 | 53 MiB |
-| 4096 | 4864 | 143 MiB |
+| 4096 | 5376 | 158 MiB |
 
 The server log prints the exact figure (`KV tail buffer size`, `exact tail: ... MiB`).
 

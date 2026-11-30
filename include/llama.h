@@ -464,9 +464,12 @@ extern "C" {
         // exact KV tail [EXPERIMENTAL]: F16 copies of the newest kv_tail positions of every sequence next to a quantized
         // KV cache, read instead of the quantized rows (0 = off). kv_head: the first positions of a sequence kept exact
         // as well while the tail is on. Needs flash attention. See docs/development/kv-exact-tail.md.
+        // kv_tail_reserve: rows kept exact past the window, so that a rollback of up to that many positions finds the
+        // rows re-entering the window exact (-1 = max(64, kv_tail/8)); costs that many F16 rows per sequence and layer.
         // (at the end of the struct, so code that mirrors the fields before them keeps its layout)
         int32_t kv_tail;
         int32_t kv_head;
+        int32_t kv_tail_reserve;
     };
 
     struct llama_model_tensor_override {

@@ -2486,6 +2486,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_HEAD"));
     add_opt(common_arg(
+        {"--kv-tail-reserve"}, "R",
+        "with --kv-tail: keep R more positions of every sequence exact past the window, so that a rollback of up to R\n"
+        "positions (rejected drafts, a reused prompt that diverges near its end) finds the rows re-entering the window\n"
+        "exact; costs R F16 rows per sequence and attention layer (default: max(64, N/8))",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-tail-reserve must be >= 0");
+            }
+            params.kv_tail_reserve = value;
+        }
+    ).set_env("LLAMA_ARG_KV_TAIL_RESERVE"));
+    add_opt(common_arg(
         {"--kv-mean-center"}, "FNAME",
         "path to a K-cache mean-centering bias file (GGUF), generated with tools/kv-mean-center\n"
         "subtracts a fixed per-(head,channel) bias from K before it is quantized into the cache;\n"

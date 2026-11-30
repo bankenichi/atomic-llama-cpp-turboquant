@@ -171,6 +171,10 @@ LLAMA_API bool llama_context_draft_owns_target_positions(const struct llama_cont
 LLAMA_API size_t   llama_kv_tail_bytes  (const struct llama_context * ctx);
 LLAMA_API uint32_t llama_kv_tail_slots  (const struct llama_context * ctx); // slots per stream
 LLAMA_API uint32_t llama_kv_tail_used   (const struct llama_context * ctx, uint32_t stream); // rows with an exact copy
+// rows of the sequences of a batch inside the window of one of its queries that had no exact copy (read quantized):
+// for the last batch, and summed over every batch so far (also printed by llama_perf_context_print)
+LLAMA_API uint32_t llama_kv_tail_missed      (const struct llama_context * ctx);
+LLAMA_API uint64_t llama_kv_tail_missed_total(const struct llama_context * ctx);
 LLAMA_API size_t   llama_kv_attn_bytes  (const struct llama_context * ctx);
 
 // (llama_get_embeddings_nextn / _ith, llama_set_embeddings_layer_inp, llama_get_embeddings_layer_inp and

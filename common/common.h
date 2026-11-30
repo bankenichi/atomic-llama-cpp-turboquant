@@ -638,6 +638,7 @@ struct common_params {
     // first positions read exact while the tail is on
     int32_t kv_tail = 0;
     int32_t kv_head = 128;
+    int32_t kv_tail_reserve = -1; // -1: max(64, kv_tail/8)
 
     // path to a K-cache mean-centering bias file (GGUF), or empty to disable.
     // only takes effect when cache_type_k == GGML_TYPE_Q4_0; see docs/kv-mean-center.md

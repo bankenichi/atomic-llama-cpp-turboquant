@@ -15,7 +15,9 @@
 //   (d) state save and restore with the tail round-trips bit for bit; a state written without a tail still loads
 //       into a tail context, and a tail state into a context without one
 //   (e) (c) still holds after a rollback inside the tail, a context shift and the removal of a second sequence
-//   (f) the tail size matches the formula of the design note
+//   (f) the tail size matches the formula of the design note (default and explicit rollback reserve)
+//   (g) rows inside the window without an exact copy are counted by the cache: none after a rollback within the
+//       reserve, the expected rows after a deeper one (the same number the reference state finds), read quantized
 // plus: the configurations the first version refuses (no flash attention, F16 K and V, --split-mode tensor) fail at
 // context creation, and with turbo caches (stored rotated, so not bit-identical) a tail covering the context stays
 // close to an F16 cache.
@@ -61,6 +63,7 @@ struct ctx_opts {
     ggml_type type_v   = GGML_TYPE_F16;
     int32_t   kv_tail  = 0;
     int32_t   kv_head  = 0;
+    int32_t   kv_tail_reserve = -1;
     uint32_t  n_ctx    = 256;
     uint32_t  n_ubatch = 16;
     uint32_t  n_seq    = 1;
@@ -79,6 +82,7 @@ static llama_context * make_ctx(llama_model * model, const ctx_opts & o) {
     cp.type_v          = o.type_v;
     cp.kv_tail         = o.kv_tail;
     cp.kv_head         = o.kv_head;
+    cp.kv_tail_reserve = o.kv_tail_reserve;
     cp.flash_attn_type = o.fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.kv_unified      = true;
     return llama_init_from_model(model, cp);
@@ -369,8 +373,10 @@ static std::vector<llama_token> make_tokens(int n, int n_vocab, uint32_t seed) {
 // (c): decode `toks` from position p0 one token at a time in ctx_tail and, from the state before each token, in an
 // F16 reference context; compare the logits. Returns the largest relative difference (and the smallest difference of
 // a reference with a window one position longer, which must be much larger).
+// n_missing_out: rows inside the window without an exact copy are expected (counted there) instead of failing the check
 static void check_against_reference(llama_context * ctx_tail, llama_context * ctx_ref, const std::vector<llama_token> & toks,
-        size_t i0, size_t i1, llama_pos p0, const tail_rule & base, const char * what, double tol, double separation) {
+        size_t i0, size_t i1, llama_pos p0, const tail_rule & base, const char * what, double tol, double separation,
+        int * n_missing_out = nullptr) {
     double worst = 0.0;
     // the largest change a window one position longer makes: an off-by-one in the window shows at least there
     double contrast = 0.0;
@@ -412,7 +418,11 @@ static void check_against_reference(llama_context * ctx_tail, llama_context * ct
         }
     }
     printf("  %-44s max rel diff %.2e (window one longer: up to %.2e), rows without copy %d\n", what, worst, contrast, n_missing);
-    CHECK(n_missing == 0, "%s: %d rows inside the window had no exact copy", what, n_missing);
+    if (n_missing_out) {
+        *n_missing_out = n_missing;
+    } else {
+        CHECK(n_missing == 0, "%s: %d rows inside the window had no exact copy", what, n_missing);
+    }
     CHECK(worst <= tol, "%s: logits differ from the reference by %.3e > %.1e", what, worst, tol);
     // the agreement must be much closer than what an off-by-one window would give, or the check proves nothing
     CHECK(separation == 0.0 || contrast >= separation*worst,
@@ -754,11 +764,12 @@ static void run_model(const std::string & dir, const model_case & mc) {
         llama_free(cp);
     }
 
-    // (f) the tail size: S = pad256(n_seq*(M + N + 64) + n_ubatch), capped at the cache size, and S F16 rows per layer
-    // and stream, i.e. S/kv_size of an F16 cache of the same layers
+    // (f) the tail size: S = pad256(n_seq*(M + N + R) + n_ubatch) with R = max(64, N/8) or as given, capped at the cache
+    // size, and S F16 rows per layer and stream, i.e. S/kv_size of an F16 cache of the same layers
     {
-        struct sz { int32_t N, M; uint32_t n_seq, n_ubatch, n_ctx; };
-        for (const sz & z : { sz{ 8, 3, 1, 16, 1024 }, sz{ 300, 128, 1, 64, 2048 }, sz{ 100, 16, 2, 32, 1024 }, sz{ 2000, 128, 1, 512, 1024 } }) {
+        struct sz { int32_t N, M; uint32_t n_seq, n_ubatch, n_ctx; int32_t R; };
+        for (const sz & z : { sz{ 8, 3, 1, 16, 1024, -1 }, sz{ 300, 128, 1, 64, 2048, -1 }, sz{ 100, 16, 2, 32, 1024, -1 },
+                              sz{ 2000, 128, 1, 512, 1024, -1 }, sz{ 1500, 128, 1, 64, 4096, -1 }, sz{ 300, 16, 1, 16, 2048, 10 } }) {
             ctx_opts o;
             o.type_k   = mc.qsa ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
             o.type_v   = GGML_TYPE_Q8_0;
@@ -767,6 +778,7 @@ static void run_model(const std::string & dir, const model_case & mc) {
             o.n_seq    = z.n_seq;
             o.n_ubatch = z.n_ubatch;
             o.n_ctx    = z.n_ctx;
+            o.kv_tail_reserve = z.R;
             ctx_opts o16 = o;
             o16.type_k  = GGML_TYPE_F16;
             o16.type_v  = GGML_TYPE_F16;
@@ -775,20 +787,74 @@ static void run_model(const std::string & dir, const model_case & mc) {
             llama_context * c16 = make_ctx(model, o16);
             CHECK(c && c16, "(f) context creation failed");
             if (c && c16) {
-                const uint64_t want_raw = (uint64_t) z.n_seq*(z.M + z.N + 64) + z.n_ubatch;
+                const uint32_t R        = z.R >= 0 ? (uint32_t) z.R : std::max<uint32_t>(64, (uint32_t) z.N/8);
+                const uint64_t want_raw = (uint64_t) z.n_seq*(z.M + z.N + R) + z.n_ubatch;
                 const uint32_t want_s   = (uint32_t) std::min<uint64_t>(GGML_PAD(want_raw, 256), GGML_PAD(z.n_ctx, 256));
                 const uint32_t s        = llama_kv_tail_slots(c);
                 const size_t   bytes    = llama_kv_tail_bytes(c);
                 const size_t   f16      = llama_kv_attn_bytes(c16);
                 const size_t   want_b   = f16/z.n_ctx*s;
-                printf("  (f) N=%d M=%d seqs=%u ubatch=%u ctx=%u: %u slots (formula %u), %zu bytes (formula %zu)\n",
-                        z.N, z.M, z.n_seq, z.n_ubatch, z.n_ctx, s, want_s, bytes, want_b);
+                printf("  (f) N=%d M=%d R=%u seqs=%u ubatch=%u ctx=%u: %u slots (formula %u), %zu bytes (formula %zu)\n",
+                        z.N, z.M, R, z.n_seq, z.n_ubatch, z.n_ctx, s, want_s, bytes, want_b);
                 CHECK(s == want_s, "(f) %u slots, formula %u", s, want_s);
                 CHECK(bytes == want_b, "(f) %zu bytes, formula %zu", bytes, want_b);
             }
             llama_free(c);
             llama_free(c16);
         }
+    }
+
+    // (g) the count of rows inside the window without an exact copy, N = 8, M = 3, reserve R = 4, prompt in ubatches of
+    // 16 (the plain cache only: the recurrent state of the hybrid models cannot roll back without snapshots).
+    // After 40 positions the copies cover 20..39 and the head 0..2 (the release before the last ubatch kept
+    // positions > 31 - (N + R)).
+    //  - rollback of 3 (within R): remove 37..39 and decode position 37; the release keeps 25..36, the window
+    //    30..37 is exact: nothing counted.
+    //  - rollback of 17 (deeper): remove 20..37 and decode 20..27 one at a time; 20..24 were released above and
+    //    25..37 went with their cells, so the window of position p misses positions max(13, p - 7)..19: 7, 6, .., 1, 0
+    //    rows, 28 in all, read quantized. The reference built from the state finds the same rows without a copy, and
+    //    the logits still match it.
+    if (mc.can_shift) {
+        ctx_opts o;
+        o.type_k          = GGML_TYPE_Q4_0;
+        o.type_v          = GGML_TYPE_Q4_0;
+        o.kv_tail         = 8;
+        o.kv_head         = 3;
+        o.kv_tail_reserve = 4;
+        o.n_seq           = 1;
+        ctx_opts o_ref;
+        llama_context * c   = make_ctx(model, o);
+        llama_context * ref = make_ctx(model, o_ref);
+        CHECK(c && ref, "(g) context creation failed");
+        if (c && ref) {
+            llama_memory_t mem = llama_get_memory(c);
+            CHECK(decode(c, toks, 0, 40, 0, 0, 16, nullptr), "(g) prompt decode failed");
+            const uint64_t t0 = llama_kv_tail_missed_total(c);
+
+            CHECK(llama_memory_seq_rm(mem, 0, 37, -1), "(g) rollback refused");
+            CHECK(decode(c, toks, 50, 51, 37, 0, 1, nullptr), "(g) decode failed");
+            const uint32_t m_within = llama_kv_tail_missed(c);
+            const uint64_t t1 = llama_kv_tail_missed_total(c);
+
+            CHECK(llama_memory_seq_rm(mem, 0, 20, -1), "(g) rollback refused");
+            int n_ref_missing = 0;
+            check_against_reference(c, ref, toks, 60, 68, 20, tail_rule{ 0, 8, 3 }, "(g) after a rollback of 17", 1e-4, 0.0, &n_ref_missing);
+            const uint64_t t2 = llama_kv_tail_missed_total(c);
+            const uint32_t m_last = llama_kv_tail_missed(c);
+            // the reference counts a missing row once per layer and per K and V
+            const int per_row  = 2*llama_model_n_layer(model);
+            const int ref_rows = n_ref_missing/per_row;
+
+            printf("  (g) rows without copy: rollback of 3: %u (total +%llu), rollback of 17: %llu over 8 tokens "
+                    "(reference state: %d), last %u\n", m_within, (unsigned long long) (t1 - t0),
+                    (unsigned long long) (t2 - t1), ref_rows, m_last);
+            CHECK(m_within == 0 && t1 == t0, "(g) a rollback within the reserve left %u rows without copy", m_within);
+            CHECK(t2 - t1 == 28, "(g) a rollback of 17 counted %llu rows without copy, expected 28", (unsigned long long) (t2 - t1));
+            CHECK(n_ref_missing % per_row == 0 && ref_rows == 28, "(g) the reference state found %d rows without copy, expected 28", ref_rows);
+            CHECK(m_last == 0, "(g) %u rows still without copy after the window passed", m_last);
+        }
+        llama_free(c);
+        llama_free(ref);
     }
 
     // refused configurations

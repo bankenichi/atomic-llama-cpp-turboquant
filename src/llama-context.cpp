@@ -219,6 +219,8 @@ llama_context::llama_context(
 
     cparams.kv_tail = params.kv_tail > 0 ? (uint32_t) params.kv_tail : 0;
     cparams.kv_head = params.kv_head > 0 ? (uint32_t) params.kv_head : 0;
+    cparams.kv_tail_reserve = params.kv_tail_reserve >= 0 ? (uint32_t) params.kv_tail_reserve :
+        std::max<uint32_t>(64, cparams.kv_tail/8);
 
     // the exact tail is a quality option of a model's own cache: draft heads (MTP contexts, DFlash, DSpark, EAGLE3,
     // Gemma assistant drafts) do not get one, even when they are created from the same parameters
@@ -593,7 +595,7 @@ llama_context::llama_context(
                         "and DSV4 caches and models without an attention KV cache are not supported in this version)");
             }
             std::string err;
-            if (!kv->tail_enable(cparams.kv_tail, cparams.kv_head, cparams.n_ubatch, err)) {
+            if (!kv->tail_enable(cparams.kv_tail, cparams.kv_head, cparams.kv_tail_reserve, cparams.n_ubatch, err)) {
                 throw std::runtime_error("--kv-tail is not supported for this model's cache: " + err);
             }
             // the tail mask has one column per cell plus one per slot; the per-sequence cell lists of kv_rows
@@ -5019,6 +5021,7 @@ llama_context_params llama_context_default_params() {
         /*.ctx_other                   =*/ nullptr,
         /*.kv_tail                     =*/ 0,
         /*.kv_head                     =*/ 128,
+        /*.kv_tail_reserve             =*/ -1,
     };
 
     return result;
@@ -5781,6 +5784,14 @@ void llama_perf_context_print(const llama_context * ctx) {
     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
     LLAMA_LOG_INFO("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
+
+    // exact KV tail: rows inside a query window that had no exact copy (after rollbacks deeper than the reserve)
+    llama_memory_t mem = ctx ? llama_get_memory(ctx) : nullptr;
+    llama_kv_cache * kv = mem ? mem->get_kv_tail_cache() : nullptr;
+    if (kv && kv->has_tail()) {
+        LLAMA_LOG_INFO("%s:  kv tail misses = %10llu    rows inside the window read quantized (sum over batches)\n",
+                __func__, (unsigned long long) kv->tail_missed_sum());
+    }
 }
 
 void llama_perf_context_reset(llama_context * ctx) {
@@ -5881,6 +5892,16 @@ uint32_t llama_kv_tail_slots(const struct llama_context * ctx) {
 uint32_t llama_kv_tail_used(const struct llama_context * ctx, uint32_t stream) {
     llama_kv_cache * kv = llama_context_kv_tail_cache(ctx);
     return kv && kv->has_tail() ? kv->tail_used_slots(stream) : 0;
+}
+
+uint32_t llama_kv_tail_missed(const struct llama_context * ctx) {
+    llama_kv_cache * kv = llama_context_kv_tail_cache(ctx);
+    return kv && kv->has_tail() ? kv->tail_missed_last() : 0;
+}
+
+uint64_t llama_kv_tail_missed_total(const struct llama_context * ctx) {
+    llama_kv_cache * kv = llama_context_kv_tail_cache(ctx);
+    return kv && kv->has_tail() ? kv->tail_missed_sum() : 0;
 }
 
 size_t llama_kv_attn_bytes(const struct llama_context * ctx) {

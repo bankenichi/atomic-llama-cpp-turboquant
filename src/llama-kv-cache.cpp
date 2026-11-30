@@ -2584,15 +2584,11 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
 // exact tail (docs/development/kv-exact-tail.md)
 //
 
-// rows kept exact past the window, so that a rollback of up to this many positions (rejected speculative drafts,
-// removing the newest tokens) finds the rows that re-enter the window still exact
-static constexpr uint32_t LLAMA_KV_TAIL_RESERVE = 64;
-
 static bool llama_kv_tail_type_is_exact(ggml_type type) {
     return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32;
 }
 
-bool llama_kv_cache::tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_ubatch, std::string & err) {
+bool llama_kv_cache::tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_reserve, uint32_t n_ubatch, std::string & err) {
     GGML_ASSERT(n_tail > 0);
     GGML_ASSERT(tail_n == 0 && "the exact tail is enabled once");
 
@@ -2633,14 +2629,15 @@ bool llama_kv_cache::tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_ub
     const uint32_t kv_size      = get_size();
     const uint32_t n_seq_stream = n_stream == 1 ? n_seq_max : 1;
 
-    // every sequence of a stream: M head rows and N + R window rows; plus the rows of one ubatch, which need their
-    // slots before the rows they push out of the window are released. A cell holds at most one slot, so more slots
-    // than cells are never needed.
-    const uint64_t n_slots = (uint64_t) n_seq_stream*(n_head + n_tail + LLAMA_KV_TAIL_RESERVE) + n_ubatch;
+    // every sequence of a stream: M head rows and N + R window rows (R: the rollback reserve, rows kept exact past the
+    // window so that a rollback of up to R positions finds the rows that re-enter the window still exact); plus the
+    // rows of one ubatch, which need their slots before the rows they push out of the window are released. A cell
+    // holds at most one slot, so more slots than cells are never needed.
+    const uint64_t n_slots = (uint64_t) n_seq_stream*(n_head + n_tail + n_reserve) + n_ubatch;
 
     tail_n    = n_tail;
     tail_m    = n_head;
-    tail_r    = LLAMA_KV_TAIL_RESERVE;
+    tail_r    = n_reserve;
     tail_size = (uint32_t) std::min<uint64_t>(GGML_PAD(n_slots, 256), GGML_PAD(kv_size, 256));
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
@@ -2846,6 +2843,50 @@ void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & u
             LLAMA_LOG_WARN("%s: kv tail: %u slots per stream are not enough for the rows inside the window (rows sharing "
                     "positions?): %u older rows are read quantized from now on\n", __func__, tail_size, n_evicted);
         }
+    }
+
+    // rows inside the window of a query of this ubatch that have no exact copy: after a rollback deeper than the
+    // reserve, an older state without copies, or evictions as above. They are read quantized (the mask finds no
+    // slot); counted per ubatch, summed, and logged: a warning when such rows appear or grow in number, debug output
+    // while the same rows age out of the window
+    uint32_t n_missed = 0;
+    {
+        llama_pos p_lo[LLAMA_MAX_SEQ];
+        llama_pos p_hi[LLAMA_MAX_SEQ];
+        std::fill(p_lo, p_lo + LLAMA_MAX_SEQ, std::numeric_limits<llama_pos>::max());
+        std::fill(p_hi, p_hi + LLAMA_MAX_SEQ, (llama_pos) -1);
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                const llama_seq_id q = ubatch.seq_id[i][k];
+                p_lo[q] = std::min(p_lo[q], ubatch.pos[i]);
+                p_hi[q] = std::max(p_hi[q], ubatch.pos[i]);
+            }
+        }
+        for (uint32_t q = 0; q < n_seq_max; ++q) {
+            if (p_hi[q] < 0) {
+                continue;
+            }
+            const uint32_t strm = seq_to_stream[q];
+            const auto & cells = v_cells[strm];
+            const auto & ts    = tail_streams[strm];
+            const auto & sp    = cells.seq_pos_get((llama_seq_id) q);
+            // the union of the windows of the sequence's queries in this ubatch: positions (p_lo - N, p_hi]
+            for (auto it = sp.lower_bound({ p_lo[q] - (llama_pos) tail_n + 1, 0 }); it != sp.end() && it->first <= p_hi[q]; ++it) {
+                const uint32_t c    = it->second;
+                const int32_t  slot = ts.cell_slot[c];
+                n_missed += slot < 0 || ts.slot_cell[slot] != (int32_t) c ? 1 : 0;
+            }
+        }
+    }
+    const uint32_t n_missed_prev = tail_missed_ubatch;
+    tail_missed_ubatch = n_missed;
+    tail_missed_total += n_missed;
+    if (n_missed > n_missed_prev) {
+        LLAMA_LOG_WARN("%s: kv tail: %u rows inside the window have no exact copy and are read quantized until they "
+                "leave it (a rollback deeper than the reserve of %u positions, a state saved without the tail, or rows "
+                "sharing positions); %llu so far\n", __func__, n_missed, tail_r, (unsigned long long) tail_missed_total);
+    } else if (n_missed > 0) {
+        LLAMA_LOG_DEBUG("%s: kv tail: %u rows inside the window have no exact copy\n", __func__, n_missed);
     }
 }
 

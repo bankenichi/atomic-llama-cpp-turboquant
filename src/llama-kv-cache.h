@@ -261,16 +261,24 @@ public:
 
     llama_kv_cache * get_kv_tail_cache() override { return this; }
 
-    // allocate the tail buffers and turn the tail on; n_ubatch sizes the slots of the rows of one ubatch
+    // allocate the tail buffers and turn the tail on; n_reserve rows per sequence are kept exact past the window (so a
+    // rollback of up to that many positions keeps them), n_ubatch sizes the slots of the rows of one ubatch
     // returns false with the reason when this cache cannot take a tail
-    bool tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_ubatch, std::string & err);
+    bool tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_reserve, uint32_t n_ubatch, std::string & err);
 
     bool     has_tail()        const { return tail_n > 0; }
     size_t   size_bytes_kv()   const { return size_k_bytes() + size_v_bytes(); }
     uint32_t get_tail_n()      const { return tail_n; }
     uint32_t get_tail_head()   const { return tail_m; }
     uint32_t get_tail_slots()  const { return tail_size; } // slots per stream (S)
+    uint32_t get_tail_reserve() const { return tail_r; }
     size_t   tail_size_bytes() const;
+
+    // rows of the sequences of a ubatch inside the window of one of its queries without an exact copy (read quantized:
+    // after a rollback deeper than the reserve, an older state without copies, evicted rows): the last ubatch, and the
+    // sum over all ubatches
+    uint32_t tail_missed_last() const { return tail_missed_ubatch; }
+    uint64_t tail_missed_sum()  const { return tail_missed_total; }
 
     // rows of one stream that hold an exact copy, for tests and diagnostics
     uint32_t tail_used_slots(uint32_t strm) const;
@@ -475,6 +483,9 @@ private:
 
     mutable uint32_t tail_reads_body = 0; // attention reads of the cache while building graphs
     mutable uint32_t tail_reads_tail = 0; // ... that also read the tail
+
+    uint32_t tail_missed_ubatch = 0; // see tail_missed_last()
+    uint64_t tail_missed_total  = 0;
 
     void tail_free_slot(kv_tail_stream & ts, int32_t slot);
     void tail_reset(uint32_t strm);

@@ -65,6 +65,7 @@ struct llama_cparams {
 
     uint32_t kv_tail;        // exact KV tail: newest positions read exact (0 = off)
     uint32_t kv_head;        // exact KV tail: first positions read exact
+    uint32_t kv_tail_reserve; // exact KV tail: rows kept exact past the window for rollbacks
     bool no_perf;
     bool op_offload;
     bool kv_unified;
