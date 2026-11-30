@@ -189,15 +189,17 @@ jobs:
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           if errorlevel 1 exit /b 1
-          rem Ninja: the copy Visual Studio's CMake component installs, which vcvarsall puts on PATH
-          where ninja
-          if errorlevel 1 (
-            echo ::error::no ninja on PATH after vcvarsall: the runner image's Visual Studio has no CMake component
+          rem Ninja: the copy Visual Studio's CMake component installs on the runner image, named explicitly (the
+          rem image also has a Chocolatey ninja earlier on PATH)
+          set "NINJA=%VSINSTALLDIR%Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+          if not exist "%NINJA%" (
+            echo ::error::no %NINJA%: the runner image's Visual Studio has no CMake component
             exit /b 1
           )
-          ninja --version
+          "%NINJA%" --version
           rem GGML_NATIVE=OFF: the runner's CPU is not the target's; the CPU backend is built for AVX2/FMA/F16C.
           cmake -S . -B build -G "Ninja Multi-Config" ^
+            "-DCMAKE_MAKE_PROGRAM=%NINJA%" ^
             -DGGML_CUDA=ON ^
             "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHS%" ^
             -DGGML_NATIVE=OFF ^
@@ -219,7 +221,7 @@ jobs:
         shell: pwsh
         run: |
           $archive = 'build/ui/apps/chat/dist.tar.gz'
-          if (-not (Test-Path $archive)) { throw "no $archive: the UI was not provisioned from the prebuilt archive" }
+          if (-not (Test-Path $archive)) { throw "no ${archive}: the UI was not provisioned from the prebuilt archive" }
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
           if ($hash -ne $env:HF_UI_SHA256) { throw "web UI archive sha256 $hash, expected $env:HF_UI_SHA256 for $env:HF_UI_VERSION" }
           "web UI $env:HF_UI_VERSION archive sha256 matches"
