@@ -302,8 +302,15 @@ jobs:
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           if errorlevel 1 exit /b 1
           set "NINJA=%VSINSTALLDIR%Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+          rem jinja2 (small, pinned) so test-jinja-py is registered and compares the C++ renderer with Python's;
+          rem torch for test-conversion-fp8/test-kv-cache-scales is too heavy for this step (CMake warns that
+          rem they are not registered). The interpreter is passed to CMake so FindPython uses the same one.
+          python -m pip install --disable-pip-version-check --no-input --only-binary=:all: "jinja2==3.1.6"
+          if errorlevel 1 exit /b 1
+          for /f "delims=" %%P in ('python -c "import sys; print(sys.executable)"') do set "PYEXE=%%P"
           cmake -S . -B build-cpu -G "Ninja Multi-Config" ^
             "-DCMAKE_MAKE_PROGRAM=%NINJA%" ^
+            "-DPython3_EXECUTABLE=%PYEXE%" ^
             -DGGML_CUDA=OFF ^
             -DGGML_NATIVE=OFF ^
             -DLLAMA_CURL=OFF ^
