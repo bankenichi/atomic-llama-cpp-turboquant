@@ -149,6 +149,11 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
+    // a pass of the exact-KV-tail op (ggml_cuda_fattn_parts) needs at least two KV blocks per tile
+    if (ggml_cuda_fattn_parts_request != nullptr && n_kv_max <= 256) {
+        return false;
+    }
+
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
@@ -885,6 +890,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
+static size_t ggml_cuda_fattn_tail_alloc_size(int device, const ggml_tensor * dst);
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -895,14 +902,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
-    // with an exact tail the prompt-processing path converts into pool buffers (ggml_cuda_flash_attn_ext_tail);
-    // only the vector kernel's F16 fallback for an uncompiled K/V pair uses the space behind dst
+    // with an exact tail: the two passes' own scratch and their partial results (ggml_cuda_flash_attn_ext_tail)
     if (dst->src[6] != nullptr) {
-        const bool vec_fallback = ggml_cuda_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_VEC &&
-            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
-        if (!vec_fallback) {
-            return ggml_nbytes(dst);
-        }
+        return ggml_cuda_fattn_tail_alloc_size(device, dst);
     }
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
@@ -1068,23 +1070,26 @@ static void ggml_cuda_flash_attn_ext_pad72(ggml_backend_cuda_context & ctx, ggml
 // Exact KV tail (ggml_flash_attn_ext_add_tail, docs/development/kv-exact-tail.md)
 //
 // The op attends over the rows of K/V (the quantized cache) and the F16 rows of K_tail/V_tail in one softmax; the
-// mask has n_kv + n_tail columns. Two ways, picked from the kernel the selector chooses for the quantized rows alone:
-// - vector kernel (decode, small batches): the vector kernel runs once over K/V (its own type pair, sinks included)
-//   and once over the tail (F16 pair), both writing unnormalised partial results with their (max, sum); a combine
-//   kernel merges them. The quantized rows keep the arithmetic of the plain op.
-// - tile/MMA kernels (prompt processing): those convert quantized K/V to F16 before running. Here the conversion
-//   writes into a buffer that also holds the tail rows after each stream's n_kv rows, and the F16 kernel runs once
-//   over n_kv + n_tail rows with the whole mask.
+// mask has n_kv + n_tail columns. It runs as two FlashAttention passes, each with the kernel the selector picks for
+// that pass alone:
+// - the body: K/V with mask columns [0, n_kv) and the sinks, i.e. exactly the plain op's kernel and arithmetic
+//   (including the in-place quantized MMA kernel and the vector kernel's quantized dot products);
+// - the tail: K_tail/V_tail with mask columns [n_kv, n_kv + n_tail) and no sinks (they count once, with the body).
+// Both leave unnormalised partial results with their (max, sum) (ggml_cuda_fattn_parts: parallel blocks for the
+// vector and tile kernels, at least two stream-k blocks per tile merged per row for the MMA kernel), and
+// flash_attn_combine_two merges them into dst. No pass converts the quantized rows beyond what the plain op does.
+// The partial results live behind dst in the compute buffer (ggml_cuda_flash_attn_ext_get_alloc_size).
 
 thread_local ggml_cuda_fattn_parts * ggml_cuda_fattn_parts_request = nullptr;
 
-// merge of two sets of partial results (layout as for flash_attn_combine_results) into the final rows
+// merge of two sets of partial results (layout as for flash_attn_combine_results) into the final rows; parts_a may
+// be dst itself when it holds one entry per row (each thread reads its element before writing it)
 template <int D>
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_combine_two(
-        const float  * __restrict__ parts_a, const float2 * __restrict__ meta_a, const int blocks_a,
+        const float  * parts_a, const float2 * __restrict__ meta_a, const int blocks_a,
         const float  * __restrict__ parts_b, const float2 * __restrict__ meta_b, const int blocks_b,
-        float * __restrict__ dst) {
+        float * dst) {
     const int ne01 = gridDim.x;
     const int ne02 = gridDim.y;
 
@@ -1146,192 +1151,130 @@ static ggml_tensor ggml_cuda_fattn_tail_body_op(const ggml_tensor * dst, ggml_te
     return op;
 }
 
-// F16 K/V of n_kv + n_tail rows per stream, laid out like the cache: [D, n_rows, H, ns] with token stride H*D
-static ggml_tensor ggml_cuda_fattn_tail_union_desc(const ggml_tensor * src, const int64_t n_rows, void * data) {
-    ggml_tensor t = *src;
-    t.type      = GGML_TYPE_F16;
-    t.ne[1]     = n_rows;
-    t.nb[0]     = sizeof(half);
-    t.nb[2]     = t.ne[0]*sizeof(half);
-    t.nb[1]     = t.ne[2]*t.nb[2];
-    t.nb[3]     = t.ne[1]*t.nb[1];
-    t.data      = data;
-    t.view_src  = nullptr;
-    t.view_offs = 0;
-    t.buffer    = nullptr;
-    return t;
+// the op over the tail rows alone: mask columns [n_kv, n_kv + n_tail), no sinks
+static ggml_tensor ggml_cuda_fattn_tail_tail_op(const ggml_tensor * dst, ggml_tensor & mask_tail) {
+    mask_tail = ggml_cuda_fattn_tail_mask_view(dst->src[3], dst->src[1]->ne[1], dst->src[6]->ne[1]);
+    ggml_tensor op = *dst;
+    op.src[1] = dst->src[6];
+    op.src[2] = dst->src[7];
+    op.src[3] = &mask_tail;
+    op.src[4] = nullptr;
+    op.src[6] = nullptr;
+    op.src[7] = nullptr;
+    return op;
 }
 
-// one block per row of the union: row t < n_kv of stream s and head h comes from src (any type with a to_fp16 row
-// converter, rows of the given strides), row t >= n_kv from the F16 tail
-static __global__ void k_fattn_tail_union_copy_f16(
-        const char * __restrict__ tail, half * __restrict__ dst, const int D, const int64_t n_kv, const int64_t n_rows,
-        const int64_t H, const size_t nbt1, const size_t nbt2, const size_t nbt3) {
-    const int64_t row = blockIdx.x;          // over n_tail*H*ns
-    const int64_t n_tail = n_rows - n_kv;
-    const int64_t it = row % n_tail;
-    const int64_t h  = (row / n_tail) % H;
-    const int64_t s  = row / (n_tail*H);
-    const half * src_row = (const half *) (tail + it*nbt1 + h*nbt2 + s*nbt3);
-    half * dst_row = dst + ((s*n_rows + n_kv + it)*H + h)*D;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        dst_row[i] = src_row[i];
+// partial-result entries per row reserved for one pass: one for the MMA kernel (its blocks are merged per row), else
+// as many parallel blocks as fill the GPU for few rows (decode), within 16 MiB per pass (one block per row for
+// prompt-sized batches); launch_fattn never uses more than this
+static int ggml_cuda_fattn_tail_max_blocks(const int device, const ggml_tensor * op) {
+    if (ggml_cuda_get_best_fattn_kernel(device, op) == BEST_FATTN_KERNEL_MMA_F16) {
+        return 1;
     }
+    const int64_t nrows  = ggml_nrows(op);
+    const int64_t DV     = op->src[2]->ne[0];
+    const int64_t n_kv   = op->src[1]->ne[1];
+    const int64_t budget = (int64_t(16) << 20)/int64_t(sizeof(float));
+    const int64_t by_mem = std::max<int64_t>(1, budget/std::max<int64_t>(1, nrows*DV));
+    const int64_t by_kv  = std::max<int64_t>(1, n_kv/32); // no kernel takes fewer than 32 KV rows per block
+    return (int) std::min<int64_t>(std::min<int64_t>(by_mem, by_kv), 1024);
 }
 
-// a KV cache view: per stream, the n_kv rows of all heads are one contiguous run
-static bool ggml_cuda_fattn_tail_cache_like(const ggml_tensor * t) {
-    const int64_t D = t->ne[0];
-    const int64_t H = t->ne[2];
-    return t->nb[0] == ggml_type_size(t->type) && t->nb[2] == ggml_row_size(t->type, D) &&
-        t->nb[1] == (size_t) H*t->nb[2] && (D*H) % ggml_blck_size(t->type) == 0;
+// where the passes leave their partial results, as byte offsets from dst->data
+struct ggml_cuda_fattn_tail_layout {
+    int    blocks_a; // entries per row of the body pass
+    int    blocks_b; // entries per row of the tail pass
+    bool   a_in_dst; // the body pass (MMA kernel, one entry per row) writes into dst itself
+    size_t parts_a;
+    size_t meta_a;
+    size_t parts_b;
+    size_t meta_b;
+    size_t end;      // total allocation of dst
+};
+
+static ggml_cuda_fattn_tail_layout ggml_cuda_fattn_tail_get_layout(const int device, const ggml_tensor * dst) {
+    ggml_tensor mask_body;
+    ggml_tensor mask_tail;
+    const ggml_tensor body = ggml_cuda_fattn_tail_body_op(dst, mask_body);
+    const ggml_tensor tail = ggml_cuda_fattn_tail_tail_op(dst, mask_tail);
+
+    const size_t nrows = ggml_nrows(dst);
+    const size_t DV    = dst->src[2]->ne[0];
+
+    ggml_cuda_fattn_tail_layout l = {};
+    l.blocks_a = ggml_cuda_fattn_tail_max_blocks(device, &body);
+    l.blocks_b = ggml_cuda_fattn_tail_max_blocks(device, &tail);
+    l.a_in_dst = ggml_cuda_get_best_fattn_kernel(device, &body) == BEST_FATTN_KERNEL_MMA_F16;
+
+    // first what the passes' kernels keep behind dst themselves (F16 copies of K/V where a kernel needs them); the
+    // passes run one after the other and share that space
+    size_t off = std::max(ggml_cuda_flash_attn_ext_get_alloc_size(device, &body), ggml_cuda_flash_attn_ext_get_alloc_size(device, &tail));
+    auto take = [&off](const size_t n) {
+        off = GGML_PAD(off, 128);
+        const size_t at = off;
+        off += n;
+        return at;
+    };
+    l.parts_a = l.a_in_dst ? 0 : take(nrows*l.blocks_a*DV*sizeof(float));
+    l.meta_a  = take(nrows*l.blocks_a*sizeof(float2));
+    l.parts_b = take(nrows*l.blocks_b*DV*sizeof(float));
+    l.meta_b  = take(nrows*l.blocks_b*sizeof(float2));
+    l.end     = off;
+    return l;
 }
 
-// whether the quantized rows of t can be converted into the F16 union
-static bool ggml_cuda_fattn_tail_union_ok(const ggml_tensor * t) {
-    if (ggml_cuda_fattn_tail_cache_like(t)) {
-        return t->type == GGML_TYPE_F16 || ggml_get_to_fp16_cuda(t->type) != nullptr;
-    }
-    return t->type != GGML_TYPE_F16 && ggml_get_to_fp16_nc_cuda(t->type) != nullptr;
-}
-
-static void ggml_cuda_fattn_tail_build_union(ggml_backend_cuda_context & ctx, const ggml_tensor * body, const ggml_tensor * tail,
-        half * dst, const int64_t n_rows) {
-    cudaStream_t stream = ctx.stream();
-
-    const int64_t D  = body->ne[0];
-    const int64_t nk = body->ne[1];
-    const int64_t H  = body->ne[2];
-    const int64_t ns = body->ne[3];
-
-    const size_t ts = ggml_type_size(body->type);
-
-    // the quantized rows: one stream at a time if a stream's n_kv rows are one contiguous run (a KV cache view),
-    // else through a contiguous temporary
-    GGML_ASSERT(ggml_cuda_fattn_tail_union_ok(body));
-    if (ggml_cuda_fattn_tail_cache_like(body)) {
-        for (int64_t s = 0; s < ns; ++s) {
-            const char * src = (const char *) body->data + s*body->nb[3];
-            half * out = dst + s*n_rows*H*D;
-            if (body->type == GGML_TYPE_F16) {
-                CUDA_CHECK(cudaMemcpyAsync(out, src, nk*H*D*sizeof(half), cudaMemcpyDeviceToDevice, stream));
-            } else {
-                to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(body->type);
-                GGML_ASSERT(to_fp16 != nullptr);
-                to_fp16(src, out, nk*H*D, stream);
-            }
-        }
-    } else {
-        ggml_cuda_pool_alloc<half> tmp(ctx.pool(), D*nk*H*ns);
-        to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(body->type);
-        GGML_ASSERT(to_fp16 != nullptr);
-        to_fp16(body->data, tmp.get(), D, nk, H, ns, body->nb[1]/ts, body->nb[2]/ts, body->nb[3]/ts, stream);
-        // tmp is [D, nk, H, ns] head-major; move each row to the token-major union
-        for (int64_t s = 0; s < ns; ++s) {
-            for (int64_t h = 0; h < H; ++h) {
-                CUDA_CHECK(cudaMemcpy2DAsync(
-                    dst + (s*n_rows*H + h)*D, H*D*sizeof(half),
-                    tmp.get() + (s*H + h)*nk*D, D*sizeof(half),
-                    D*sizeof(half), nk, cudaMemcpyDeviceToDevice, stream));
-            }
-        }
-    }
-
-    const int64_t n_tail = n_rows - nk;
-    const int64_t n_blocks = n_tail*H*ns;
-    GGML_ASSERT(n_blocks <= INT_MAX);
-    k_fattn_tail_union_copy_f16<<<n_blocks, 128, 0, stream>>>((const char *) tail->data, dst, D, nk, n_rows, H,
-        tail->nb[1], tail->nb[2], tail->nb[3]);
-    CUDA_CHECK(cudaGetLastError());
+static size_t ggml_cuda_fattn_tail_alloc_size(int device, const ggml_tensor * dst) {
+    return ggml_cuda_fattn_tail_get_layout(device, dst).end;
 }
 
 static void ggml_cuda_flash_attn_ext_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * Q      = dst->src[0];
-    const ggml_tensor * K      = dst->src[1];
-    const ggml_tensor * V      = dst->src[2];
-    const ggml_tensor * mask   = dst->src[3];
-    const ggml_tensor * K_tail = dst->src[6];
-    const ggml_tensor * V_tail = dst->src[7];
-
-    GGML_ASSERT(mask && dst->src[5] == nullptr);
-
-    const int device = ggml_cuda_get_device();
-    const int64_t n_kv   = K->ne[1];
-    const int64_t n_tail = K_tail->ne[1];
-
-    ggml_tensor mask_body;
-    ggml_tensor body = ggml_cuda_fattn_tail_body_op(dst, mask_body);
-
-    if (ggml_cuda_get_best_fattn_kernel(device, &body) == BEST_FATTN_KERNEL_VEC) {
-        // two vector-kernel runs, merged
-        const int64_t nrows = ggml_nrows(dst);
-        const int64_t DV    = V->ne[0];
-
-        // a vector kernel splits the KV rows into at most one block per DV rows (nbatch_fa = D)
-        const int max_a = (int) std::max<int64_t>(1, (n_kv   + DV - 1)/DV);
-        const int max_b = (int) std::max<int64_t>(1, (n_tail + DV - 1)/DV);
-
-        ggml_cuda_pool_alloc<float>  parts_a(ctx.pool(), nrows*max_a*DV);
-        ggml_cuda_pool_alloc<float2> meta_a (ctx.pool(), nrows*max_a);
-        ggml_cuda_pool_alloc<float>  parts_b(ctx.pool(), nrows*max_b*DV);
-        ggml_cuda_pool_alloc<float2> meta_b (ctx.pool(), nrows*max_b);
-
-        ggml_cuda_fattn_parts req_a = { parts_a.get(), meta_a.get(), max_a, 0 };
-        ggml_cuda_fattn_parts req_b = { parts_b.get(), meta_b.get(), max_b, 0 };
-
-        ggml_cuda_fattn_parts_request = &req_a;
-        ggml_cuda_flash_attn_ext_vec(ctx, &body);
-
-        ggml_tensor mask_tail = ggml_cuda_fattn_tail_mask_view(mask, n_kv, n_tail);
-        ggml_tensor tail = *dst;
-        tail.src[1] = (ggml_tensor *) K_tail;
-        tail.src[2] = (ggml_tensor *) V_tail;
-        tail.src[3] = &mask_tail;
-        tail.src[4] = nullptr; // the sinks count once, with the quantized rows
-        tail.src[6] = nullptr;
-        tail.src[7] = nullptr;
-
-        ggml_cuda_fattn_parts_request = &req_b;
-        ggml_cuda_flash_attn_ext_vec(ctx, &tail);
-        ggml_cuda_fattn_parts_request = nullptr;
-
-        GGML_ASSERT(req_a.used_blocks >= 1 && req_b.used_blocks >= 1);
-
-        const dim3 block_dim(DV, 1, 1);
-        const dim3 blocks_num(Q->ne[1], Q->ne[2], Q->ne[3]);
-        cudaStream_t stream = ctx.stream();
-        switch (DV) {
-            case  64: flash_attn_combine_two< 64><<<blocks_num, block_dim, 0, stream>>>(req_a.parts, req_a.meta, req_a.used_blocks, req_b.parts, req_b.meta, req_b.used_blocks, (float *) dst->data); break;
-            case 128: flash_attn_combine_two<128><<<blocks_num, block_dim, 0, stream>>>(req_a.parts, req_a.meta, req_a.used_blocks, req_b.parts, req_b.meta, req_b.used_blocks, (float *) dst->data); break;
-            case 256: flash_attn_combine_two<256><<<blocks_num, block_dim, 0, stream>>>(req_a.parts, req_a.meta, req_a.used_blocks, req_b.parts, req_b.meta, req_b.used_blocks, (float *) dst->data); break;
-            default: GGML_ABORT("FlashAttention tail: no combine kernel for DV = %d", (int) DV);
-        }
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
-
-    // one F16 run over the quantized rows (converted, as the tile/MMA paths do anyway) followed by the tail rows
-    const int64_t n_rows = n_kv + n_tail;
-    ggml_cuda_pool_alloc<half> K_u(ctx.pool(), K->ne[0]*n_rows*K->ne[2]*K->ne[3]);
-    ggml_cuda_pool_alloc<half> V_u(ctx.pool(), V->ne[0]*n_rows*V->ne[2]*V->ne[3]);
-    ggml_cuda_fattn_tail_build_union(ctx, K, K_tail, K_u.get(), n_rows);
-    ggml_cuda_fattn_tail_build_union(ctx, V, V_tail, V_u.get(), n_rows);
-
-    ggml_tensor K_desc = ggml_cuda_fattn_tail_union_desc(K, n_rows, K_u.get());
-    ggml_tensor V_desc = ggml_cuda_fattn_tail_union_desc(V, n_rows, V_u.get());
-
-    ggml_tensor op = *dst;
-    op.src[1] = &K_desc;
-    op.src[2] = &V_desc;
-    op.src[6] = nullptr;
-    op.src[7] = nullptr;
-    ggml_cuda_flash_attn_ext_dispatch(ctx, &op);
+// one pass with its partial results going to req
+static void ggml_cuda_fattn_tail_pass(ggml_backend_cuda_context & ctx, ggml_tensor * op, ggml_cuda_fattn_parts & req) {
+    GGML_ASSERT(ggml_cuda_fattn_parts_request == nullptr);
+    ggml_cuda_fattn_parts_request = &req;
+    ggml_cuda_flash_attn_ext_dispatch(ctx, op);
+    ggml_cuda_fattn_parts_request = nullptr;
+    GGML_ASSERT(req.used_blocks >= 1 && req.used_blocks <= req.max_blocks);
 }
 
-// a tail is supported if the op is supported over the quantized rows alone and, for prompt processing, over the F16
-// union of both; the tail rows must keep the KV stride of the kernels
+static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * V = dst->src[2];
+
+    GGML_ASSERT(dst->src[3] != nullptr && dst->src[5] == nullptr);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const int device = ggml_cuda_get_device();
+    const ggml_cuda_fattn_tail_layout l = ggml_cuda_fattn_tail_get_layout(device, dst);
+
+    char * base = (char *) dst->data;
+    ggml_cuda_fattn_parts req_a = { l.a_in_dst ? (float *) base : (float *) (base + l.parts_a), (float2 *) (base + l.meta_a), l.blocks_a, 0 };
+    ggml_cuda_fattn_parts req_b = { (float *) (base + l.parts_b), (float2 *) (base + l.meta_b), l.blocks_b, 0 };
+
+    ggml_tensor mask_body;
+    ggml_tensor mask_tail;
+    ggml_tensor body = ggml_cuda_fattn_tail_body_op(dst, mask_body);
+    ggml_tensor tail = ggml_cuda_fattn_tail_tail_op(dst, mask_tail);
+
+    ggml_cuda_fattn_tail_pass(ctx, &body, req_a);
+    ggml_cuda_fattn_tail_pass(ctx, &tail, req_b);
+
+    const int64_t DV = V->ne[0];
+    const dim3 block_dim(DV, 1, 1);
+    const dim3 blocks_num(Q->ne[1], Q->ne[2], Q->ne[3]);
+    cudaStream_t stream = ctx.stream();
+    switch (DV) {
+        case  64: flash_attn_combine_two< 64><<<blocks_num, block_dim, 0, stream>>>(req_a.parts, req_a.meta, req_a.used_blocks, req_b.parts, req_b.meta, req_b.used_blocks, (float *) dst->data); break;
+        case 128: flash_attn_combine_two<128><<<blocks_num, block_dim, 0, stream>>>(req_a.parts, req_a.meta, req_a.used_blocks, req_b.parts, req_b.meta, req_b.used_blocks, (float *) dst->data); break;
+        case 256: flash_attn_combine_two<256><<<blocks_num, block_dim, 0, stream>>>(req_a.parts, req_a.meta, req_a.used_blocks, req_b.parts, req_b.meta, req_b.used_blocks, (float *) dst->data); break;
+        default: GGML_ABORT("FlashAttention tail: no combine kernel for DV = %d", (int) DV);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// a tail is supported if both passes are: F16 tail rows, KV lengths with the kernels' stride (at least two KV blocks
+// for the MMA kernel), K and V widths the combine kernel has
 static bool ggml_cuda_flash_attn_ext_tail_supported(const int device, const ggml_tensor * dst) {
     const ggml_tensor * K      = dst->src[1];
     const ggml_tensor * V      = dst->src[2];
@@ -1345,36 +1288,23 @@ static bool ggml_cuda_flash_attn_ext_tail_supported(const int device, const ggml
     if (K_tail->type != GGML_TYPE_F16 || V_tail->type != GGML_TYPE_F16) {
         return false;
     }
-    if (K_tail->ne[1] % FATTN_KQ_STRIDE != 0 || K->ne[1] % FATTN_KQ_STRIDE != 0 || mask->ne[0] < K->ne[1] + K_tail->ne[1]) {
+    if (K->ne[1] == 0 || K->ne[1] % FATTN_KQ_STRIDE != 0 || K_tail->ne[1] == 0 || K_tail->ne[1] % FATTN_KQ_STRIDE != 0 ||
+            mask->ne[0] < K->ne[1] + K_tail->ne[1]) {
         return false;
     }
     if (V->view_src && (V->view_src == K || V->view_src == K->view_src)) {
         return false; // MLA: V is a view of K
     }
-    if (V->ne[0] != 64 && V->ne[0] != 128 && V->ne[0] != 256) {
-        return false; // combine kernel instances
+    if (K->ne[0] != V->ne[0] || (V->ne[0] != 64 && V->ne[0] != 128 && V->ne[0] != 256)) {
+        return false; // combine kernel instances; MMA KV blocks of at most 128 rows for these widths
     }
 
     ggml_tensor mask_body;
-    ggml_tensor body = ggml_cuda_fattn_tail_body_op(dst, mask_body);
-    if (ggml_cuda_get_best_fattn_kernel(device, &body) == BEST_FATTN_KERNEL_NONE) {
-        return false;
-    }
-
-    const int64_t n_rows = K->ne[1] + K_tail->ne[1];
-    ggml_tensor K_desc = ggml_cuda_fattn_tail_union_desc(K, n_rows, nullptr);
-    ggml_tensor V_desc = ggml_cuda_fattn_tail_union_desc(V, n_rows, nullptr);
-    ggml_tensor op = *dst;
-    op.src[1] = &K_desc;
-    op.src[2] = &V_desc;
-    op.src[6] = nullptr;
-    op.src[7] = nullptr;
-    if (ggml_cuda_get_best_fattn_kernel(device, &op) == BEST_FATTN_KERNEL_NONE) {
-        return false;
-    }
-
-    // the converters used to build the F16 union
-    return ggml_cuda_fattn_tail_union_ok(K) && ggml_cuda_fattn_tail_union_ok(V);
+    ggml_tensor mask_tail;
+    const ggml_tensor body = ggml_cuda_fattn_tail_body_op(dst, mask_body);
+    const ggml_tensor tail = ggml_cuda_fattn_tail_tail_op(dst, mask_tail);
+    return ggml_cuda_get_best_fattn_kernel(device, &body) != BEST_FATTN_KERNEL_NONE &&
+           ggml_cuda_get_best_fattn_kernel(device, &tail) != BEST_FATTN_KERNEL_NONE;
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

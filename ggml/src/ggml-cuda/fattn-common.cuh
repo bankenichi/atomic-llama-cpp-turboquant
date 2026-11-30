@@ -53,10 +53,13 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
 };
 
 // Partial results instead of the final output, for FLASH_ATTN_EXT with an exact KV tail (two kernel runs merged by
-// ggml_cuda_flash_attn_ext_tail). While ggml_cuda_fattn_parts_request is set, launch_fattn (parallel-blocks kernels
-// only, i.e. not stream-k) writes the unnormalised per-block results to `parts` ([row][blocks][DV]) and the per-block
-// (max, sum) to `meta` ([row][blocks]) even with a single block, skips its own combine step and reports the number of
-// blocks it used. Host-side, one request per thread at a time.
+// ggml_cuda_flash_attn_ext_tail). While ggml_cuda_fattn_parts_request is set, launch_fattn writes unnormalised results
+// to `parts` ([row][blocks][DV]) and their (max, sum) to `meta` ([row][blocks]), skips its own normalisation and
+// reports the number of blocks per row it left (used_blocks <= max_blocks):
+// - parallel-blocks kernels (vector, tile): one entry per parallel block, also with a single block;
+// - stream-k kernels (MMA): at least two CUDA blocks per output tile, so that every block leaves a partial result,
+//   merged per tile by flash_attn_stream_k_fixup_uniform<..., true> into one entry per row (used_blocks = 1).
+// Host-side, one request per thread at a time.
 struct ggml_cuda_fattn_parts {
     float  * parts;
     float2 * meta;
@@ -1166,11 +1169,14 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
-template<int D, int ncols1, int ncols2> // D == head size
+// to_parts: leave the merged result of each row unnormalised in dst and its (max, sum) in parts_meta[row] (exact KV
+// tail, see ggml_cuda_fattn_parts) instead of normalising it
+template<int D, int ncols1, int ncols2, bool to_parts = false> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
         float * dst_ptr,
         const float2 * dst_fixup_ptr,
+        float2 * parts_meta_ptr,
         const int ne01, const int ne02,
         const int ne12, const int nblocks_stream_k,
         const int gqa_ratio,
@@ -1245,7 +1251,15 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    if constexpr (to_parts) {
+        *dst = dst_val;
+        if (tid == 0) {
+            parts_meta_ptr[(sequence*ne01 + jt*ncols1 + j)*ne02 + zt_Q + c] = make_float2(max_val, rowsum);
+        }
+    } else {
+        GGML_UNUSED(parts_meta_ptr);
+        *dst = dst_val / rowsum;
+    }
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1443,7 +1457,6 @@ void launch_fattn(
 
     // exact KV tail: partial results for ggml_cuda_flash_attn_ext_tail to merge (see ggml_cuda_fattn_parts)
     ggml_cuda_fattn_parts * parts = ggml_cuda_fattn_parts_request;
-    GGML_ASSERT(!parts || !stream_k);
 
     GGML_ASSERT(Q->type == GGML_TYPE_F32);
     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
@@ -1601,7 +1614,21 @@ void launch_fattn(
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
-    if (stream_k) {
+    if (stream_k && parts) {
+        // every CUDA block leaves a partial result only if no block covers a whole output tile: P >= 2 blocks per
+        // tile (the tail's KV lengths are multiples of FATTN_KQ_STRIDE, nbatch_fa <= 128 for the head sizes it takes)
+        GGML_ASSERT(ntiles_KV >= 2);
+        GGML_ASSERT(parts->max_blocks >= 1);
+        const int max_blocks = max_blocks_per_sm*nsm;
+        const int P = std::max(2, std::min(ntiles_KV, max_blocks / std::max(1, ntiles_dst)));
+
+        blocks_num.x = ntiles_dst*P;
+        blocks_num.y = 1;
+        blocks_num.z = 1;
+
+        dst_tmp_meta.alloc(size_t(blocks_num.x) * ncols * (2 + DV/2));
+        parts->used_blocks = 1;
+    } else if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
 
@@ -1724,7 +1751,7 @@ void launch_fattn(
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         parts ? parts->parts : !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data,
-        parts ? parts->meta  : dst_tmp_meta.ptr,
+        parts && !stream_k ? parts->meta : dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
@@ -1734,7 +1761,24 @@ void launch_fattn(
     );
     CUDA_CHECK(cudaGetLastError());
 
-    if (stream_k) {
+    if (stream_k && parts) {
+        // merge the P blocks of each tile into one unnormalised result per row plus its (max, sum)
+        const int nblocks_sk = (int)blocks_num.x;
+        const int bpt        = nblocks_sk / ntiles_dst;
+
+        const uint3 fd0 = init_fastdiv_values(ntiles_x * ntiles_z_gqa * K->ne[2]);
+        const uint3 fd1 = init_fastdiv_values(ntiles_x * ntiles_z_gqa);
+        const uint3 fd2 = init_fastdiv_values(ntiles_x);
+
+        const dim3 block_dim_combine(DV, 1, 1);
+        const dim3 blocks_num_combine = {(unsigned)ntiles_dst, ncols1, ncols2};
+
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, true>, launch_params,
+            parts->parts, dst_tmp_meta.ptr, parts->meta,
+             Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
+             gqa_ratio, bpt, fd0, fd1, fd2);
+    } else if (stream_k) {
         if ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst) {
             // Optimized fixup: nblocks_stream_k is a multiple of ntiles_dst, launch one block per tile.
             const int nblocks_sk  = (int)blocks_num.x;
@@ -1749,7 +1793,7 @@ void launch_fattn(
 
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, launch_params,
-                (float *) KQV->data, dst_tmp_meta.ptr,
+                (float *) KQV->data, dst_tmp_meta.ptr, (float2 *) nullptr,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
                  gqa_ratio, bpt, fd0, fd1, fd2);
         } else if (ntiles_dst % blocks_num.x != 0) {

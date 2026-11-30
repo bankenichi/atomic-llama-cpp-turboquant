@@ -126,16 +126,38 @@ visible in its slot column; every other slot column is `-inf`.
   vec-dot type, as today) and then over the exact rows (Q converted to F16, F16 dot products, as for an
   F16 cache), continuing the same online softmax. With the tail present the split-KV, tiled and AVX-512
   decode paths are not used; for a quantized body they were not used before either.
-- **CUDA**, two strategies chosen from the kernel the existing selector picks for the quantized rows:
-  - *vector kernel* (decode and small batches): the vector kernel runs twice, quantized rows with the
-    body type pair and exact rows with the F16 pair, each writing unnormalised partial results plus
-    (max, sum) per row; a small combine kernel merges them. The vector kernel's existing "parallel
-    blocks" output mode does exactly this; it now also writes it with a single block when asked to.
-  - *tile / MMA kernels* (prompt processing): these already convert quantized K/V to F16 before the F16
-    kernel runs. The conversion now writes into a buffer that has the S exact rows appended
-    (`n_kv + S` rows per stream), and the F16 kernel runs once over it with the full mask. Body rows get
-    exactly today's prefill numerics.
-  Sinks are applied once (with the quantized rows).
+- **CUDA**: two passes, each with the kernel the existing selector picks for that pass alone, both
+  leaving unnormalised partial results plus (max, sum) per row, which a small combine kernel
+  (`flash_attn_combine_two`) merges into the output:
+  - the *body pass* over the quantized rows, mask columns `[0, n_kv)`, with the sinks: exactly the plain
+    op (the vector kernel with its quantized dot products, the tile kernel, or the MMA kernel that reads
+    q4_0/q8_0 pairs in place), so the quantized rows keep today's kernels, numerics and memory traffic;
+  - the *tail pass* over the S F16 rows, mask columns `[n_kv, n_kv + S)`, without sinks.
+
+  The vector and tile kernels already have a "parallel blocks" output mode (unnormalised results per
+  block plus (max, sum)); they now also write it with a single block when asked to. The MMA kernel works
+  stream-k: with a tail it is launched with at least two CUDA blocks per output tile, so no block finishes
+  a tile alone and every block leaves a partial result, and its fixup kernel merges the blocks of a tile
+  into one unnormalised result per row instead of normalising it. Two blocks per tile always exist here:
+  the KV lengths of both passes are multiples of 256 and the MMA kernel's KV blocks are at most 128 rows
+  for the head sizes the tail takes (64/128/256). For the same reason a pass does not use the sparse
+  gather when its per-query bound `n_kv_max` is 256 or less. The partial results live behind the op's
+  output in the compute buffer, reserved at start-up like the other FlashAttention scratch: one entry per
+  row for an MMA pass (the body's goes to the output itself), a few parallel blocks per row for decode,
+  together at most `rows * DV * 4` bytes per pass for prompt batches (rows = queries * Q heads).
+
+  The first version of this branch handled prompt batches (and, on Ada and newer GPUs, every batch the
+  selector sends to the MMA kernel: one or two queries with q4_0/q8_0 pairs at GQA above 4, any batch of
+  3-8 queries) by converting the quantized rows into an F16 buffer with the tail rows appended and running
+  one F16 kernel. That moves `4 * n_kv * H_kv * (DK + DV)` extra bytes per layer and call (write and read
+  the F16 copy) and needs a pool buffer of `(n_kv + S)` F16 rows; for a decoded token at 64k with
+  `H_kv * (DK + DV) = 1024` that is 256 MiB per layer, several milliseconds per token over a few dozen
+  layers. The two passes instead add the tail rows (`S * H_kv * (DK + DV) * 2` bytes, 3.5 MiB at S = 1792)
+  and the partial results (`4 * rows * DV * 4` bytes or less: written and read once per pass; 64 MiB for a
+  512-query ubatch with 32 heads of 256, a few KiB for decode). For prompt batches the conversion would be
+  cheaper only while `n_kv < 4 * rows * DV / (H_kv * (DK + DV))` (8k cells for that ubatch with 4 KV
+  heads), where both costs are a fraction of a millisecond; beyond it the passes win, and they keep the
+  in-place MMA kernel and need no pool buffer. So prompt batches take the passes as well.
 - **Other backends** report the op with a tail as unsupported (one central check in
   `ggml_backend_dev_supports_op`), so the scheduler runs it on the CPU: slow but correct, never silently
   without the tail.
@@ -149,10 +171,12 @@ Two consequences worth knowing:
   stores its exact rows rotated, so there it equals an F16 cache up to rounding (measured 1e-5 against
   1e-3 for the plain turbo cache on the test models).
 - With `N = 0` the op is never given a tail and nothing changes.
-- On CUDA the prompt-processing path converts the quantized rows to F16 for the F16 kernel. Where this
-  fork's MMA kernel would otherwise read quantized K/V in place (`ggml_cuda_fattn_mma_kv_native_supported`),
-  prompt processing with a tail therefore reads the converted rows instead (the same values, F16
-  arithmetic) and needs a pool buffer of `(n_kv + S)` F16 rows per layer for the duration of the call.
+- Expected cost on CUDA: the body pass costs what the plain op costs; the tail pass reads S F16 rows
+  (at 64k on q4_0 with S = 1792 about a tenth of the quantized rows' bytes) and adds two small kernels per
+  layer (the tail pass's merge and the combine). Decode at 64k should therefore slow down by a few percent
+  of the attention time, more at short context where S is not small against `n_kv`; prompt processing by
+  less. Not measured yet: the `llama-batched-bench` pair in the GPU checklist measures it, and the GQA
+  ratio and GPU class belong next to the numbers (they decide which kernel each pass gets).
 
 For qwen4exp QSA layers the mask is computed in the graph from the indexer selection. With the tail on,
 the graph builds the extended mask from that selection with three per-ubatch inputs: an exclusion mask
@@ -191,9 +215,17 @@ where `v_trans` is 0) instead of misreading it. Loading:
 
 - `test-fa-tail`: the op on the CPU against two plain FlashAttention calls (all tail columns masked:
   equal to FA over the quantized rows; all quantized columns masked: equal to FA over the exact rows,
-  bit for bit) and against a double-precision reference for mixed masks, for q8_0, q4_0, turbo3 and
-  turbo4 bodies, several heads, GQA and sinks.
-- `test-backend-ops -o FLASH_ATTN_EXT`: cases with a tail, compared between the CPU and CUDA.
+  bit for bit where the plain op takes the same CPU path, else within 2e-5) and against a
+  double-precision reference for mixed masks, for q8_0, q4_0, turbo3 and turbo4 bodies, several heads,
+  GQA and sinks, and the shapes of the CUDA cases below (1-8 queries and 64, head sizes 128/256, GQA
+  1/4/8, causal masks with 1024 queries over 4096 + 1024 rows, sparse masks over 8192 + 4096 rows). It
+  also emulates the CUDA merge on the host (stream-k blocks merged per tile, interleaved parallel
+  blocks, the combine), which checks the arithmetic of the partial results, not the kernels.
+- `test-backend-ops -o FLASH_ATTN_EXT -p n_tail`: cases with a tail, compared between the CPU and CUDA,
+  chosen to reach every pass on Ada and newer GPUs: the vector kernel (1-2 queries, GQA <= 4), the
+  in-place MMA kernel (1-2 queries at GQA 8 with q4_0/q8_0, 3-8 queries, prompt batches), the mask scan
+  (1024 queries), the sparse gather (`n_kv_max` with head size 256 and GQA 8), sinks and softcap on the
+  MMA passes, tails of 256 to 4096 rows.
 - `test-kv-tail` (synthetic llama, qwen35 hybrid and qwen4exp hybrid-idx models from the
   `generate-models` fixture): (a) N >= n_ctx equals an F16 cache, (b) N = 0 equals the plain quantized
   cache, (c) logits for a prompt longer than N equal a reference that holds exactly the rows older than N

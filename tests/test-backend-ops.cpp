@@ -10603,11 +10603,12 @@ struct test_flash_attn_ext_tail : public test_case {
     const ggml_type type_V;
     const bool      sinks;
     const float     logit_softcap;
-    const int       mode;
+    const int       mode;       // mask: 0 random, 1 tail masked, 2 body masked, 3 sparse (n_kv_max/2 columns), 4 causal
     const bool      cache_view;
+    const int32_t   n_kv_max;   // > 0: ggml_flash_attn_ext_set_n_kv_max (the CUDA sparse gather)
 
     std::string vars() override {
-        return VARS_TO_STR13(hs, nh, nr2, kv, n_tail, nb, ns, type_K, type_V, sinks, logit_softcap, mode, cache_view);
+        return VARS_TO_STR14(hs, nh, nr2, kv, n_tail, nb, ns, type_K, type_V, sinks, logit_softcap, mode, cache_view, n_kv_max);
     }
 
     double max_nmse_err() override {
@@ -10616,9 +10617,9 @@ struct test_flash_attn_ext_tail : public test_case {
 
     test_flash_attn_ext_tail(int64_t hs = 128, int64_t nh = 2, int64_t nr2 = 1, int64_t kv = 512, int64_t n_tail = 256,
             int64_t nb = 1, int64_t ns = 1, ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_V = GGML_TYPE_Q8_0,
-            bool sinks = false, float logit_softcap = 0.0f, int mode = 0, bool cache_view = true)
+            bool sinks = false, float logit_softcap = 0.0f, int mode = 0, bool cache_view = true, int32_t n_kv_max = 0)
         : hs(hs), nh(nh), nr2(nr2), kv(kv), n_tail(n_tail), nb(nb), ns(ns), type_K(type_K), type_V(type_V),
-          sinks(sinks), logit_softcap(logit_softcap), mode(mode), cache_view(cache_view) {}
+          sinks(sinks), logit_softcap(logit_softcap), mode(mode), cache_view(cache_view), n_kv_max(n_kv_max) {}
 
     ggml_tensor * kv_tensor(ggml_context * ctx, ggml_type type, int64_t n_rows, const char * name) {
         ggml_tensor * t;
@@ -10656,6 +10657,9 @@ struct test_flash_attn_ext_tail : public test_case {
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, logit_softcap);
         ggml_flash_attn_ext_add_sinks(out, s);
         ggml_flash_attn_ext_add_tail(out, kt, vt);
+        if (n_kv_max > 0) {
+            ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        }
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
 
@@ -10675,12 +10679,23 @@ struct test_flash_attn_ext_tail : public test_case {
                 std::vector<ggml_fp16_t> data(ggml_nelements(t));
                 const int64_t n_cols = t->ne[0];
                 for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    const int64_t iq = r % nb; // query within its stream
                     bool any = false;
+                    int64_t n_kept = 0;
                     for (int64_t c = 0; c < n_cols; ++c) {
                         const bool is_tail = c >= kv;
                         bool keep = ud(rng) < 0.5f;
                         if ((mode == 1 && is_tail) || (mode == 2 && !is_tail)) {
                             keep = false;
+                        }
+                        if (mode == 3) {
+                            // at most n_kv_max finite entries per row (the bound ggml_flash_attn_ext_set_n_kv_max states)
+                            keep = ud(rng) < 0.5f*n_kv_max/n_cols && n_kept < n_kv_max - 1;
+                        }
+                        n_kept += keep;
+                        if (mode == 4) {
+                            // causal-like: later queries see more of both sources, so the mask scan can skip KV blocks
+                            keep = is_tail ? (c - kv) < n_tail*(iq + 1)/nb : c < kv*(iq + 1)/nb;
                         }
                         data[r*n_cols + c] = ggml_fp32_to_fp16(keep ? -0.5f*ud(rng) : -INFINITY);
                         any = any || keep;
@@ -15394,7 +15409,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16));
 
-    // FLASH_ATTN_EXT with an exact KV tail: decode (vector kernel, merged partial results) and prompt batches (F16 union)
+    // FLASH_ATTN_EXT with an exact KV tail: two passes (quantized rows, F16 tail rows) with merged partial results
     {
         const std::pair<ggml_type, ggml_type> tail_types[] = {
             { GGML_TYPE_Q8_0,     GGML_TYPE_Q8_0     },
@@ -15423,6 +15438,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_tail(256, 2, 4, 512, 256, 35, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, 30.0f, 0, true));
         test_cases.emplace_back(new test_flash_attn_ext_tail( 64, 2, 4, 512, 256,  1, 1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false,  0.0f, 0, true));
         test_cases.emplace_back(new test_flash_attn_ext_tail( 64, 2, 4, 512, 256, 35, 1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, false,  0.0f, 0, true));
+
+        // the passes of the CUDA backend on every kernel (see ggml_cuda_flash_attn_ext_tail): on Ada and newer, one and
+        // two queries take the vector kernel for GQA <= 4 and the in-place MMA kernel for GQA 8 with q4_0/q8_0 pairs,
+        // 3-8 queries and prompt batches the MMA kernel; the F16 tail pass picks its own kernel the same way
+        for (const ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+            for (int64_t hs : { 128, 256 }) {
+                for (int64_t nr2 : { 1, 4, 8 }) {
+                    for (int64_t nb : { 1, 2, 3, 5, 8, 64, 512 }) {
+                        test_cases.emplace_back(new test_flash_attn_ext_tail(hs, 2, nr2, 1024, 512, nb, 1, t, t, false, 0.0f, 0, true));
+                    }
+                }
+            }
+        }
+        // sinks and softcap on the MMA passes
+        for (int64_t nb : { 1, 8, 64 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_tail(256, 2, 8, 1024, 512, nb, 1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, true, 0.0f, 0, true));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_tail(256, 2, 8, 1024, 512, 8, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, 30.0f, 0, true));
+        // prompt batches of 1024 queries with a causal mask (the mask scan) over a long cache and a 1024-row tail
+        for (const ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0 }) {
+            for (int64_t hs : { 128, 256 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_tail(hs, 2, 4, 4096, 1024, 1024, 1, t, t, false, 0.0f, 4, true));
+            }
+        }
+        // sparse masks with n_kv_max (the sparse gather: head size 256, GQA 8, K rows >= 4096 for the tail pass, 8192 for
+        // the body; the turbo body is converted to F16 and can gather, the q8_0 body is read in place)
+        for (const ggml_type t : { GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0 }) {
+            for (int64_t nb : { 1, 3, 8, 64 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_tail(256, 1, 8, 8192, 4096, nb, 1, t, t, false, 0.0f, 3, true, 512));
+            }
+        }
+        // K quantized with V F16 at the op level (the llama context refuses such a cache with a tail)
+        test_cases.emplace_back(new test_flash_attn_ext_tail(128, 2, 4, 512, 256,  1, 1, GGML_TYPE_Q8_0, GGML_TYPE_F16, false, 0.0f, 0, true));
+        test_cases.emplace_back(new test_flash_attn_ext_tail(128, 2, 4, 512, 256, 35, 1, GGML_TYPE_Q8_0, GGML_TYPE_F16, false, 0.0f, 0, true));
     }
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
