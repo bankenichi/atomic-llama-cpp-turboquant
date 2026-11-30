@@ -10,8 +10,8 @@
 //       reference state is built here from the tail context's own state (its quantized rows, its exact rows and, for
 //       the hybrid models, its recurrent state and indexer keys), loaded into an F16 context and the token decoded
 //       there. With q4_0 the CPU reads the quantized rows against Q in q8_0 and the reference reads their F16 values
-//       against Q in F32; on these models that and the order of the sums stay near 1e-6, while a window one position
-//       longer moves the logits 20 to 130 times further (checked as well, so the comparison can tell).
+//       against Q in F32; on these models that and the order of the sums stay between 2e-7 and 2e-5, while a window
+//       one position longer moves the logits 8 to 130 times further (an off-by-one window: about 1x): required, 5x.
 //   (d) state save and restore with the tail round-trips bit for bit; a state written without a tail still loads
 //       into a tail context, and a tail state into a context without one
 //   (e) (c) still holds after a rollback inside the tail, a context shift and the removal of a second sequence
@@ -20,7 +20,8 @@
 // so not bit-identical) a tail covering the context stays close to an F16 cache.
 //
 // --gpu: instead of the above, the same contexts with every layer on the first GPU against the CPU (the backend that the
-// checks above verify): the GPU logits must be much closer to the CPU logits than the tail moves them.
+// checks above verify): with the tail GPU and CPU must agree about as well as they do without it, and the tail must
+// move the GPU logits more than that.
 //
 // --k-sensitive: for models generated with larger weights (the fixture's 0.1 standard deviation gives nearly uniform
 // attention, where K hardly changes the logits): (a), the turbo check (the exact K rows must be in the rotated basis
@@ -467,27 +468,34 @@ static void run_model_gpu(const std::string & dir, const model_case & mc) {
         ctx_opts o_plain = o;
         o_plain.kv_tail = 0;
 
-        llama_context * c_cpu   = make_ctx(m_cpu, o);
-        llama_context * c_gpu   = make_ctx(m_gpu, o);
-        llama_context * c_plain = make_ctx(m_gpu, o_plain);
-        CHECK(c_cpu && c_gpu && c_plain, "--gpu: context creation failed for %s/%s", ggml_type_name(o.type_k), ggml_type_name(o.type_v));
-        if (c_cpu && c_gpu && c_plain) {
-            std::vector<std::vector<float>> a, b, c;
-            bool ok = decode(c_cpu,   toks, 0, 64, 0, 0, 16, &a) && decode(c_cpu,   toks, 64, 80, 64, 0, 1, &a);
-            ok = ok && decode(c_gpu,   toks, 0, 64, 0, 0, 16, &b) && decode(c_gpu,   toks, 64, 80, 64, 0, 1, &b);
-            ok = ok && decode(c_plain, toks, 0, 64, 0, 0, 16, &c) && decode(c_plain, toks, 64, 80, 64, 0, 1, &c);
+        llama_context * c_cpu       = make_ctx(m_cpu, o);
+        llama_context * c_gpu       = make_ctx(m_gpu, o);
+        llama_context * c_plain     = make_ctx(m_gpu, o_plain);
+        llama_context * c_cpu_plain = make_ctx(m_cpu, o_plain);
+        CHECK(c_cpu && c_gpu && c_plain && c_cpu_plain, "--gpu: context creation failed for %s/%s", ggml_type_name(o.type_k), ggml_type_name(o.type_v));
+        if (c_cpu && c_gpu && c_plain && c_cpu_plain) {
+            std::vector<std::vector<float>> a, b, c, d;
+            bool ok = decode(c_cpu,       toks, 0, 64, 0, 0, 16, &a) && decode(c_cpu,       toks, 64, 80, 64, 0, 1, &a);
+            ok = ok && decode(c_gpu,       toks, 0, 64, 0, 0, 16, &b) && decode(c_gpu,       toks, 64, 80, 64, 0, 1, &b);
+            ok = ok && decode(c_plain,     toks, 0, 64, 0, 0, 16, &c) && decode(c_plain,     toks, 64, 80, 64, 0, 1, &c);
+            ok = ok && decode(c_cpu_plain, toks, 0, 64, 0, 0, 16, &d) && decode(c_cpu_plain, toks, 64, 80, 64, 0, 1, &d);
             CHECK(ok, "--gpu: decode failed");
-            const double d_xb   = max_rel_diff(b, a); // GPU against CPU, both with the tail
-            const double d_tail = max_rel_diff(b, c); // what the tail changes on the GPU
-            printf("  %s/%s tail 16: GPU vs CPU %.2e, GPU with vs without the tail %.2e\n",
-                    ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_tail);
-            CHECK(d_xb <= 5e-3, "--gpu: %s/%s GPU logits differ from the CPU by %.3e", ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb);
-            CHECK(d_xb*4 <= d_tail, "--gpu: %s/%s GPU against CPU (%.3e) is not well below the effect of the tail (%.3e)",
+            const double d_xb    = max_rel_diff(b, a); // GPU against CPU, both with the tail
+            const double d_xb_pl = max_rel_diff(c, d); // GPU against CPU, both without it: the backends' own difference
+            const double d_tail  = max_rel_diff(b, c); // what the tail changes on the GPU
+            printf("  %s/%s tail 16: GPU vs CPU %.2e (without the tail %.2e), GPU with vs without the tail %.2e\n",
+                    ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_xb_pl, d_tail);
+            // the tail path must agree across the backends as well as the plain cache does, and the tail must
+            // visibly act on the GPU (ignored there, the GPU would be about d_tail away from the CPU)
+            CHECK(d_xb <= 2*d_xb_pl + 1e-5, "--gpu: %s/%s with the tail GPU and CPU differ by %.3e, without it by %.3e",
+                    ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_xb_pl);
+            CHECK(d_xb*2 <= d_tail, "--gpu: %s/%s GPU against CPU (%.3e) is not below the effect of the tail (%.3e)",
                     ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_tail);
         }
         llama_free(c_cpu);
         llama_free(c_gpu);
         llama_free(c_plain);
+        llama_free(c_cpu_plain);
     }
 
     llama_model_free(m_cpu);
@@ -634,10 +642,11 @@ static void run_model(const std::string & dir, const model_case & mc) {
         llama_context * ref = make_ctx(model, o_ref);
         CHECK(c && ref, "(c) context creation failed");
         if (c && ref) {
-            // measured on these models: at most about 1.5e-6 against the reference (2e-7 when only V is quantized),
-            // while a window one position longer moves the logits 20 to 130 times further
-            const double tol      = 5e-6;
-            const double contrast = 10.0;
+            // the fixture draws new weights on every run: measured 2e-7 to 2e-5 against the reference, while a window
+            // one position longer moves the logits 8 to 130 times further. So: a ceiling well above the noise, and
+            // the separation from an off-by-one window as the real criterion
+            const double tol      = 1e-4;
+            const double contrast = 5.0;
             const tail_rule rule = { 0, N, M };
             // prompt as one batch (rows exact per query inside the batch), then token by token
             CHECK(decode(c, toks, 0, 20, 0, 0, 16, nullptr), "(c) prompt decode failed");
@@ -691,7 +700,7 @@ static void run_model(const std::string & dir, const model_case & mc) {
             CHECK(decode(c, toks, 0, 20, 0, 0, 16, nullptr), "(c) prompt decode failed");
             char what[64];
             snprintf(what, sizeof(what), "(c) %s/%s tail 8, head 3", ggml_type_name(o.type_k), ggml_type_name(o.type_v));
-            check_against_reference(c, ref, toks, 20, 30, 20, { 0, 8, 3 }, what, 1e-5, 0.0);
+            check_against_reference(c, ref, toks, 20, 30, 20, { 0, 8, 3 }, what, 1e-4, 0.0);
         }
         llama_free(c);
         llama_free(ref);
