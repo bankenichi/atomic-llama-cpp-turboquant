@@ -718,6 +718,25 @@ llama_context::llama_context(
             if (!memory->get_kv_tail_cache()->tail_check_reads(err)) {
                 throw std::runtime_error("--kv-tail is not supported for this model's attention: " + err);
             }
+            // a FlashAttention op with a tail that the device holding the cache does not take (for example a head size
+            // the CUDA tail passes have no combine kernel for) would be scheduled on the CPU and read the cache across
+            // the bus at every step: refused instead of running that way silently
+            for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+                if (node.op != LLM_FUSED_OP_FLASH_ATTN || node.tensor->src[6] == nullptr) {
+                    continue;
+                }
+                ggml_backend_t     be  = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+                ggml_backend_dev_t dev = be ? ggml_backend_get_device(be) : nullptr;
+                const ggml_tensor * k  = node.tensor->src[1];
+                const ggml_tensor * v  = node.tensor->src[2];
+                ggml_backend_buffer_t kbuf = k->view_src ? k->view_src->buffer : k->buffer;
+                if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && kbuf && !ggml_backend_buffer_is_host(kbuf)) {
+                    throw std::runtime_error(format("--kv-tail is not supported for this model on %s: FlashAttention with "
+                            "the exact tail is not available there for layer %d (K %s with head size %" PRId64 ", V %s with head "
+                            "size %" PRId64 ") and would run on the CPU", ggml_backend_buffer_name(kbuf), node.il,
+                            ggml_type_name(k->type), k->ne[0], ggml_type_name(v->type), v->ne[0]));
+                }
+            }
         }
     }
 

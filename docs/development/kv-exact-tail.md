@@ -172,8 +172,11 @@ visible in its slot column; every other slot column is `-inf`.
   heads), where both costs are a fraction of a millisecond; beyond it the passes win, and they keep the
   in-place MMA kernel and need no pool buffer. So prompt batches take the passes as well.
 - **Other backends** report the op with a tail as unsupported (one central check in
-  `ggml_backend_dev_supports_op`), so the scheduler runs it on the CPU: slow but correct, never silently
-  without the tail.
+  `ggml_backend_dev_supports_op`). The context does not let that turn into a CPU fallback: if a
+  FlashAttention op with a tail is scheduled on the CPU while its cache is in device memory (another
+  backend, or on CUDA a head size other than 64/128/256 or K and V of different widths), the context is
+  refused at start-up, naming the layer, the types and the head sizes. With the cache in host memory
+  (`--no-kv-offload`) the CPU runs it as intended.
 
 Two consequences worth knowing:
 
