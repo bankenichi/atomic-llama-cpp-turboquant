@@ -353,8 +353,8 @@ BeeLlama does with a separate cache class.
 - a tile quantisation op (Sinkhorn balancing, affine quantisation, record packing): CPU and CUDA;
 - FlashAttention over records: CUDA vector kernel for decode (fold the channel scales into Q per tile,
   integer or F16 dot products with the payload, token scales on the logits; V with per-token
-  scale/zero point and per-channel scale); prompt processing can dequantise records into the F16 union
-  buffer of this note's CUDA path; a CPU path;
+  scale/zero point and per-channel scale); prompt processing can dequantise records into F16 scratch
+  and run the F16 kernel as the body pass of this note's two-pass CUDA path; a CPU path;
 - the cache class (record allocation per tile, the tile life cycle, sequence ops on partial tiles,
   rollback into a completed tile = re-staging it from the record, i.e. a lossy round trip unless the
   tail keeps those rows), state save/restore of records, K-shift (impossible in place, like turbo: the
@@ -388,11 +388,20 @@ plus the tail (table above), plus KVarN's own open-tile staging if it is not tak
 
 ### Size estimate
 
-About 10-14 commits: cache storage class and tile life cycle (2-3), quantisation op CPU + CUDA (2),
+About 12-16 commits: cache storage class and tile life cycle (2-3), quantisation op CPU + CUDA (2-3),
 FA over records CPU + CUDA vector + prefill conversion (3-4), state and sequence ops (1-2), CLI and
-docs (1), tests (2). Roughly 4,000-6,000 lines, `test-backend-ops` for two new ops, a model-level
-test like `test-kv-tail`, and GPU validation on both architectures. Several weeks of agent work plus
-owner GPU time; considerably more than this tail.
+docs (1), tests (2-3), `test-backend-ops` for two new ops, a model-level test like `test-kv-tail`, and
+GPU validation on both architectures.
+
+Planning number: **8,000-10,000 lines** (the first version of this note said 4,000-6,000; an independent
+review of this branch found that too low). The public KVarN implementation this note compares with
+has, by line count, about 5,000 lines of cache and record code (the cache class about 3,300, record
+handling about 1,300) and about 9,000 lines of CUDA (quantisation and store about 3,200, vector and MMA
+attention kernels about 5,000), plus a 6,400-line test file, before its Vulkan shaders. A version
+limited to the vector decode kernel, the F16 conversion for prompts and a CPU path, as planned here,
+can be smaller, but not by half: the cache class, the record quantiser and the decode kernel are
+needed in any version, and so is the validation on two GPU architectures. Several weeks of agent work
+plus owner GPU time; considerably more than this tail.
 
 ### Measure turbo + tail first
 
@@ -405,3 +414,29 @@ the measurement plan (report) runs turbo4/turbo3 with and without a 1024 tail fi
 reaches BeeLlama's kvarn4 + tail level on this model (their 27B figure: KLD 0.00099 at 1,232 MiB,
 against 0.00106 for q4_0 + tail), KVarN is not worth its cost here; only if turbo3/turbo4 + tail stay
 clearly worse than q4_0 + tail does KVarN become the next step.
+
+Before those numbers drive a multi-week decision, the plan also needs:
+
+1. **The rotation baseline.** This fork rotates q/k/v with a Hadamard for quantized caches by default
+   (`attn_rot`). Check whether the published q4_0 figures had a comparable rotation; if not (or unknown),
+   add q4_0 and q4_0 + tail rows with `LLAMA_ATTN_ROT_DISABLE=1`, or the comparison is against a weaker
+   baseline than this fork has.
+2. **Head and tail separately.** Rows with `--kv-head 0` (tail only) and with the head only (`--kv-tail 1`,
+   which makes just the query's own row exact, with `--kv-head 128`), so the two parts' shares are known.
+3. **An unquantized-indexer control** on QSA models: the indexer pool takes the K type (q8_0 under a
+   turbo K) and gets no tail, so changes in the selection mix with the tail's effect. This fork derives
+   the indexer type from the K type, so the control needs a small option first (for example an
+   environment variable that keeps the indexer pool in F16); until then, note that the indexer is
+   quantized in every quantized row.
+4. **Uncertainty and one long-range task.** KLD over wikitext chunks samples average behaviour, and at
+   N = 1024 only 3-6 % of the keys of a scored 32k query are exact. The 7 % KLD difference between
+   q4_0 + tail and kvarn4 + tail quoted above needs an uncertainty estimate from paired per-token
+   differences over the same chunks (for example a bootstrap over the per-token KLD values), and one
+   long-range task (retrieval at depth, a passkey or a fact placed 16k-60k tokens back) for q4_0 + tail
+   and turbo + tail.
+5. **Speed.** Decode and prompt speed of every compared configuration (the `llama-batched-bench` pair of
+   the GPU checklist), with the GQA ratio and the GPU class recorded next to them: they decide which
+   kernel each pass of the tail gets on CUDA.
+6. **Citation and licence of the quantiser.** The note names the company the method comes from, not the
+   paper or the terms of the method itself; the MIT licence of the public implementation covers its
+   code, not necessarily the method. Check both before any implementation starts.
