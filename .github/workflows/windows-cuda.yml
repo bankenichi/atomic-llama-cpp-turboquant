@@ -94,7 +94,7 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: C:\cuda-12.8.1
-          key: cuda-12.8.1-windows-x86_64-cudart-nvcc-cublas-cccl-v1
+          key: cuda-12.8.1-windows-x86_64-cudart-nvcc-cublas-cccl-nvml-v2
 
       - name: Install CUDA toolkit (NVIDIA redistributable archives)
         if: steps.cuda-cache.outputs.cache-hit != 'true'
@@ -109,7 +109,9 @@ jobs:
             @('libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip',                '57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa'),
             @('cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.90-archive.zip',                 'bd8548fa1ae82f92910bebc3079e14bd58c5a92aa64596d46bd610a478cb39d7'),
             @('cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.8.90-archive.zip',                 '38dbd5941537fcb359137f26fe31b4e3528c504cc2a55fa10a9baaf0ff006187'),
-            @('cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.8.90-archive.zip', '0a9d628d2582bd58c78ba92827cd9613d62790924cde1178719f677fc03b6ee2')
+            @('cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.8.90-archive.zip', '0a9d628d2582bd58c78ba92827cd9613d62790924cde1178719f677fc03b6ee2'),
+            # nvml.h: ggml-cuda.cu includes it (the NVML library itself is loaded at run time from the driver)
+            @('cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.8.90-archive.zip',         '8504c77c1f28def5d66d7f1c71003bcf02083935c8d490e3538a1dda683222b7')
           )
           $tmp = Join-Path $env:RUNNER_TEMP 'cuda-dl'
           New-Item -ItemType Directory -Force $tmp, $env:CUDA_ROOT | Out-Null
@@ -136,7 +138,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: C:\cuda-12.8.1
-          key: cuda-12.8.1-windows-x86_64-cudart-nvcc-cublas-cccl-v1
+          key: cuda-12.8.1-windows-x86_64-cudart-nvcc-cublas-cccl-nvml-v2
 
       - name: Use the CUDA toolkit
         shell: pwsh
