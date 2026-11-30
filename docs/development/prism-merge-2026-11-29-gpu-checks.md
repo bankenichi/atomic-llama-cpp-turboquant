@@ -26,6 +26,13 @@ in the four one-column pq2_0m-pq2_0m kernels for sm_120a only. With every lane s
 (identical) scale, PTX and SASS address `KQ + (tid & 120) + 128` (`STS.64` / `LDS [R0+UR4+0x80]`,
 R0 = tid & 0x78).
 
+To repeat the check after a CUDA toolkit upgrade (no GPU needed): build `ggml-cuda` for the
+architecture, dump the SASS of the vec instances with `cuobjdump -sass` and run
+`python scripts/cuda-scan-raw-tid-lds.py <files>` (or `--cuobjdump <object files or ggml-cuda DLL>`); the
+script's header has the exact commands. It exits with 1 when any shared load is addressed by the raw
+`SR_TID.X` register. On the SASS dumps of this round it reports the four pq2_0m-pq2_0m kernels before
+`b387a9d39` and nothing after it.
+
 `MUL_MAT(type_a=pq2_0, m=1, n=1|2, k=1024)`, 20 runs each, failures for n=1 / n=2:
 
 | Build | default | `GGML_CUDA_PREFILL_OPT=0` |
