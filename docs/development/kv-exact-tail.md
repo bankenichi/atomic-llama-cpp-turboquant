@@ -22,6 +22,9 @@ Options, both off by default:
 
 - `--kv-tail N` (`LLAMA_ARG_KV_TAIL`): the newest N positions of every sequence are read exact.
   0 = off (default). With N = 0 nothing below exists and the cache is exactly the plain quantized one.
+  N at least the cache size is accepted (every row exact; the tests use it) but logs a warning: the
+  slots are capped at the cache size, so the cache then holds a quantized and an F16 copy of every row,
+  more than an F16 cache would.
 - `--kv-head M` (`LLAMA_ARG_KV_HEAD`): the first M positions written to a sequence stay exact for as
   long as they exist. Only read when the tail is on; default 128; 0 disables the head.
 - `--kv-tail-reserve R` (`LLAMA_ARG_KV_TAIL_RESERVE`): the rollback reserve, rows kept exact past the

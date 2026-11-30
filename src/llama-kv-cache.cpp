@@ -2636,6 +2636,12 @@ bool llama_kv_cache::tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_re
     // holds at most one slot, so more slots than cells are never needed.
     const uint64_t n_slots = (uint64_t) n_seq_stream*(n_head + n_tail + n_reserve) + n_ubatch;
 
+    if (n_tail >= kv_size) {
+        LLAMA_LOG_WARN("%s: --kv-tail %u covers the whole cache (%u cells per stream): every row is kept in F16 next to "
+                "its quantized row, which takes more memory than an F16 cache (-ctk f16 -ctv f16) of the same context\n",
+                __func__, n_tail, kv_size);
+    }
+
     tail_n    = n_tail;
     tail_m    = n_head;
     tail_r    = n_reserve;
