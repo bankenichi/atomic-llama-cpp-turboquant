@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -120,6 +121,57 @@ static bool write_hadamard_model(const std::string & src, const std::string & ds
     return ok;
 }
 
+// prism.hadamard metadata naming weight_names, block size 64
+static void set_hadamard_meta(gguf_context * out, const std::vector<std::string> & weight_names) {
+    std::vector<const char *> names;
+    for (const std::string & name : weight_names) {
+        names.push_back(name.c_str());
+    }
+    gguf_set_val_u32(out, "prism.hadamard.version",    1);
+    gguf_set_val_u32(out, "prism.hadamard.block_size", 64);
+    gguf_set_val_str(out, "prism.hadamard.transform",  "normalized-sylvester-walsh-hadamard");
+    gguf_set_val_str(out, "prism.hadamard.axis",       "input-last-dimension");
+    gguf_set_val_str(out, "prism.hadamard.sign_mode",  "identity");
+    gguf_set_arr_str(out, "prism.hadamard.weight_names", names.data(), names.size());
+}
+
+// DFlash drafts. LLM_ARCH_DFLASH accepts prism.hadamard because its base and DFlash2 graphs read every foldable
+// weight through build_lora_mm; its DSV4 and Mistral Large 4 backbones use plain ggml_mul_mat and must be refused.
+// variant: 0 = base, 1 = DFlash2 (selector), 2 = Mistral Large 4 backbone (kv_lora_rank)
+static gguf_context * dflash_meta(int variant) {
+    gguf_context * meta = gguf_init_empty();
+    const uint32_t n_layer = 1;
+    gguf_set_val_str(meta, "general.architecture",                    "dflash");
+    gguf_set_val_u32(meta, "dflash.vocab_size",                       n_vocab);
+    gguf_set_val_u32(meta, "dflash.context_length",                   128);
+    gguf_set_val_u32(meta, "dflash.embedding_length",                 n_embd);
+    gguf_set_val_u32(meta, "dflash.feed_forward_length",              n_ff);
+    gguf_set_val_u32(meta, "dflash.block_count",                      n_layer);
+    gguf_set_val_u32(meta, "dflash.attention.head_count",             n_head);
+    gguf_set_val_u32(meta, "dflash.attention.head_count_kv",          n_head);
+    gguf_set_val_f32(meta, "dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+    gguf_set_val_u32(meta, "dflash.block_size",                       4);
+    const int32_t target_layers[1] = { 0 };
+    gguf_set_arr_data(meta, "dflash.target_layers", GGUF_TYPE_INT32, target_layers, 1);
+    gguf_set_val_str(meta, "tokenizer.ggml.model",                    "no_vocab");
+    if (variant == 1) {
+        gguf_set_val_u32(meta, "dflash.conv_kernel_size", 3);
+        gguf_set_val_u32(meta, "dflash.conv_group_size",  64);
+        gguf_set_val_u32(meta, "dflash.selector_rank",    8);
+        gguf_set_val_u32(meta, "dflash.selector_top_k",   2);
+        // the DFlash2 variant itself is selected by the selector_hidden tensor in the file (write_dflash2_model)
+    }
+    if (variant == 2) {
+        const uint32_t n_rot = 64;
+        gguf_set_val_u32(meta, "dflash.rope.dimension_count",        n_rot);
+        gguf_set_val_u32(meta, "dflash.attention.kv_lora_rank",      n_embd/n_head - n_rot);
+        gguf_set_val_u32(meta, "dflash.attention.key_length_mla",    n_embd/n_head);
+        gguf_set_val_u32(meta, "dflash.attention.value_length_mla",  n_embd/n_head);
+        gguf_set_val_u32(meta, "dflash.attention.sliding_window",    16);
+    }
+    return meta;
+}
+
 // log text of the current load, so the checks can tell why a load passed or failed
 static std::string g_log;
 
@@ -139,6 +191,82 @@ static bool loads(const std::string & path) {
     }
     llama_model_free(model);
     return true;
+}
+
+// a DFlash draft built in memory from its metadata plus the prism.hadamard keys (llama_model_init_from_user runs the
+// same hparams, prism.hadamard and tensor loading as a file); a file round trip through the model saver would lose
+// the DFlash keys and tensors (target_layers, fc, the conv and selector weights) that the saver does not know
+static bool dflash_loads(int variant, const std::vector<std::string> & weight_names) {
+    gguf_context * meta = dflash_meta(variant);
+    set_hadamard_meta(meta, weight_names);
+    g_log.clear();
+    llama_model * model = llama_model_init_from_user(meta, set_tensor_data, nullptr, cpu_model_params(/*load_mtp=*/ false));
+    gguf_free(meta);
+    if (model == nullptr) {
+        return false;
+    }
+    llama_model_free(model);
+    return true;
+}
+
+// the tensors a load created: name, type and shape
+struct tensor_rec {
+    std::string name;
+    ggml_type   type;
+    int64_t     ne[GGML_MAX_DIMS];
+};
+
+static void record_tensor(struct ggml_tensor * tensor, void * userdata) {
+    set_tensor_data(tensor, nullptr);
+    tensor_rec rec = { tensor->name, tensor->type, {} };
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        rec.ne[i] = tensor->ne[i];
+    }
+    static_cast<std::vector<tensor_rec> *>(userdata)->push_back(rec);
+}
+
+// DFlash2 is chosen by its selector tensors in the file, so its test needs a real file: the base DFlash tensors
+// (recorded from an in-memory load of the same metadata, which takes the base variant) plus the DFlash2 selector
+// and per-layer convolution tensors (dflash2.cpp), all zero, with the DFlash2 and prism.hadamard metadata
+static bool write_dflash2_model(const std::string & dst, const std::vector<std::string> & weight_names) {
+    gguf_context * meta = dflash_meta(1);
+    std::vector<tensor_rec> recs;
+    llama_model * model = llama_model_init_from_user(meta, record_tensor, &recs, cpu_model_params(/*load_mtp=*/ false));
+    if (model == nullptr) {
+        gguf_free(meta);
+        return false;
+    }
+    llama_model_free(model);
+
+    const int64_t rank = 8, kernel = 3, groups = n_embd / 64; // dflash_meta(1): selector_rank, conv kernel and group size
+    recs.push_back({ "selector_predecessor.weight", GGML_TYPE_F32, { rank,   n_vocab, 1, 1 } });
+    recs.push_back({ "selector_successor.weight",   GGML_TYPE_F32, { rank,   n_vocab, 1, 1 } });
+    recs.push_back({ "selector_hidden.weight",      GGML_TYPE_F32, { n_embd, rank,    1, 1 } });
+    recs.push_back({ "blk.0.attn_conv_base",        GGML_TYPE_F32, { n_embd, kernel,  2, 1 } });
+    recs.push_back({ "blk.0.attn_conv_proj.weight", GGML_TYPE_F32, { n_embd, 2*kernel*groups, 1, 1 } });
+    recs.push_back({ "blk.0.ffn_conv_base",         GGML_TYPE_F32, { n_embd, kernel,  2, 1 } });
+    recs.push_back({ "blk.0.ffn_conv_proj.weight",  GGML_TYPE_F32, { n_embd, 2*kernel*groups, 1, 1 } });
+
+    size_t mem = 0;
+    for (const tensor_rec & rec : recs) {
+        mem += ggml_row_size(rec.type, rec.ne[0])*rec.ne[1]*rec.ne[2]*rec.ne[3] + ggml_tensor_overhead() + 64;
+    }
+    ggml_init_params params = { /*.mem_size =*/ mem, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false };
+    ggml_context * ctx = ggml_init(params);
+    gguf_context * out = gguf_init_empty();
+    gguf_set_kv(out, meta);
+    gguf_free(meta);
+    for (const tensor_rec & rec : recs) {
+        ggml_tensor * t = ggml_new_tensor(ctx, rec.type, GGML_MAX_DIMS, rec.ne);
+        memset(t->data, 0, ggml_nbytes(t));
+        ggml_set_name(t, rec.name.c_str());
+        gguf_add_tensor(out, t);
+    }
+    set_hadamard_meta(out, weight_names);
+    const bool ok = gguf_write_to_file(out, dst.c_str(), /*only_meta =*/ false);
+    gguf_free(out);
+    ggml_free(ctx);
+    return ok;
 }
 
 int main(void) {
@@ -167,6 +295,26 @@ int main(void) {
             fprintf(stderr, "FAIL: prism.hadamard entry for a missing tensor did not fail loading\n%s", g_log.c_str());
             ret = EXIT_FAILURE;
         }
+    }
+
+    // DFlash: the base graph and DFlash2 load with folded weights, the ML4 backbone is refused
+    if (!dflash_loads(0, { "fc.weight", "blk.0.attn_q.weight", "blk.0.ffn_down.weight" })) {
+        fprintf(stderr, "FAIL: prism.hadamard on a base DFlash draft did not load\n%s", g_log.c_str());
+        ret = EXIT_FAILURE;
+    }
+    const std::string dflash2 = "test-prism-hadamard-skip-dflash2.gguf";
+    if (!write_dflash2_model(dflash2, { "blk.0.attn_conv_proj.weight", "blk.0.ffn_conv_proj.weight", "blk.0.attn_q.weight" })) {
+        fprintf(stderr, "FAIL: could not build the DFlash2 test model\n%s", g_log.c_str());
+        ret = EXIT_FAILURE;
+    } else if (!loads(dflash2) || !log_has("DFlash2 conv kernel")) {
+        fprintf(stderr, "FAIL: prism.hadamard on a DFlash2 draft did not load (or did not load as DFlash2)\n%s", g_log.c_str());
+        ret = EXIT_FAILURE;
+    }
+    remove(dflash2.c_str());
+    if (dflash_loads(2, { "blk.0.attn_q.weight" }) ||
+            !log_has("DSV4/ML4 DFlash backbones read weights outside build_lora_mm")) {
+        fprintf(stderr, "FAIL: prism.hadamard on a Mistral Large 4 DFlash backbone was not refused\n%s", g_log.c_str());
+        ret = EXIT_FAILURE;
     }
 
     remove(base.c_str());

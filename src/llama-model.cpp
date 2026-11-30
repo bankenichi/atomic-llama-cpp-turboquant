@@ -1735,6 +1735,16 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // prism.hadamard is allowed for LLM_ARCH_DFLASH because the base and DFlash2 graphs (dflash.cpp, dflash2.cpp)
+    // read every foldable weight through build_lora_mm, the only place the transform is applied. The DSV4 and
+    // Mistral Large 4 backbones that the same arch also selects (dspark.cpp) multiply attn_q and the MLA weights
+    // with plain ggml_mul_mat, so a folded weight there would silently give wrong attention: refuse it. The backbone
+    // is only known from the arch hparams, hence the check here rather than in load_hparams_hadamard.
+    if (arch == LLM_ARCH_DFLASH && (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) &&
+            (!hdmd.weight_blocks.empty() || !hdmd.inverse_blocks.empty())) {
+        throw std::runtime_error("prism.hadamard: DSV4/ML4 DFlash backbones read weights outside build_lora_mm");
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
