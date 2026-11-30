@@ -5783,3 +5783,29 @@ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
 bool llama_context_is_flash_attn(const struct llama_context * ctx) {
     return ctx && ctx->get_cparams().flash_attn;
 }
+
+// One rule for "this draft context keeps a KV of its own, indexed by the target's positions" (an MTP head that is
+// not a Gemma assistant). Only then may a caller trim its rows or size it by target positions (--spec-draft-window,
+// --spec-draft-depth-max). DFlash/DSpark and EAGLE3 drafts keep private position domains even when they own their
+// KV, and a Gemma assistant reads the target's KV through ctx_other.
+static bool llama_draft_owns_target_positions(const llama_model & model, enum llama_context_type type, bool has_ctx_other) {
+    switch (model.arch) {
+        case LLM_ARCH_EAGLE3:
+        case LLM_ARCH_DFLASH:
+        case LLM_ARCH_DSPARK:
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+            return false;
+        default:
+            break;
+    }
+    return type == LLAMA_CONTEXT_TYPE_MTP && !has_ctx_other;
+}
+
+bool llama_model_draft_owns_target_positions(const struct llama_model * model, enum llama_context_type type) {
+    return model && llama_draft_owns_target_positions(*model, type, /*has_ctx_other =*/ false);
+}
+
+bool llama_context_draft_owns_target_positions(const struct llama_context * ctx) {
+    return ctx && llama_draft_owns_target_positions(ctx->get_model(), ctx->get_cparams().ctx_type,
+                                                    ctx->get_cparams().ctx_other != nullptr);
+}

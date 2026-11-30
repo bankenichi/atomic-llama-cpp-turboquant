@@ -5038,23 +5038,32 @@ private:
             }
         }
 
-        // with one slot and no window, common_speculative_init sizes the draft context for depth-max: a view that
-        // reaches it starts at or below the cutoff and holds at most n_batch tokens
-        if (spec_process && params_base.speculative.draft.n_depth_max > 0 && params_base.speculative.draft.n_window == 0 &&
-                params_base.n_parallel == 1) {
-            GGML_ASSERT(batch.view.tokens.back().pos[0] < params_base.speculative.draft.n_depth_max + params_base.n_batch);
+        // Fork: --spec-draft-window and the depth-max sizing work in target positions, so they apply only to a draft
+        // context that owns a KV indexed by them (llama_context_draft_owns_target_positions, the rule that also sizes
+        // the draft context in common_speculative_init). A DFlash/DSpark context keeps a private local position window
+        // (AGENTS.md requirement 8) and a Gemma assistant reads the target's KV through ctx_other: trimming [0, hi)
+        // there would drop the wrong rows.
+        const bool draft_window_ok = ctx_dft && llama_context_draft_owns_target_positions(ctx_dft);
+
+        // with one slot and no window, common_speculative_init sizes such a draft context for depth-max: a view that
+        // reaches it starts at or below the cutoff and holds at most n_batch tokens. A view that ends further would
+        // not fit the sized context; it is not fed to the draft (no drafting happens that deep anyway)
+        if (spec_process && draft_window_ok && params_base.speculative.draft.n_depth_max > 0 &&
+                params_base.speculative.draft.n_window == 0 && params_base.n_parallel == 1 &&
+                batch.view.tokens.back().pos[0] >= params_base.speculative.draft.n_depth_max + params_base.n_batch) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                SRV_WRN("view ends at %d, past --spec-draft-depth-max %d + n_batch %d: not fed to the draft context\n",
+                        (int) batch.view.tokens.back().pos[0], params_base.speculative.draft.n_depth_max, params_base.n_batch);
+            }
+            spec_process = false;
         }
 
         // --spec-draft-window: before feeding this view to the draft context, drop the rows of each sequence in the
         // view that are older than the window, measured from that sequence's first position in the view. Sequences
         // that are not in the view keep their rows. The draft context is sized for the window
         // (common_speculative_init), so freed cells are reused and its attention span stays short.
-        // Fork: only for an MTP draft context with memory of its own. The removal works in target positions:
-        // a DFlash/DSpark context keeps a private local position window (AGENTS.md requirement 8) and a Gemma
-        // assistant shares the target's KV through ctx_other, so removing [0, hi) there would drop the wrong rows.
-        const bool draft_window_ok = ctx_dft && llama_get_ctx_other(ctx_dft) == nullptr &&
-            std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
-                      COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         if (params_base.speculative.draft.n_window > 0 && ctx_dft && !draft_window_ok) {
             static bool warned = false;
             if (!warned) {

@@ -4969,8 +4969,14 @@ common_speculative_init_result::common_speculative_init_result(
     // With several sequences one batch can mix a shallow and a deep sequence, so depth-max does not bound the
     // rows of each sequence there and the draft context keeps the full size. Sizing it for the bound keeps its
     // cache small; with the window its cells are reused and its attention span stays that short.
+    // Fork: the bound is applied only to a draft context that owns a KV indexed by target positions
+    // (llama_model_draft_owns_target_positions, the same rule the server uses to trim rows), decided below once the
+    // draft model is known. A Gemma assistant reads the target's KV and a DFlash/DSpark draft keeps a private window.
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
-    if (spec_mtp) {
+    const auto apply_mtp_span = [&](const llama_model * model_dft) {
+        if (!spec_mtp || !llama_model_draft_owns_target_positions(model_dft, LLAMA_CONTEXT_TYPE_MTP)) {
+            return;
+        }
         const int32_t window    = params.speculative.draft.n_window;
         const int32_t depth_max = params.speculative.draft.n_depth_max;
         const int32_t span      = window > 0 ? window : (cparams.n_seq_max <= 1 ? depth_max : 0);
@@ -4984,7 +4990,7 @@ common_speculative_init_result::common_speculative_init_result(
                 cparams.n_ctx = capped;
             }
         }
-    }
+    };
 
     // n_rs_seq stays as common_context_params_to_llama set it: the draft context needs the same rollback window as
     // the target, with n_rs_seq == 0 its seq_rm fails silently on partial acceptance and keeps stale positions
@@ -5007,18 +5013,7 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
-        // Fork: a Gemma assistant reads the target's KV through ctx_other, so the server never trims its rows
-        // for --spec-draft-window and depth-max does not bound what it attends to; keep the target's size
-        {
-            char arch[64] = {};
-            if (spec_mtp && cparams.n_ctx < llama_n_ctx(ctx_tgt) &&
-                llama_model_meta_val_str(model_dft, "general.architecture", arch, sizeof(arch)) > 0 &&
-                (std::strcmp(arch, "gemma4-assistant") == 0 || std::strcmp(arch, "gemma4_assistant") == 0)) {
-                LOG_INF("%s: Gemma assistant shares the target KV, draft context keeps the target size %u\n",
-                        __func__, llama_n_ctx(ctx_tgt));
-                cparams.n_ctx = llama_n_ctx(ctx_tgt);
-            }
-        }
+        apply_mtp_span(model_dft);
 
         // Fork (AGENTS.md requirement 8): a DSpark sidecar is trained for 4096 positions, so its context holds at
         // most 4096 per parallel slot, whatever spec type launched it; the DFlash driver maps the larger target
@@ -5049,6 +5044,8 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+
+        apply_mtp_span(model_tgt);
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {

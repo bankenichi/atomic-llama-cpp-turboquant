@@ -159,6 +159,13 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 // example quantized V or TurboQuant KV). Intended for runtime diagnostics.
 LLAMA_API bool llama_context_is_flash_attn(const struct llama_context * ctx);
 
+// True when a draft context keeps a KV of its own indexed by the target's positions (an MTP head other than a Gemma
+// assistant): only such a context may be trimmed or sized by target positions (--spec-draft-window,
+// --spec-draft-depth-max). The model form answers before the context exists (for a context of that type created
+// with ctx_other set, as common_speculative does); the context form answers for a created context.
+LLAMA_API bool llama_model_draft_owns_target_positions(const struct llama_model * model, enum llama_context_type type);
+LLAMA_API bool llama_context_draft_owns_target_positions(const struct llama_context * ctx);
+
 // (llama_get_embeddings_nextn / _ith, llama_set_embeddings_layer_inp, llama_get_embeddings_layer_inp and
 // llama_get_ctx_other are public in llama.h in this fork.)
 
