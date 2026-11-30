@@ -1,0 +1,322 @@
+# KV cache exact tail (`--kv-tail`, `--kv-head`)
+
+Written by an AI agent (Claude Opus 5.5) for the owner. Status: first version, implemented on
+`feat/kv-exact-tail`. Part C (KVarN) at the end is a design and estimate only.
+
+## Idea and provenance
+
+A quantized KV cache loses most of its quality on the keys and values that attention weights most:
+the newest tokens and the first few ("sink") tokens. BeeLlama.cpp (Anbeeld/beellama.cpp, MIT) keeps
+the newest N tokens of a quantized cache exact in F16/BF16 next to the complete quantized cache and
+reads both in one softmax ("KV cache precision tail"); its KVarN cache also keeps the first 128 tokens
+exact. On a 27B model at 64k they report a median KLD against bf16 of 0.00185 for q4_0/q4_0, 0.00106
+for q4_0/q4_0 plus a 1024-token tail, and 0.00091 for q8_0/q8_0, at 1,152, 1,248 and 2,176 MiB.
+
+This fork takes the idea, not the code: BeeLlama's implementation (per-query descriptor routes,
+compact rings with generations, SWA arenas, backend-specific merge kernels) is far larger than this
+fork needs. Everything below was written for this fork's cache, graph and kernels.
+
+## Semantics
+
+Options, both off by default:
+
+- `--kv-tail N` (`LLAMA_ARG_KV_TAIL`): the newest N positions of every sequence are read exact.
+  0 = off (default). With N = 0 nothing below exists and the cache is exactly the plain quantized one.
+- `--kv-head M` (`LLAMA_ARG_KV_HEAD`): the first M positions written to a sequence stay exact for as
+  long as they exist. Only read when the tail is on; default 128; 0 disables the head.
+
+Rule. For a query at position `p` and a key row at position `j` of the same sequence, the row is read
+exact when an exact copy of it exists and either `p - j < N` or the row is a head row (written at a
+position `< M`). Otherwise the quantized row is read. In normal forward decoding every row inside that
+window has its exact copy, so this is exactly "the newest N and the first M positions are exact":
+
+- **Per query, not per batch.** A prompt processed in batches of 512 and the same prompt decoded token by
+  token see the same exact/quantized split for every query (unlike making a fixed set of cells exact
+  for a whole ubatch). Batch size, speculative verification batches and draft acceptance therefore do
+  not change which rows a query reads exact.
+- **The quantized cache stays complete.** Every row is written quantized exactly as today; the exact
+  copies are additional. Nothing is ever re-quantized, and a row leaving the tail costs nothing.
+- **Sliding.** When a sequence grows, rows older than `N + R` positions behind its newest position lose
+  their exact copy (`R` = rollback reserve, 64). The extra R rows mean that a rollback of up to R
+  positions (rejected speculative drafts, `seq_rm` of the newest tokens) finds the rows that re-enter the
+  window still exact.
+- **Deeper rollback.** A rollback deeper than R (for example the server reusing a cached prompt that
+  diverges more than 64 tokens before its end) makes rows re-enter the window whose copies were already
+  dropped. They are read quantized until they leave the window again; new rows are exact as usual. The
+  cache counts such rows and logs them once per event (`kv tail: ... rows inside the window have no exact
+  copy`). This is the only way the rule above is weaker than "always the newest N".
+- **Context shift** (`seq_rm` of a middle range plus `seq_add` of the rest): the window moves with the
+  positions, `p - j` is unchanged for the shifted tail, so its rows stay exact. Exact K rows get the same
+  RoPE shift as the quantized rows. Head rows that are removed lose their copy; rows shifted down into
+  positions `< M` do not become head rows (their exact data no longer exists). Turbo K caches cannot
+  shift in place at all (unchanged: the server re-prefills).
+- **Sequence removal** (`seq_rm`, `seq_keep`, `clear`): the copy of a row goes with the row.
+- **Several sequences in a unified cache:** a row shared by several sequences (`seq_cp` in one stream)
+  shares one copy; it is kept while it is inside the `N + R` window of any of its sequences.
+  Cross-stream `seq_cp` copies the exact rows with the stream.
+- **Rows sharing a position** (M-RoPE image tokens) can put more than `N + R` rows of a sequence inside
+  the window, more than the slots are sized for. Then the oldest row outside the current batch (head
+  rows last) gives up its slot and is read quantized from then on; the cache logs how many.
+- **`seq_div`** (self-extend) moves positions non-uniformly. It is accepted; rows keep or lose copies by the
+  rule above, rows that enter the window without a copy are read quantized and counted.
+- **Speculative decoding:** the target context is covered by the above (verification batches are
+  per-query, rejections are rollbacks within R). Draft and MTP contexts (`LLAMA_CONTEXT_TYPE_MTP`, DFlash,
+  DSpark, EAGLE3 and Gemma assistant drafts) do not get a tail: the tail is a quality option of the
+  model's own cache. A draft context created from the same parameters logs that it ignores
+  `--kv-tail`. A draft that reads the target's cache through `ctx_other` (Gemma assistant) reads its
+  quantized rows only.
+- **Indexer pool** (hybrid-idx, DSA, MSA): the indexer keys are not attention keys and get no tail. On
+  qwen4exp the QSA layers attend to the cells their indexer selects; the tail applies to the selected
+  cells (a selected cell inside the window is read exact, an unselected one stays invisible).
+
+## Storage
+
+Per attention layer and stream, two F16 buffers of `S` rows ("slots"): `k_tail [n_embd_k_gqa', S]` and
+`v_tail [n_embd_v_gqa', S]`, where `'` is the head size as stored in the main cache (turbo pads heads to
+a multiple of 128). Host-side tables per stream: `cell -> slot`, `slot -> cell`, a head flag per cell,
+and a free list.
+
+```
+S = pad256( n_seq_per_stream * (M + N + R) + n_ubatch )      R = 64
+bytes = sum over attention layers of  n_stream * S * 2 * (n_embd_k_gqa' + n_embd_v_gqa')
+```
+
+`n_seq_per_stream` is `n_seq_max` for a unified cache and 1 otherwise. The `n_ubatch` term holds the rows
+of the batch being processed: they need a slot before the rows they push out of the window can be
+released. The padding to 256 lets `n_kv + S` keep the FlashAttention KV stride. Example: 1 sequence,
+N = 1024, M = 128, n_ubatch = 512: `S = pad256(1216 + 512) = 1792` rows. The cache logs the tail size at
+start-up next to the KV buffer sizes, and it is part of the memory breakdown and the fit estimate.
+
+Rows are written in the domain the attention reads: after the model's RoPE, the K mean-centering bias
+and the attention rotation (`attn_rot`, a Hadamard on q/k/v for quantized caches), exactly the tensor
+`cpy_k`/`cpy_v` writes. For a turbo K or V cache the exact row is additionally passed through the same
+forward Walsh-Hadamard transform the turbo quantizer applies (`ggml_turbo_wht`, groups of 128), so an
+exact row and a dequantized turbo row are in the same rotated basis: the query is rotated once and the
+output un-rotated once, as today.
+
+Slot bookkeeping is host-only and updated when a ubatch is applied to the cache (not while `prepare()`
+simulates placements): first the slots of rows outside every window are released (positions as before
+the ubatch), then each new row gets a slot (a cell that is reused keeps its slot) and its head flag.
+A slot whose cell became empty is released lazily; a refilled cell always gets its exact row rewritten
+in the same graph, so a stale slot can never be read for new content.
+
+## How attention reads the mixed cache
+
+Options considered:
+
+1. *One kernel call over a view that is partly exact*: impossible without a new tensor type, since a
+   ggml tensor has one type.
+2. *Dequantize on the fly into F16 and attend with the F16 kernels*: no kernel work, but it converts the
+   whole cache every step (at 64k, roughly 8x the memory traffic of a q4_0 decode), needs an F16
+   temporary of the full cache per layer (hundreds of MiB of compute buffer at 64k, eating much of what
+   the tail saves), changes the decode numerics of every row (the quantized vector kernels quantize Q to
+   q8_1 and use integer dot products) and needs new dequantize-to-F16 copy kernels for the turbo types.
+3. *Two sources in one softmax*: the quantized rows go through the existing quantized FlashAttention
+   kernels, the exact rows through the existing F16 kernels, and the two partial results are merged with
+   their running maxima and sums. Body rows keep exactly today's numerics.
+
+This version uses 3, as one op: `GGML_OP_FLASH_ATTN_EXT` gets an optional second K/V source,
+`ggml_flash_attn_ext_add_tail(fa, k_tail, v_tail)` (sources 6 and 7, F16). The mask has
+`n_kv + S` columns: column `c < n_kv` is cell `c` of the quantized cache, column `n_kv + s` is slot `s`.
+The softmax runs over both sets of columns. The host fills the mask so that every key is visible at most
+once per query: a cell whose row is exact for that query is masked (`-inf`) in the quantized columns and
+visible in its slot column; every other slot column is `-inf`.
+
+- **CPU**: the reference loop (`one_chunk`) iterates over the quantized rows (Q converted to the body's
+  vec-dot type, as today) and then over the exact rows (Q converted to F16, F16 dot products, as for an
+  F16 cache), continuing the same online softmax. With the tail present the split-KV, tiled and AVX-512
+  decode paths are not used; for a quantized body they were not used before either.
+- **CUDA**, two strategies chosen from the kernel the existing selector picks for the quantized rows:
+  - *vector kernel* (decode and small batches): the vector kernel runs twice, quantized rows with the
+    body type pair and exact rows with the F16 pair, each writing unnormalised partial results plus
+    (max, sum) per row; a small combine kernel merges them. The vector kernel's existing "parallel
+    blocks" output mode does exactly this; it now also writes it with a single block when asked to.
+  - *tile / MMA kernels* (prompt processing): these already convert quantized K/V to F16 before the F16
+    kernel runs. The conversion now writes into a buffer that has the S exact rows appended
+    (`n_kv + S` rows per stream), and the F16 kernel runs once over it with the full mask. Body rows get
+    exactly today's prefill numerics.
+  Sinks are applied once (with the quantized rows).
+- **Other backends** report the op with a tail as unsupported (one central check in
+  `ggml_backend_dev_supports_op`), so the scheduler runs it on the CPU: slow but correct, never silently
+  without the tail.
+
+Two consequences worth knowing:
+
+- With `N >= n_ctx` every key is read exact. On the CPU path a quantized cache uses, the result is
+  bit-identical to an F16 cache when the attention rotation is off (`LLAMA_ATTN_ROT_DISABLE=1`; it
+  rotates q/k/v for quantized caches only): the exact rows hold the values an F16 cache holds, are
+  computed with the same F16 arithmetic and, for a fresh sequence, visited in cell order. A turbo cache
+  stores its exact rows rotated, so there it equals an F16 cache up to rounding (measured 1e-5 against
+  1e-3 for the plain turbo cache on the test models).
+- With `N = 0` the op is never given a tail and nothing changes.
+- On CUDA the prompt-processing path converts the quantized rows to F16 for the F16 kernel. Where this
+  fork's MMA kernel would otherwise read quantized K/V in place (`ggml_cuda_fattn_mma_kv_native_supported`),
+  prompt processing with a tail therefore reads the converted rows instead (the same values, F16
+  arithmetic) and needs a pool buffer of `(n_kv + S)` F16 rows per layer for the duration of the call.
+
+For qwen4exp QSA layers the mask is computed in the graph from the indexer selection. With the tail on,
+the graph builds the extended mask from that selection with three per-ubatch inputs: an exclusion mask
+for the quantized columns (`-inf` where the cell is exact for the query), an inclusion mask for the slot
+columns, and the gather indices that copy each slot's selection value from its cell's column
+(`ggml_get_rows` on the flattened selection), then concatenates. The QSA sparse FlashAttention bound
+(`n_kv_max`) is unchanged: every selected cell is still visible exactly once.
+
+## State save and restore
+
+The KV state of a stream gains a tail section after the V data: one flag byte per written cell
+(has exact copy, head row) and, per layer, the exact K rows and then the exact V rows of the flagged
+cells (F16, row size checked). Its presence is marked by bit 8 of the existing `v_trans` word, which an
+older binary rejects as an incompatible V layout (a tail state is only written with flash attention,
+where `v_trans` is 0) instead of misreading it. Loading:
+
+- tail state into a tail cache: the restored rows get slots and their exact data;
+- tail state into a cache without tail: the section is read and dropped;
+- older state (no section) into a tail cache: the rows are restored without exact copies; rows inside
+  the window are read quantized until they age out (logged once, counted as above).
+
+## Not supported in this version (refused at start-up with a message)
+
+- `--kv-tail` without flash attention (the non-FA path has no second source).
+- Sliding-window caches (iSWA, hybrid-iSWA), the DSA, MSA and DSV4 caches, caches that share cells with
+  another cache, and MLA models (V is a view of K). `--kv-tail` with such a model fails with
+  "--kv-tail is not supported for this model's cache".
+- F16/BF16/F32 K and V together (nothing to make exact).
+- Training contexts.
+- `kv_rows` attention (`ggml_flash_attn_ext_rows`, the per-sequence cell lists of a unified cache) is
+  switched off when the tail is on; attention then reads the whole unified cache with a dense mask, as
+  with `LLAMA_KV_ROWS_DISABLE`.
+- Chained MTP draft views: MTP contexts get no tail (see above).
+
+## Tests
+
+- `test-fa-tail`: the op on the CPU against two plain FlashAttention calls (all tail columns masked:
+  equal to FA over the quantized rows; all quantized columns masked: equal to FA over the exact rows,
+  bit for bit) and against a double-precision reference for mixed masks, for q8_0, q4_0, turbo3 and
+  turbo4 bodies, several heads, GQA and sinks.
+- `test-backend-ops -o FLASH_ATTN_EXT`: cases with a tail, compared between the CPU and CUDA.
+- `test-kv-tail` (synthetic llama, qwen35 hybrid and qwen4exp hybrid-idx models from the
+  `generate-models` fixture): (a) N >= n_ctx equals an F16 cache, (b) N = 0 equals the plain quantized
+  cache, (c) logits for a prompt longer than N equal a reference that holds exactly the rows older than N
+  quantized, built in the test from the context's own state, (d) state round trip with the tail and an
+  old state without it, (e) context shift, sequence removal and a rollback inside the tail keep (c),
+  (f) the reported tail size matches the formula.
+
+## Expected memory at 64k on the owner's class of model
+
+The quantized cache scales with the bits per value: at 64k this model's attention cache plus indexer
+pool is 1,020 MiB at q8_0/q8_0 (8.5 bits per value) and 540 MiB at q4_0/q4_0 (4.5 bits), i.e. about
+960 Mi values. The tail adds `S` F16 rows per attention layer, that is `S / 65536` of the F16 size of the
+attention cache (at most `960 Mi * 2 B = 1,920 MiB`, less by the indexer share, which gets no tail):
+
+| N (M = 128, n_ubatch 512) | S | tail at 64k, upper bound |
+|---|---|---|
+| 256  | 1024 | 30 MiB |
+| 1024 | 1792 | 53 MiB |
+| 4096 | 4864 | 143 MiB |
+
+The server log prints the exact figure (`KV tail buffer size`, `exact tail: ... MiB`).
+
+## Part C: KVarN for this fork (design and estimate only, nothing implemented)
+
+### What KVarN stores
+
+KVarN (Huawei's calibration-free variance-normalised KV quantiser, as adapted in BeeLlama) works on tiles
+of 128 tokens x 128 channels per KV head (heads of 256 or 512 are cut into 128-wide slices):
+
+1. a per-head Walsh-Hadamard rotation of K after RoPE (and of V);
+2. both-axis normalisation of the tile: about 16 Sinkhorn-style iterations alternate a scale per channel
+   and a scale per token until the rows and columns have balanced variance (log-domain updates, clamped);
+3. asymmetric uniform quantisation per row of the balanced tile at 2, 3, 4, 5, 6 or 8 bits: K rows are
+   channels across the 128 tokens (per-channel quantisation, as in KIVI), V rows are tokens;
+4. a record per tile: the packed payload (`128 * 128 * bits / 8` bytes), per row an F16 scale and an F16
+   zero point (with the row normalisation folded in), and per column an F16 scale.
+
+That is `bits + 768 * 8 / 16384 = bits + 0.375` bits per value: kvarn4 4.375, kvarn3 3.375. A tile can
+only be quantised when its 128 tokens exist, so the newest incomplete tile stays in F16 (BeeLlama's
+"intrinsic 128-token exact suffix"), and the first 128 tokens are kept exact as attention sinks.
+
+### Against what the fork already has
+
+| | turbo2/3/4 | pq2_0m (Prism) | KVarN |
+|---|---|---|---|
+| unit | one token, 128 channels | one token, 128 channels | 128 tokens x 128 channels |
+| transform | per-token L2 norm, WHT with fixed signs | none (min and step per 128 values) | per-head Hadamard, Sinkhorn row/column balancing |
+| quantiser | Lloyd-Max codebook (non-uniform, symmetric) | 2-bit affine per 128 values | uniform affine per row, 2-8 bits |
+| written | token by token (`SET_ROWS`) | token by token | when a tile is complete |
+| bits per value | 2.125 / 3.125 / 4.25 | 2.25 | bits + 0.375 |
+
+The turbo types and pq2_0m are ggml types whose rows are tokens, so they fit the cache layout (one
+row per cell), `SET_ROWS`, the FA kernels and state save/restore unchanged. KVarN's unit spans 128
+cells, so it cannot be a ggml row type of the existing cache tensors: it needs its own cache storage
+(records indexed by stream, head and tile, plus the F16 staging of the open tile), which is what
+BeeLlama does with a separate cache class.
+
+### What it could reuse here
+
+- The exact tail of this note **is** the F16 staging KVarN needs: with `--kv-tail >= 128` the newest
+  rows are exact anyway, so a KVarN body would only have to quantise tiles once they leave the tail;
+  the head rows cover the sinks. The two-source FlashAttention op and its CUDA merge would read
+  "records + tail" exactly as they read "quantized cache + tail".
+- The turbo WHT kernels (`ggml_turbo_wht`) for the rotation (per-head instead of fixed 128-groups).
+- The indexer handling: the QSA indexer pool stays q8_0/F16 as for turbo.
+- Not reusable: the turbo block layout, `SET_ROWS` quantisation (a tile is quantised as a whole), the
+  turbo FA kernels (per-channel K scales change the dot product: the channel scales fold into Q once
+  per tile, the token scales multiply the logits).
+
+### New kernels and code it needs
+
+- a tile quantisation op (Sinkhorn balancing, affine quantisation, record packing): CPU and CUDA;
+- FlashAttention over records: CUDA vector kernel for decode (fold the channel scales into Q per tile,
+  integer or F16 dot products with the payload, token scales on the logits; V with per-token
+  scale/zero point and per-channel scale); prompt processing can dequantise records into the F16 union
+  buffer of this note's CUDA path; a CPU path;
+- the cache class (record allocation per tile, the tile life cycle, sequence ops on partial tiles,
+  rollback into a completed tile = re-staging it from the record, i.e. a lossy round trip unless the
+  tail keeps those rows), state save/restore of records, K-shift (impossible in place, like turbo: the
+  server re-prefills);
+- tests: quantisation round trip against a reference implementation, `test-backend-ops` for the new
+  ops on CPU and CUDA, model-level tests as for the tail.
+
+### Memory at 64k on the hybrid memory
+
+With the same 960 Mi values as above (attention cache plus indexer pool) and the indexer kept at q8_0:
+
+| cache | bits per value | 64k, without tail |
+|---|---|---|
+| q8_0 | 8.5 | 1,020 MiB (measured) |
+| q4_0 | 4.5 | 540 MiB (measured) |
+| turbo4 | 4.25 | about 510 MiB + the indexer's q8_0 premium |
+| kvarn4 | 4.375 | about 525 MiB + the indexer's q8_0 premium |
+| turbo3 | 3.125 | about 375 MiB + the indexer's q8_0 premium |
+| kvarn3 | 3.375 | about 405 MiB + the indexer's q8_0 premium |
+
+plus the tail (table above), plus KVarN's own open-tile staging if it is not taken from the tail.
+
+### Risks
+
+- Quality is only known from BeeLlama's 27B dense measurements; the fork's hybrid MoE has a recurrent
+  state and QSA sparse attention, where the per-channel K statistics of a tile may behave differently.
+- Sinkhorn balancing per tile is iterative and costs prompt-processing time on every completed tile.
+- Rollback into a completed tile and context shift need re-staging or re-prefill.
+- A large, new kernel surface (CUDA vec + CPU, records in state files) that the owner's GPU has to
+  validate, on sm_120a and sm_61.
+
+### Size estimate
+
+About 10-14 commits: cache storage class and tile life cycle (2-3), quantisation op CPU + CUDA (2),
+FA over records CPU + CUDA vector + prefill conversion (3-4), state and sequence ops (1-2), CLI and
+docs (1), tests (2). Roughly 4,000-6,000 lines, `test-backend-ops` for two new ops, a model-level
+test like `test-kv-tail`, and GPU validation on both architectures. Several weeks of agent work plus
+owner GPU time; considerably more than this tail.
+
+### Measure turbo + tail first
+
+At equal memory turbo4 (4.25 bits) sits just below kvarn4 (4.375), and turbo3 (3.125) below kvarn3
+(3.375). Both turbo types already rotate (a fixed-sign WHT, which Gaussianises the channels much as a
+per-head Hadamard does) and quantise with a Lloyd-Max codebook, which is closer to optimal than
+uniform quantisation for Gaussian values. What KVarN adds is the cross-token normalisation (per-channel
+K scales), which mainly helps with outlier channels in K. With the exact tail now available for both,
+the measurement plan (report) runs turbo4/turbo3 with and without a 1024 tail first: if turbo4 + tail
+reaches BeeLlama's kvarn4 + tail level on this model (their 27B figure: KLD 0.00099 at 1,232 MiB,
+against 0.00106 for q4_0 + tail), KVarN is not worth its cost here; only if turbo3/turbo4 + tail stay
+clearly worse than q4_0 + tail does KVarN become the next step.
