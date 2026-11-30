@@ -7,12 +7,27 @@ name: Windows CUDA build
 # CUDA 12.8 is used because it is a 12.x release, which still compiles for Pascal (CUDA 13 removed
 # it), and it is the first one that targets Blackwell sm_120. The result is a workflow artifact with
 # the executables, the ggml/llama DLLs, the CUDA runtime DLLs and the MSVC runtime DLLs, so it runs
-# from an empty folder on a machine that has only the NVIDIA driver installed.
+# from an empty folder on a machine that has only the NVIDIA driver installed. It holds machine code
+# for sm_61 and sm_120 only and no PTX: other GPU generations need another cuda_archs input.
+# After the upload the job builds the remaining targets and runs the CPU part of ctest (the runner
+# has no GPU).
 #
 # Fetch the binaries of a run:
 #   gh run download <run-id> -R <owner>/<repo> -D <folder>
 # Start a run by hand (a workflow with this file name is on the default branch, so any ref works):
 #   gh workflow run windows-cuda.yml -R <owner>/<repo> --ref <branch> [-f ref=<commit>] [-f cuda_archs="120a-real"]
+#
+# Caches: a run reads and writes the GitHub cache scope of the branch it is started on (--ref), and
+# the compiler cache it saves is restored by later runs of that branch. Build code you do not trust
+# (a ref= from someone else) from a throw-away branch, never from main: its build steps could put
+# arbitrary objects into the cache that later main builds restore. The compiler-cache post step runs
+# even when a run is cancelled (no post-if, so always()), so a cancelled cold run still saves what it
+# compiled so far under a new timestamped key; the next run of the same architecture set restores it.
+#
+# Inputs from outside the repository: the four actions are pinned to commits; NVIDIA's archives are
+# checked against the sha256 values NVIDIA publishes; Ninja is the one Visual Studio installs on the
+# runner image; BoringSSL is fetched at a pinned commit; the prebuilt web UI is checked against the
+# sha256 recorded below (the bucket's own .sha256 file only detects corruption).
 
 on:
   workflow_dispatch:
@@ -29,6 +44,7 @@ on:
     branches:
       - main
       - 'integration/**'
+      - 'int/**'
     # only changes that can change the binaries; documentation-only pushes do not build
     paths:
       - 'ggml/**'
@@ -63,6 +79,11 @@ env:
   CUDA_ARCHS: ${{ inputs.cuda_archs || '61-real;120a-real' }}
   # the prebuilt web UI is downloaded by release tag; the fork's own build number is not a real tag
   HF_UI_VERSION: 'b12643'
+  # sha256 of that tag's dist.tar.gz (the same in three downloads on 2026-11-29)
+  HF_UI_SHA256: '799c181936fb34578ae1c7489b7e9817b65a393b45b25da449ca243708a9445b'
+  # BoringSSL: vendor/cpp-httplib/CMakeLists.txt names the tag, the build uses the commit it pointed to
+  BORINGSSL_TAG: '0.20261105.0'
+  BORINGSSL_COMMIT: '3dc4b63808921e914a3fb1fa61869abc3938781b'
 
 jobs:
   windows-cuda:
@@ -81,6 +102,12 @@ jobs:
         id: meta
         shell: pwsh
         run: |
+          # the architecture list reaches a cmd command line below: accept only what an architecture list contains
+          if ($env:CUDA_ARCHS -cnotmatch '^[0-9a-z;-]+$') { throw "cuda_archs may contain only 0-9, a-z, ';' and '-': '$env:CUDA_ARCHS'" }
+          # the BoringSSL pin below must follow the vendored default
+          if (-not (Select-String -Path vendor/cpp-httplib/CMakeLists.txt -SimpleMatch "BORINGSSL_VERSION `"$env:BORINGSSL_TAG`"" -Quiet)) {
+            throw "vendor/cpp-httplib/CMakeLists.txt no longer defaults to BoringSSL $env:BORINGSSL_TAG: update BORINGSSL_TAG and BORINGSSL_COMMIT"
+          }
           $sha = (git rev-parse --short=9 HEAD).Trim()
           $tag = ($env:CUDA_ARCHS -replace '-real','' -replace '-virtual','v' -replace ';','-')
           "sha=$sha" >> $env:GITHUB_OUTPUT
@@ -157,14 +184,18 @@ jobs:
           max-size: 4G
           evict-old-files: 7d
 
-      - name: Install Ninja
-        run: choco install ninja --no-progress
-
       - name: Build
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           if errorlevel 1 exit /b 1
+          rem Ninja: the copy Visual Studio's CMake component installs, which vcvarsall puts on PATH
+          where ninja
+          if errorlevel 1 (
+            echo ::error::no ninja on PATH after vcvarsall: the runner image's Visual Studio has no CMake component
+            exit /b 1
+          )
+          ninja --version
           rem GGML_NATIVE=OFF: the runner's CPU is not the target's; the CPU backend is built for AVX2/FMA/F16C.
           cmake -S . -B build -G "Ninja Multi-Config" ^
             -DGGML_CUDA=ON ^
@@ -172,6 +203,7 @@ jobs:
             -DGGML_NATIVE=OFF ^
             -DLLAMA_CURL=OFF ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DBORINGSSL_VERSION=%BORINGSSL_COMMIT% ^
             -DLLAMA_BUILD_TESTS=ON ^
             -DLLAMA_BUILD_EXAMPLES=OFF ^
             -DLLAMA_BUILD_TOOLS=ON ^
@@ -182,6 +214,15 @@ jobs:
           if errorlevel 1 exit /b 1
           ccache --show-stats
           exit /b 0
+
+      - name: Check the web UI archive
+        shell: pwsh
+        run: |
+          $archive = 'build/ui/apps/chat/dist.tar.gz'
+          if (-not (Test-Path $archive)) { throw "no $archive: the UI was not provisioned from the prebuilt archive" }
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          if ($hash -ne $env:HF_UI_SHA256) { throw "web UI archive sha256 $hash, expected $env:HF_UI_SHA256 for $env:HF_UI_VERSION" }
+          "web UI $env:HF_UI_VERSION archive sha256 matches"
 
       - name: Package
         shell: pwsh
@@ -231,6 +272,7 @@ jobs:
           commit:       $(git rev-parse HEAD)
           CUDA:         $env:CUDA_VERSION (runtime and cuBLAS DLLs included)
           architectures: $env:CUDA_ARCHS   (sm_61 = Pascal, e.g. GTX 1080; sm_120 = Blackwell, e.g. RTX 5080)
+                        machine code for these only, no PTX: other GPU generations fail with "no kernel image"
           CPU backend:  AVX2/FMA/F16C (GGML_NATIVE=OFF)
           needs:        an NVIDIA display driver with CUDA 12 support. NVIDIA lists 572.61 or newer for
                         CUDA 12.8 Update 1; RTX 50 cards need an R570 or newer driver anyway. The GTX 10
@@ -248,3 +290,18 @@ jobs:
           path: ${{ env.PKG }}
           retention-days: 14
           if-no-files-found: error
+
+      - name: CPU tests (ctest, no GPU on the runner)
+        # after the upload, so a failing test still leaves the binaries of the run
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS%
+          if errorlevel 1 exit /b 1
+          rem the CUDA backend finds no device here; the tests that download models from the network are left out
+          set CUDA_VISIBLE_DEVICES=-1
+          ctest --test-dir build -C Release -j %NUMBER_OF_PROCESSORS% --timeout 900 --output-on-failure ^
+            -E "^(test-download-model|test-llama-context-model|test-thread-safety|test-gguf-model-data|test-quant-type-selection|test-eval-callback-download-model|test-eval-callback)$"
+          if errorlevel 1 exit /b 1
+          exit /b 0
