@@ -200,6 +200,11 @@ where `v_trans` is 0) instead of misreading it. Loading:
   quantized, built in the test from the context's own state, (d) state round trip with the tail and an
   old state without it, (e) context shift, sequence removal and a rollback inside the tail keep (c),
   (f) the reported tail size matches the formula.
+- `test-kv-tail-k` (`--k-sensitive`, the same models written with larger weights, where K changes the
+  attention): an all-exact turbo cache equals F16 up to rounding (the exact K rows are in the rotated
+  basis) and (c) separates from an off-by-one window.
+- `test-kv-tail --gpu` (run by hand on a GPU machine): every layer on the GPU against the CPU, with and
+  without the tail; the tail path must agree across the backends at least as well as the plain cache.
 
 ## Expected memory at 64k on the owner's class of model
 
