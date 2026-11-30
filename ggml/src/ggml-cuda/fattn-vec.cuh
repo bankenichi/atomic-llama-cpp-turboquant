@@ -323,7 +323,9 @@ static __global__ void flash_attn_ext_vec(
                 }
 
                 if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                    sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                    // the row of column j by the mask's own stride: with an exact KV tail a mask row is longer than
+                    // ne11 (it also holds the tail columns), otherwise nb31 == ne11*sizeof(half)
+                    sum += slope*__half2float(maskh[j*(nb31/int(sizeof(half))) + i_KQ]);
                 }
 
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
