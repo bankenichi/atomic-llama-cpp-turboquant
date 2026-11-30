@@ -62,6 +62,9 @@ struct llama_cparams {
     bool auto_ftkm;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
+
+    uint32_t kv_tail;        // exact KV tail: newest positions read exact (0 = off)
+    uint32_t kv_head;        // exact KV tail: first positions read exact
     bool no_perf;
     bool op_offload;
     bool kv_unified;

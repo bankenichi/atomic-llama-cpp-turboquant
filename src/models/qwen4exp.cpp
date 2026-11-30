@@ -984,19 +984,38 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+
+        // exact KV tail (docs/development/kv-exact-tail.md): the F16 copies of the same rows
+        if (mctx_cur->has_tail()) {
+            ggml_build_forward_expand(gf, mctx_cur->cpy_tail_k(ctx0, k_cur, inp->self_tail_idxs, il));
+            ggml_build_forward_expand(gf, mctx_cur->cpy_tail_v(ctx0, v_cur, inp->self_tail_idxs, il));
+        }
     }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
+    // with an exact tail, a selected cell inside the window is read from its slot: the selection gets one column per
+    // slot after the cell columns (the sparse bound n_sel still holds, every selected cell stays visible once)
+    ggml_tensor * k_tail = nullptr;
+    ggml_tensor * v_tail = nullptr;
+    int64_t n_cols = k->ne[2];
+    if (mctx_cur->has_tail()) {
+        GGML_ASSERT(sel->ne[0] == k->ne[2]);
+        sel    = inp->build_tail_mask(ctx0, sel);
+        k_tail = mctx_cur->get_tail_k(ctx0, il);
+        v_tail = mctx_cur->get_tail_v(ctx0, il);
+        n_cols += k_tail->ne[2];
+    }
+
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    GGML_ASSERT(sel->ne[0] == n_cols && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il, k_tail, v_tail);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output

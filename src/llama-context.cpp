@@ -216,6 +216,21 @@ llama_context::llama_context(
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
+
+    cparams.kv_tail = params.kv_tail > 0 ? (uint32_t) params.kv_tail : 0;
+    cparams.kv_head = params.kv_head > 0 ? (uint32_t) params.kv_head : 0;
+
+    // the exact tail is a quality option of a model's own cache: draft heads (MTP contexts, DFlash, DSpark, EAGLE3,
+    // Gemma assistant drafts) do not get one, even when they are created from the same parameters
+    if (cparams.kv_tail > 0) {
+        const bool draft = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
+            model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DSPARK ||
+            model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
+        if (draft) {
+            LLAMA_LOG_INFO("%s: kv tail: not applied to a draft context\n", __func__);
+            cparams.kv_tail = 0;
+        }
+    }
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
 
@@ -557,6 +572,30 @@ llama_context::llama_context(
 
         memory.reset(model.create_memory(params_mem, cparams));
 
+        // exact KV tail (docs/development/kv-exact-tail.md): refused at start-up when the cache cannot take it, never
+        // run without it
+        if (cparams.kv_tail > 0) {
+            if (cparams.training) {
+                throw std::runtime_error("--kv-tail is not supported for training");
+            }
+            if (!cparams.flash_attn) {
+                throw std::runtime_error("--kv-tail needs flash attention (-fa on)");
+            }
+            llama_kv_cache * kv = memory ? memory->get_kv_tail_cache() : nullptr;
+            if (!kv) {
+                throw std::runtime_error("--kv-tail is not supported for this model's cache (sliding-window, DSA, MSA "
+                        "and DSV4 caches and models without an attention KV cache are not supported in this version)");
+            }
+            std::string err;
+            if (!kv->tail_enable(cparams.kv_tail, cparams.kv_head, cparams.n_ubatch, err)) {
+                throw std::runtime_error("--kv-tail is not supported for this model's cache: " + err);
+            }
+            // the tail mask has one column per cell plus one per slot; the per-sequence cell lists of kv_rows
+            // attention (ggml_flash_attn_ext_rows) are not combined with it
+            cparams.fused_kv_rows = false;
+            cparams.auto_fkvr     = false;
+        }
+
         if (params.path_kv_mean_center != nullptr) {
             // collect every standard llama_kv_cache the memory module keeps for attention
             // layers. hybrid (recurrent + attention) models keep one for their attention
@@ -659,6 +698,17 @@ llama_context::llama_context(
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
+            }
+        }
+
+        if (cparams.kv_tail > 0) {
+            if (!cparams.flash_attn) {
+                throw std::runtime_error("--kv-tail needs flash attention, which is not available here (-fa on to force it)");
+            }
+            // every attention read of the cache in the reserved graphs must have read the tail as well
+            std::string err;
+            if (!memory->get_kv_tail_cache()->tail_check_reads(err)) {
+                throw std::runtime_error("--kv-tail is not supported for this model's attention: " + err);
             }
         }
     }
@@ -4947,6 +4997,8 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.kv_tail                     =*/ 0,
+        /*.kv_head                     =*/ 128,
         /*.path_kv_mean_center         =*/ nullptr,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -5803,6 +5855,31 @@ static bool llama_draft_owns_target_positions(const llama_model & model, enum ll
 
 bool llama_model_draft_owns_target_positions(const struct llama_model * model, enum llama_context_type type) {
     return model && llama_draft_owns_target_positions(*model, type, /*has_ctx_other =*/ false);
+}
+
+static llama_kv_cache * llama_context_kv_tail_cache(const struct llama_context * ctx) {
+    llama_memory_t mem = ctx ? llama_get_memory(ctx) : nullptr;
+    return mem ? mem->get_kv_tail_cache() : nullptr;
+}
+
+size_t llama_kv_tail_bytes(const struct llama_context * ctx) {
+    llama_kv_cache * kv = llama_context_kv_tail_cache(ctx);
+    return kv && kv->has_tail() ? kv->tail_size_bytes() : 0;
+}
+
+uint32_t llama_kv_tail_slots(const struct llama_context * ctx) {
+    llama_kv_cache * kv = llama_context_kv_tail_cache(ctx);
+    return kv && kv->has_tail() ? kv->get_tail_slots() : 0;
+}
+
+uint32_t llama_kv_tail_used(const struct llama_context * ctx, uint32_t stream) {
+    llama_kv_cache * kv = llama_context_kv_tail_cache(ctx);
+    return kv && kv->has_tail() ? kv->tail_used_slots(stream) : 0;
+}
+
+size_t llama_kv_attn_bytes(const struct llama_context * ctx) {
+    llama_kv_cache * kv = llama_context_kv_tail_cache(ctx);
+    return kv ? kv->size_bytes_kv() : 0;
 }
 
 bool llama_context_draft_owns_target_positions(const struct llama_context * ctx) {

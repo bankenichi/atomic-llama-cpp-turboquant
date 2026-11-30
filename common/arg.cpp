@@ -2462,6 +2462,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
+        {"--kv-tail"}, "N",
+        string_format(
+            "keep the newest N positions of every sequence exact (F16) next to a quantized KV cache and read them\n"
+            "instead of their quantized rows; needs flash attention (default: %d = off)\n"
+            "see docs/development/kv-exact-tail.md", params.kv_tail),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-tail must be >= 0");
+            }
+            params.kv_tail = value;
+        }
+    ).set_env("LLAMA_ARG_KV_TAIL"));
+    add_opt(common_arg(
+        {"--kv-head"}, "M",
+        string_format(
+            "with --kv-tail: also keep the first M positions of every sequence exact (default: %d, 0 = none)", params.kv_head),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-head must be >= 0");
+            }
+            params.kv_head = value;
+        }
+    ).set_env("LLAMA_ARG_KV_HEAD"));
+    add_opt(common_arg(
         {"--kv-mean-center"}, "FNAME",
         "path to a K-cache mean-centering bias file (GGUF), generated with tools/kv-mean-center\n"
         "subtracts a fixed per-(head,channel) bias from K before it is quantized into the cache;\n"

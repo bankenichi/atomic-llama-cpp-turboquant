@@ -166,6 +166,13 @@ LLAMA_API bool llama_context_is_flash_attn(const struct llama_context * ctx);
 LLAMA_API bool llama_model_draft_owns_target_positions(const struct llama_model * model, enum llama_context_type type);
 LLAMA_API bool llama_context_draft_owns_target_positions(const struct llama_context * ctx);
 
+// Exact KV tail (--kv-tail, docs/development/kv-exact-tail.md), for diagnostics and tests. All return 0 when the
+// context has no tail. kv_attn_bytes: the K and V tensors of the attention cache that takes (or would take) the tail.
+LLAMA_API size_t   llama_kv_tail_bytes  (const struct llama_context * ctx);
+LLAMA_API uint32_t llama_kv_tail_slots  (const struct llama_context * ctx); // slots per stream
+LLAMA_API uint32_t llama_kv_tail_used   (const struct llama_context * ctx, uint32_t stream); // rows with an exact copy
+LLAMA_API size_t   llama_kv_attn_bytes  (const struct llama_context * ctx);
+
 // (llama_get_embeddings_nextn / _ith, llama_set_embeddings_layer_inp, llama_get_embeddings_layer_inp and
 // llama_get_ctx_other are public in llama.h in this fork.)
 

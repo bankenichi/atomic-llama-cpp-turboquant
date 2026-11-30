@@ -252,6 +252,59 @@ public:
     bool load_kv_mean_center(const char * path, bool require_q4_0 = true);
 
     //
+    // exact tail (--kv-tail / --kv-head, docs/development/kv-exact-tail.md)
+    //
+    // F16 copies of the newest rows (and the first rows) of every sequence next to the complete quantized cache.
+    // A query at position p reads a key row exact when the row has a copy and p - pos < n_tail, or it is a head row
+    // (written at a position < n_head); otherwise it reads the quantized row. Every row is still written quantized.
+    //
+
+    llama_kv_cache * get_kv_tail_cache() override { return this; }
+
+    // allocate the tail buffers and turn the tail on; n_ubatch sizes the slots of the rows of one ubatch
+    // returns false with the reason when this cache cannot take a tail
+    bool tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_ubatch, std::string & err);
+
+    bool     has_tail()        const { return tail_n > 0; }
+    size_t   size_bytes_kv()   const { return size_k_bytes() + size_v_bytes(); }
+    uint32_t get_tail_n()      const { return tail_n; }
+    uint32_t get_tail_head()   const { return tail_m; }
+    uint32_t get_tail_slots()  const { return tail_size; } // slots per stream (S)
+    size_t   tail_size_bytes() const;
+
+    // rows of one stream that hold an exact copy, for tests and diagnostics
+    uint32_t tail_used_slots(uint32_t strm) const;
+
+    // F16 views [n_embd_head', n_head_kv, S, ns] of the tail of the streams of sinfo (cf. get_k / get_v)
+    ggml_tensor * get_tail_k(ggml_context * ctx, int32_t il, const slot_info & sinfo) const;
+    ggml_tensor * get_tail_v(ggml_context * ctx, int32_t il, const slot_info & sinfo) const;
+
+    // store the exact rows of k_cur / v_cur (the tensors cpy_k / cpy_v get) in their slots
+    ggml_tensor * cpy_tail_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * tail_idxs, int32_t il) const;
+    ggml_tensor * cpy_tail_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * tail_idxs, int32_t il) const;
+
+    ggml_tensor * build_input_tail_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    void          set_input_tail_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+
+    // masks computed in the graph (qwen4exp QSA): per query row, -inf in `excl` for the cells read from their slot,
+    // 0 in `incl` for the slots read exact (-inf elsewhere), and in `gather` the flat index (row*n_kv + cell) of each
+    // slot's cell in the row's selection mask
+    void set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor * incl, ggml_tensor * gather,
+            const llama_ubatch * ubatch, uint32_t n_kv) const;
+
+    void set_input_tail_shift(ggml_tensor * dst) const;
+
+    // slot bookkeeping around one ubatch (llama_kv_cache_context::apply): release the slots of rows that left every
+    // window (positions as before the ubatch), then give each new row a slot
+    void tail_release();
+    void tail_assign(const slot_info & sinfo, const llama_ubatch & ubatch);
+
+    // graph building accounting: every attention read of a tailed cache must also read its tail. Checked once the
+    // worst-case graphs are reserved, so a model whose attention path does not pass the tail is refused at start-up.
+    void tail_count_read(bool with_tail) const;
+    bool tail_check_reads(std::string & err) const;
+
+    //
     // preparation API
     //
 
@@ -398,6 +451,35 @@ private:
     std::vector<ggml_context_ptr> k_bar_ctxs;
     std::vector<ggml_backend_buffer_ptr> k_bar_bufs;
 
+    // exact tail, see tail_enable(); tail_n == 0 means off and nothing below is used
+    uint32_t tail_n    = 0; // N: newest positions read exact
+    uint32_t tail_m    = 0; // M: head positions read exact
+    uint32_t tail_r    = 0; // R: rollback reserve, rows kept past the window
+    uint32_t tail_size = 0; // S: slots per stream
+
+    struct kv_tail_stream {
+        std::vector<int32_t> cell_slot; // [kv_size] slot of the cell, -1 if none (may be stale for an empty cell)
+        std::vector<int32_t> slot_cell; // [S]       cell of the slot, -1 if free
+        std::vector<uint8_t> cell_head; // [kv_size] the row was written at a position < tail_m
+        std::vector<int32_t> free_slots;
+    };
+    std::vector<kv_tail_stream> tail_streams;
+
+    // per layer (indexed like `layers`): F16 [n_embd_k_gqa', S, n_stream] and its per-stream 2D views
+    std::vector<ggml_tensor *> tail_k;
+    std::vector<ggml_tensor *> tail_v;
+    std::vector<std::vector<ggml_tensor *>> tail_k_stream;
+    std::vector<std::vector<ggml_tensor *>> tail_v_stream;
+
+    llama_memory_bufs tail_bufs;
+
+    mutable uint32_t tail_reads_body = 0; // attention reads of the cache while building graphs
+    mutable uint32_t tail_reads_tail = 0; // ... that also read the tail
+
+    void tail_free_slot(kv_tail_stream & ts, int32_t slot);
+    void tail_reset(uint32_t strm);
+
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;
@@ -423,6 +505,10 @@ private:
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+
+    // the exact-tail section of a stream's state, after its V data (see state_write_data)
+    void state_write_tail(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    bool state_read_tail (llama_io_read_i  & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, bool present);
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
@@ -520,6 +606,17 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+
+    // exact tail (see llama_kv_cache::tail_enable)
+    bool          has_tail()       const;
+    uint32_t      get_tail_slots() const; // 0 without a tail
+    ggml_tensor * get_tail_k(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_tail_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * cpy_tail_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * tail_idxs, int32_t il) const;
+    ggml_tensor * cpy_tail_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * tail_idxs, int32_t il) const;
+    ggml_tensor * build_input_tail_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    void          set_input_tail_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void          set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor * incl, ggml_tensor * gather, const llama_ubatch * ubatch) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

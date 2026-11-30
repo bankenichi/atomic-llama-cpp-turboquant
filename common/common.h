@@ -634,6 +634,11 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    // exact KV tail (docs/development/kv-exact-tail.md): newest positions of a sequence read exact (0 = off) and the
+    // first positions read exact while the tail is on
+    int32_t kv_tail = 0;
+    int32_t kv_head = 128;
+
     // path to a K-cache mean-centering bias file (GGUF), or empty to disable.
     // only takes effect when cache_type_k == GGML_TYPE_Q4_0; see docs/kv-mean-center.md
     std::string kv_mean_center_path = "";

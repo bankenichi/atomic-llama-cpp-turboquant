@@ -21,11 +21,19 @@ static bool llama_kv_type_is_turbo(ggml_type type) {
     return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0;
 }
 
+static bool llama_kv_tail_row_exact(const llama_kv_cells & cells, const std::vector<uint8_t> & cell_head, uint32_t c,
+        llama_pos p_q, uint32_t n_tail);
+
 // The tensor type as a saved state names it. turbo4's codebook was replaced by the Lloyd-Max levels of N(0, 1/128);
 // a state written with the earlier table holds the same type id and row size but decodes at the wrong scale with
 // this one. turbo4 states written from here on carry a codebook-revision bit, so an earlier turbo4 state fails the
 // type check on load (the caller then recomputes the prompt) instead of being read wrongly. Other types: unchanged.
 static const int32_t LLAMA_KV_STATE_TURBO4_CODEBOOK_REV1 = 1 << 16;
+
+// Set in the v_trans word of a stream's state when an exact-tail section follows its V data. A tail is only written
+// with flash attention (v_trans == 0), so a reader without this flag rejects such a state as an incompatible V layout
+// instead of misreading the extra section.
+static const uint32_t LLAMA_KV_STATE_HAS_TAIL = 1u << 8;
 
 static int32_t llama_kv_state_type_id(ggml_type type) {
     return (int32_t) type | (type == GGML_TYPE_TURBO4_0 ? LLAMA_KV_STATE_TURBO4_CODEBOOK_REV1 : 0);
@@ -128,7 +136,7 @@ llama_kv_cache::llama_kv_cache(
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
-    v_cells(*v_cells_impl) {
+    v_cells(*v_cells_impl), tail_bufs(no_alloc) {
 
     // shared cells view the source cache's K/V tensors, so the cell count
     // follows the source allocation: a fitted target can be smaller than the
@@ -547,10 +555,17 @@ void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
+
+        if (has_tail()) {
+            tail_reset(s);
+        }
     }
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
+            ggml_backend_buffer_clear(buf.get(), 0);
+        }
+        for (auto & [_, buf] : tail_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
@@ -699,6 +714,11 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
 
     v_heads[s1] = v_heads[s0];
+
+    // the destination stream gets the same cells, so the same slots; update() copies the tail data with the stream
+    if (has_tail()) {
+        tail_streams[s1] = tail_streams[s0];
+    }
 
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
@@ -854,6 +874,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
         ret[buft] += size;
     }
 
+    for (const auto & [buft, size] : tail_bufs.memory_breakdown()) {
+        ret[buft] += size;
+    }
+
     return ret;
 }
 
@@ -1005,6 +1029,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
                 if (layer.v_stream[ssrc]) {
                     ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
+                }
+
+                if (has_tail()) {
+                    ggml_backend_tensor_copy(tail_k_stream[il][ssrc], tail_k_stream[il][sdst]);
+                    ggml_backend_tensor_copy(tail_v_stream[il][ssrc], tail_v_stream[il][sdst]);
                 }
             }
         }
@@ -2104,6 +2133,9 @@ struct args_set_input_attn_mask {
     int64_t n_stream;
     int64_t n_tps;
 
+    // elements per mask row: n_kv, or n_kv + S with an exact tail (the slot columns are filled afterwards)
+    int64_t stride;
+
     // cell of each mask column per stream, nullptr if the columns are the cells
     const int32_t * rows;
 
@@ -2170,7 +2202,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
 
-            const uint64_t idst = n_kv*i;
+            const uint64_t idst = args.stride*i;
 
             // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
             // the only cells that could change are the ones that are with similar positions as the
@@ -2186,7 +2218,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
-                    const uint64_t idst_prev = n_kv*srct;
+                    const uint64_t idst_prev = args.stride*srct;
 
                     std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
 
@@ -2339,8 +2371,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
-        const int64_t n_kv     = dst->ne[0];
-        const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
+        // with an exact tail the mask has S more columns, one per slot, after the n_kv cell columns
+        const int64_t n_tail_cols = has_tail() ? tail_size : 0;
+        const int64_t n_kv        = dst->ne[0] - n_tail_cols;
+        const int64_t n_stream    = dst->ne[3]; // num streams in the current ubatch
+
+        GGML_ASSERT(n_kv > 0);
+        GGML_ASSERT(n_tail_cols == 0 || !rows);
 
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
@@ -2374,6 +2411,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_kv             =*/ n_kv,
             /*.n_stream         =*/ n_stream,
             /*.n_tps            =*/ n_tps,
+            /*.stride           =*/ dst->ne[0],
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
@@ -2382,6 +2420,55 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        // exact tail: a visible cell whose row is read exact by the query moves from its cell column to its slot
+        // column, keeping its value (0 or the ALiBi bias); every other slot column is -inf. So each key is visible
+        // at most once per query, from the quantized cache or from its exact copy.
+        if (n_tail_cols > 0) {
+            GGML_ASSERT(dst->type == GGML_TYPE_F16);
+
+            ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
+            const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+
+            // every token of a sequence reuses the mask row of the first one with block_uniform (see above)
+            uint32_t seq_first[LLAMA_MAX_SEQ];
+            std::fill(seq_first, seq_first + LLAMA_MAX_SEQ, n_tokens);
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                seq_first[ubatch->seq_id[i][0]] = std::min(seq_first[ubatch->seq_id[i][0]], i);
+            }
+
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                const uint32_t     strm   = seq_to_stream[seq_id];
+                const auto & cells = v_cells[strm];
+                const auto & ts    = tail_streams[strm];
+
+                const uint32_t  iq  = attn_mask.block_uniform ? seq_first[seq_id] : i;
+                const llama_pos p_q = ubatch->pos[iq];
+
+                ggml_fp16_t * row = data + (size_t) dst->ne[0]*i;
+
+                for (uint32_t t = 0; t < tail_size; ++t) {
+                    ggml_fp16_t & col_slot = row[n_kv + t];
+                    col_slot = drop;
+
+                    const int32_t c = ts.slot_cell[t];
+                    if (c < 0 || c >= n_kv || ts.cell_slot[c] != (int32_t) t || cells.is_empty(c)) {
+                        continue;
+                    }
+
+                    ggml_fp16_t & col_cell = row[c];
+                    if (col_cell == drop) {
+                        continue; // not visible to this query
+                    }
+
+                    if (llama_kv_tail_row_exact(cells, ts.cell_head, c, p_q, tail_n)) {
+                        col_slot = col_cell;
+                        col_cell = drop;
+                    }
+                }
+            }
         }
 
         //const int64_t t_end = ggml_time_us();
@@ -2493,6 +2580,483 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     }
 }
 
+//
+// exact tail (docs/development/kv-exact-tail.md)
+//
+
+// rows kept exact past the window, so that a rollback of up to this many positions (rejected speculative drafts,
+// removing the newest tokens) finds the rows that re-enter the window still exact
+static constexpr uint32_t LLAMA_KV_TAIL_RESERVE = 64;
+
+static bool llama_kv_tail_type_is_exact(ggml_type type) {
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32;
+}
+
+bool llama_kv_cache::tail_enable(uint32_t n_tail, uint32_t n_head, uint32_t n_ubatch, std::string & err) {
+    GGML_ASSERT(n_tail > 0);
+    GGML_ASSERT(tail_n == 0 && "the exact tail is enabled once");
+
+    if (other) {
+        err = "the cache shares its cells with another cache";
+        return false;
+    }
+    if (is_indexer) {
+        err = "the cache is an indexer pool";
+        return false;
+    }
+    if (swa_type != LLAMA_SWA_TYPE_NONE) {
+        err = "sliding-window caches are not supported";
+        return false;
+    }
+    if (v_trans) {
+        err = "the exact tail needs flash attention";
+        return false;
+    }
+    if (layers.empty()) {
+        err = "the cache has no layers";
+        return false;
+    }
+
+    bool any_quantized = false;
+    for (const auto & layer : layers) {
+        if (layer.v == nullptr) {
+            err = "caches without a separate V (MLA) are not supported";
+            return false;
+        }
+        any_quantized = any_quantized || !llama_kv_tail_type_is_exact(layer.k->type) || !llama_kv_tail_type_is_exact(layer.v->type);
+    }
+    if (!any_quantized) {
+        err = "neither the K nor the V cache is quantized, there is nothing to keep exact";
+        return false;
+    }
+
+    const uint32_t kv_size      = get_size();
+    const uint32_t n_seq_stream = n_stream == 1 ? n_seq_max : 1;
+
+    // every sequence of a stream: M head rows and N + R window rows; plus the rows of one ubatch, which need their
+    // slots before the rows they push out of the window are released. A cell holds at most one slot, so more slots
+    // than cells are never needed.
+    const uint64_t n_slots = (uint64_t) n_seq_stream*(n_head + n_tail + LLAMA_KV_TAIL_RESERVE) + n_ubatch;
+
+    tail_n    = n_tail;
+    tail_m    = n_head;
+    tail_r    = LLAMA_KV_TAIL_RESERVE;
+    tail_size = (uint32_t) std::min<uint64_t>(GGML_PAD(n_slots, 256), GGML_PAD(kv_size, 256));
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+
+    tail_k.assign(layers.size(), nullptr);
+    tail_v.assign(layers.size(), nullptr);
+    tail_k_stream.assign(layers.size(), {});
+    tail_v_stream.assign(layers.size(), {});
+
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const auto & layer = layers[ikv];
+
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(layer.k->buffer);
+
+        auto & ctx = ctx_map[buft];
+        if (!ctx) {
+            ggml_init_params params = { 2u*(1 + n_stream)*layers.size()*ggml_tensor_overhead(), nullptr, true };
+            ctx.reset(ggml_init(params));
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for the kv tail");
+            }
+        }
+
+        // the row sizes of the main cache, including the turbo head padding, so the views match get_k/get_v
+        ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer.k->ne[0], tail_size, n_stream);
+        ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer.v->ne[0], tail_size, n_stream);
+        ggml_format_name(k, "cache_tail_k_l%d", layer.il);
+        ggml_format_name(v, "cache_tail_v_l%d", layer.il);
+
+        tail_k[ikv] = k;
+        tail_v[ikv] = v;
+
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            tail_k_stream[ikv].push_back(ggml_view_2d(ctx.get(), k, k->ne[0], tail_size, k->nb[1], s*k->nb[2]));
+            tail_v_stream[ikv].push_back(ggml_view_2d(ctx.get(), v, v->ne[0], tail_size, v->nb[1], s*v->nb[2]));
+        }
+    }
+
+    for (auto & [buft, ctx] : ctx_map) {
+        ggml_backend_buffer_t buf = tail_bufs.emplace(std::move(ctx), buft, "kv tail");
+        LLAMA_LOG_INFO("%s: %10s KV tail buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf),
+                ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    tail_streams.resize(n_stream);
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        tail_reset(s);
+    }
+
+    LLAMA_LOG_INFO("%s: exact tail: newest %u and first %u positions of each sequence in F16, reserve %u, "
+            "%u slots per stream, %.2f MiB\n", __func__, tail_n, tail_m, tail_r, tail_size,
+            tail_size_bytes()/1024.0/1024.0);
+
+    return true;
+}
+
+size_t llama_kv_cache::tail_size_bytes() const {
+    size_t size = 0;
+    for (size_t ikv = 0; ikv < tail_k.size(); ++ikv) {
+        size += ggml_nbytes(tail_k[ikv]) + ggml_nbytes(tail_v[ikv]);
+    }
+    return size;
+}
+
+uint32_t llama_kv_cache::tail_used_slots(uint32_t strm) const {
+    if (!has_tail()) {
+        return 0;
+    }
+    // slots of removed rows are released lazily (tail_release), so count the ones whose cell still holds the row
+    const auto & ts    = tail_streams.at(strm);
+    const auto & cells = v_cells.at(strm);
+    uint32_t n = 0;
+    for (uint32_t t = 0; t < tail_size; ++t) {
+        const int32_t c = ts.slot_cell[t];
+        n += c >= 0 && ts.cell_slot[c] == (int32_t) t && !cells.is_empty(c) ? 1 : 0;
+    }
+    return n;
+}
+
+void llama_kv_cache::tail_reset(uint32_t strm) {
+    auto & ts = tail_streams[strm];
+    const uint32_t kv_size = get_size();
+
+    ts.cell_slot.assign(kv_size, -1);
+    ts.cell_head.assign(kv_size, 0);
+    ts.slot_cell.assign(tail_size, -1);
+    ts.free_slots.resize(tail_size);
+    // popped from the back: slot 0 first, so a fresh sequence fills the slots in position order
+    for (uint32_t i = 0; i < tail_size; ++i) {
+        ts.free_slots[i] = (int32_t) (tail_size - 1 - i);
+    }
+}
+
+void llama_kv_cache::tail_free_slot(kv_tail_stream & ts, int32_t slot) {
+    const int32_t c = ts.slot_cell[slot];
+    if (c >= 0 && ts.cell_slot[c] == slot) {
+        ts.cell_slot[c] = -1;
+        ts.cell_head[c] = 0;
+    }
+    ts.slot_cell[slot] = -1;
+    ts.free_slots.push_back(slot);
+}
+
+void llama_kv_cache::tail_release() {
+    if (!has_tail()) {
+        return;
+    }
+
+    std::vector<llama_pos> pos_max(n_seq_max);
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        auto & ts    = tail_streams[s];
+        const auto & cells = v_cells[s];
+
+        for (uint32_t q = 0; q < n_seq_max; ++q) {
+            pos_max[q] = seq_to_stream[q] == s ? cells.seq_pos_max(q) : -1;
+        }
+
+        for (uint32_t slot = 0; slot < tail_size; ++slot) {
+            const int32_t c = ts.slot_cell[slot];
+            if (c < 0) {
+                continue;
+            }
+            // the row was removed (seq_rm, seq_keep, clear of a sequence): its copy goes with it
+            if (cells.is_empty(c) || ts.cell_slot[c] != (int32_t) slot) {
+                tail_free_slot(ts, slot);
+                continue;
+            }
+            if (ts.cell_head[c]) {
+                continue;
+            }
+            const llama_pos p0 = cells.pos_get(c);
+            bool keep = false;
+            for (uint32_t q = 0; q < n_seq_max && !keep; ++q) {
+                keep = pos_max[q] >= 0 && cells.seq_has(c, q) && pos_max[q] - p0 < (llama_pos) (tail_n + tail_r);
+            }
+            if (!keep) {
+                tail_free_slot(ts, slot);
+            }
+        }
+    }
+}
+
+void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    if (!has_tail()) {
+        return;
+    }
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const uint32_t strm = sinfo.strm[s];
+        auto & ts    = tail_streams[strm];
+        const auto & cells = v_cells[strm];
+
+        // the cells of this ubatch in this stream: their slots must not be taken for another row of the ubatch
+        std::vector<uint8_t> in_ubatch(cells.size(), 0);
+        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+            in_ubatch[sinfo.idxs[s][ii]] = 1;
+        }
+
+        uint32_t n_evicted = 0;
+
+        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+            const uint32_t i = s*sinfo.size() + ii;
+            const int32_t  c = (int32_t) sinfo.idxs[s][ii];
+
+            int32_t slot = ts.cell_slot[c];
+            if (slot < 0 || ts.slot_cell[slot] != c) {
+                if (ts.free_slots.empty()) {
+                    // The sizing in tail_enable() assumes at most N + R window rows per sequence, i.e. distinct
+                    // positions. Rows that share a position (M-RoPE image tokens) can exceed it: the oldest row
+                    // outside this ubatch (head rows last) loses its copy and is read quantized from then on.
+                    int32_t victim = -1;
+                    llama_pos victim_pos = std::numeric_limits<llama_pos>::max();
+                    bool victim_head = true;
+                    for (uint32_t t = 0; t < tail_size; ++t) {
+                        const int32_t vc = ts.slot_cell[t];
+                        if (vc < 0 || in_ubatch[vc]) {
+                            continue;
+                        }
+                        const bool head = ts.cell_head[vc] != 0;
+                        const llama_pos p = cells.is_empty(vc) ? -1 : cells.pos_get(vc);
+                        if ((victim_head && !head) || (head == victim_head && p < victim_pos)) {
+                            victim = (int32_t) t;
+                            victim_pos = p;
+                            victim_head = head;
+                        }
+                    }
+                    // S >= n_ubatch, so a slot outside the ubatch always exists
+                    GGML_ASSERT(victim >= 0 && "kv tail: no slot to evict");
+                    tail_free_slot(ts, victim);
+                    n_evicted++;
+                }
+                slot = ts.free_slots.back();
+                ts.free_slots.pop_back();
+                ts.slot_cell[slot] = c;
+                ts.cell_slot[c]    = slot;
+            }
+            // a reused cell keeps its slot; the graph of this ubatch writes the new row into it
+            ts.cell_head[c] = ubatch.pos[i] < (llama_pos) tail_m ? 1 : 0;
+        }
+
+        if (n_evicted > 0) {
+            LLAMA_LOG_WARN("%s: kv tail: %u slots per stream are not enough for the rows inside the window (rows sharing "
+                    "positions?): %u older rows are read quantized from now on\n", __func__, tail_size, n_evicted);
+        }
+    }
+}
+
+ggml_tensor * llama_kv_cache::get_tail_k(ggml_context * ctx, int32_t il, const slot_info & sinfo) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    ggml_tensor * k = tail_k[ikv];
+
+    const uint64_t ne0 = k->ne[0];
+    const uint32_t head_k = hparams.n_embd_head_k(il);
+    const uint32_t head_k_eff = llama_kv_type_is_turbo(layers[ikv].k->type) ? GGML_PAD(head_k, 128) : head_k;
+
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+
+    return ggml_view_4d(ctx, k,
+            head_k_eff, hparams.n_head_kv(il), tail_size, ns,
+            ggml_row_size(k->type, head_k_eff),
+            ggml_row_size(k->type, ne0),
+            ggml_row_size(k->type, ne0*tail_size),
+            ggml_row_size(k->type, ne0*tail_size)*sinfo.s0);
+}
+
+ggml_tensor * llama_kv_cache::get_tail_v(ggml_context * ctx, int32_t il, const slot_info & sinfo) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    ggml_tensor * v = tail_v[ikv];
+
+    const uint64_t ne0 = v->ne[0];
+    const uint32_t head_v = hparams.n_embd_head_v(il);
+    const uint32_t head_v_eff = llama_kv_type_is_turbo(layers[ikv].v->type) ? GGML_PAD(head_v, 128) : head_v;
+
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+
+    return ggml_view_4d(ctx, v,
+            head_v_eff, hparams.n_head_kv(il), tail_size, ns,
+            ggml_row_size(v->type, head_v_eff),
+            ggml_row_size(v->type, ne0),
+            ggml_row_size(v->type, ne0*tail_size),
+            ggml_row_size(v->type, ne0*tail_size)*sinfo.s0);
+}
+
+// the exact row in the domain the attention reads the quantized row in: turbo rows are stored rotated by the forward
+// Walsh-Hadamard transform (the query is rotated once and the output un-rotated once for both kinds of rows)
+static ggml_tensor * llama_kv_tail_prepare_row(ggml_context * ctx, ggml_tensor * cur, bool turbo, int64_t ne0_cache) {
+    if (turbo) {
+        if (cur->ne[0] % 128 != 0) {
+            cur = ggml_pad(ctx, cur, GGML_PAD(cur->ne[0], 128) - cur->ne[0], 0, 0, 0);
+        }
+        if (!ggml_is_contiguous(cur)) {
+            cur = ggml_cont(ctx, cur);
+        }
+        cur = ggml_turbo_wht(ctx, cur, 0, 128, nullptr);
+    }
+
+    GGML_ASSERT(ggml_row_size(cur->type, cur->ne[0]) == cur->nb[1]);
+    GGML_ASSERT(cur->ne[0]*cur->ne[1] == ne0_cache);
+
+    return ggml_view_2d(ctx, cur, cur->ne[0]*cur->ne[1], cur->ne[2], cur->nb[2], 0);
+}
+
+ggml_tensor * llama_kv_cache::cpy_tail_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * tail_idxs, int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    // the same mean-centering as cpy_k(), so both copies of a row hold the same vector
+    if (!k_bar.empty() && k_bar[ikv] != nullptr) {
+        ggml_tensor * bias = k_bar[ikv];
+        if (bias->type != k_cur->type) {
+            bias = ggml_cast(ctx, bias, k_cur->type);
+        }
+        k_cur = ggml_sub(ctx, k_cur, bias);
+    }
+
+    ggml_tensor * k = tail_k[ikv];
+
+    k_cur = llama_kv_tail_prepare_row(ctx, k_cur, llama_kv_type_is_turbo(layers[ikv].k->type), k->ne[0]);
+
+    if (n_stream > 1) {
+        k = ggml_reshape_2d(ctx, k, k->ne[0], (int64_t) tail_size*n_stream);
+    }
+
+    return ggml_set_rows(ctx, k, k_cur, tail_idxs);
+}
+
+ggml_tensor * llama_kv_cache::cpy_tail_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * tail_idxs, int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    ggml_tensor * v = tail_v[ikv];
+
+    v_cur = llama_kv_tail_prepare_row(ctx, v_cur, llama_kv_type_is_turbo(layers[ikv].v->type), v->ne[0]);
+
+    if (n_stream > 1) {
+        v = ggml_reshape_2d(ctx, v, v->ne[0], (int64_t) tail_size*n_stream);
+    }
+
+    return ggml_set_rows(ctx, v, v_cur, tail_idxs);
+}
+
+ggml_tensor * llama_kv_cache::build_input_tail_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ubatch.n_tokens);
+
+    ggml_set_input(idxs);
+    ggml_set_name(idxs, "attn_inp_tail_idxs");
+
+    return idxs;
+}
+
+void llama_kv_cache::set_input_tail_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    GGML_ASSERT(has_tail());
+    GGML_ASSERT(ubatch->n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    int64_t * data = (int64_t *) dst->data;
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const auto & ts = tail_streams[sinfo.strm[s]];
+        const int64_t offs = (int64_t) sinfo.strm[s]*tail_size;
+
+        for (uint32_t i = 0; i < sinfo.size(); ++i) {
+            const int32_t slot = ts.cell_slot[sinfo.idxs[s][i]];
+            GGML_ASSERT(slot >= 0);
+            data[s*sinfo.size() + i] = offs + slot;
+        }
+    }
+}
+
+// whether the row in cell c (of stream ts / cells) is read exact by a query at position p_q
+static bool llama_kv_tail_row_exact(const llama_kv_cells & cells, const std::vector<uint8_t> & cell_head, uint32_t c,
+        llama_pos p_q, uint32_t n_tail) {
+    return cell_head[c] || p_q - cells.pos_get(c) < (llama_pos) n_tail;
+}
+
+void llama_kv_cache::set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor * incl, ggml_tensor * gather,
+        const llama_ubatch * ubatch, uint32_t n_kv) const {
+    GGML_ASSERT(has_tail());
+    GGML_ASSERT(excl->type == GGML_TYPE_F16 && incl->type == GGML_TYPE_F32 && gather->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(excl->buffer) && ggml_backend_buffer_is_host(incl->buffer) &&
+                ggml_backend_buffer_is_host(gather->buffer));
+
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const uint32_t S        = tail_size;
+
+    GGML_ASSERT(ggml_nelements(excl) == (int64_t) n_kv*n_tokens);
+    GGML_ASSERT(ggml_nelements(incl) == (int64_t) S*n_tokens);
+    GGML_ASSERT(ggml_nelements(gather) == (int64_t) S*n_tokens);
+
+    ggml_fp16_t * e = (ggml_fp16_t *) excl->data;
+    float       * m = (float *)       incl->data;
+    int32_t     * g = (int32_t *)     gather->data;
+
+    const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        const uint32_t     strm   = seq_to_stream[seq_id];
+        const auto & cells = v_cells[strm];
+        const auto & ts    = tail_streams[strm];
+        const llama_pos p_q = ubatch->pos[i];
+
+        std::fill(e + (size_t) i*n_kv, e + (size_t) (i + 1)*n_kv, keep);
+
+        for (uint32_t t = 0; t < S; ++t) {
+            const int32_t c = ts.slot_cell[t];
+            const bool valid = c >= 0 && (uint32_t) c < n_kv && !cells.is_empty(c) && ts.cell_slot[c] == (int32_t) t;
+            g[(size_t) i*S + t] = (int32_t) ((int64_t) i*n_kv + (valid ? c : 0));
+            if (valid && cells.seq_has(c, seq_id) && llama_kv_tail_row_exact(cells, ts.cell_head, c, p_q, tail_n)) {
+                e[(size_t) i*n_kv + c] = drop;
+                m[(size_t) i*S + t]    = 0.0f;
+            } else {
+                m[(size_t) i*S + t]    = -INFINITY;
+            }
+        }
+    }
+}
+
+void llama_kv_cache::set_input_tail_shift(ggml_tensor * dst) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    int32_t * data = (int32_t *) dst->data;
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells[s];
+        const auto & ts    = tail_streams[s];
+
+        for (uint32_t t = 0; t < tail_size; ++t) {
+            const int32_t c = ts.slot_cell[t];
+            const bool valid = c >= 0 && !cells.is_empty(c) && ts.cell_slot[c] == (int32_t) t;
+            data[s*tail_size + t] = valid ? cells.get_shift(c) : 0;
+        }
+    }
+}
+
+void llama_kv_cache::tail_count_read(bool with_tail) const {
+    if (with_tail) {
+        tail_reads_tail++;
+    } else {
+        tail_reads_body++;
+    }
+}
+
+bool llama_kv_cache::tail_check_reads(std::string & err) const {
+    const bool ok = !has_tail() || tail_reads_body <= tail_reads_tail;
+    if (!ok) {
+        err = format("the model reads its KV cache in %u attention calls of which only %u read the exact tail",
+                tail_reads_body, tail_reads_tail);
+    }
+    tail_reads_body = 0;
+    tail_reads_tail = 0;
+    return ok;
+}
+
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
@@ -2599,6 +3163,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     ggml_tensor * k_shift; // I32 [kv_size*n_stream]
+    ggml_tensor * tail_shift = nullptr; // I32 [S*n_stream], the shift of each exact-tail slot's cell
 
     const llama_kv_cache * kv_self;
 };
@@ -2608,6 +3173,10 @@ void llm_graph_input_k_shift::set_input(const llama_ubatch * ubatch) {
 
     if (k_shift && k_shift->buffer) {
         kv_self->set_input_k_shift(k_shift);
+    }
+
+    if (tail_shift && tail_shift->buffer) {
+        kv_self->set_input_tail_shift(tail_shift);
     }
 }
 
@@ -2623,9 +3192,16 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) get_size()*n_stream);
     ggml_set_input(inp->k_shift);
 
+    // the exact K rows get the same RoPE shift as their quantized rows
+    if (has_tail()) {
+        inp->tail_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) tail_size*n_stream);
+        ggml_set_input(inp->tail_shift);
+    }
+
     const auto & cparams = lctx->get_cparams();
 
-    for (const auto & layer : layers) {
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const auto & layer = layers[ikv];
         const uint32_t il = layer.il;
 
         if (!hparams.has_rope(il)) {
@@ -2635,6 +3211,10 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
         ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
 
         ggml_build_forward_expand(gf, cur);
+
+        if (has_tail()) {
+            ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, tail_k[ikv], inp->tail_shift, layer.k_rot, il));
+        }
     }
 
     res->add_input(std::move(inp));
@@ -2828,7 +3408,7 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
     const auto & cells = v_cells[cr.strm];
 
-    const uint32_t v_trans = this->v_trans ? 1 : 0;
+    const uint32_t v_trans = (this->v_trans ? 1 : 0) | (has_tail() ? LLAMA_KV_STATE_HAS_TAIL : 0);
     const uint32_t n_layer = layers.size();
 
     io.write(&v_trans, sizeof(v_trans));
@@ -2861,7 +3441,8 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         }
     }
 
-    if (!v_trans) {
+    // the member, not the written word: that one also carries LLAMA_KV_STATE_HAS_TAIL
+    if (!this->v_trans) {
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
 
@@ -2924,6 +3505,137 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             }
         }
     }
+
+    if (has_tail()) {
+        state_write_tail(io, cr);
+    }
+}
+
+// Exact-tail section: one flag byte per written cell (bit 0: the row has an exact copy, bit 1: head row), the number
+// of layers, then per layer the K rows and the V rows (F16) of the flagged cells in cell order, each preceded by the
+// type and the row size.
+void llama_kv_cache::state_write_tail(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    const auto & cells = v_cells[cr.strm];
+    const auto & ts    = tail_streams[cr.strm];
+
+    std::vector<uint8_t> flags;
+    std::vector<int32_t> slots;
+    for (const auto & range : cr.data) {
+        for (uint32_t i = range.first; i < range.second; ++i) {
+            const int32_t slot  = ts.cell_slot[i];
+            const bool    valid = slot >= 0 && ts.slot_cell[slot] == (int32_t) i && !cells.is_empty(i);
+            flags.push_back((valid ? 1 : 0) | (valid && ts.cell_head[i] ? 2 : 0));
+            if (valid) {
+                slots.push_back(slot);
+            }
+        }
+    }
+    io.write(flags.data(), flags.size());
+
+    const uint32_t n_layer = layers.size();
+    io.write(&n_layer, sizeof(n_layer));
+
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        for (ggml_tensor * t : { tail_k_stream[ikv][cr.strm], tail_v_stream[ikv][cr.strm] }) {
+            const int32_t  type_i   = (int32_t) t->type;
+            const uint64_t size_row = ggml_row_size(t->type, t->ne[0]);
+            io.write(&type_i,   sizeof(type_i));
+            io.write(&size_row, sizeof(size_row));
+            for (const int32_t slot : slots) {
+                io.write_tensor(t, (size_t) slot*size_row, size_row);
+            }
+        }
+    }
+}
+
+bool llama_kv_cache::state_read_tail(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, bool present) {
+    // the restored cells may have held other rows: whatever slots they had are stale now
+    if (has_tail()) {
+        auto & ts = tail_streams[strm];
+        for (uint32_t i = 0; i < cell_count; ++i) {
+            const int32_t c    = (int32_t) sinfo.idxs[0][i];
+            const int32_t slot = ts.cell_slot[c];
+            if (slot >= 0 && ts.slot_cell[slot] == c) {
+                tail_free_slot(ts, slot);
+            }
+        }
+    }
+
+    if (!present) {
+        if (has_tail()) {
+            // a state written without a tail (an older binary, or a context without --kv-tail): the rows are restored
+            // without exact copies and read quantized until they leave the window
+            LLAMA_LOG_WARN("%s: the state has no exact-tail rows: the newest %u restored rows are read from the "
+                    "quantized cache until they leave the window\n", __func__, std::min<uint32_t>(cell_count, tail_n));
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> flags(cell_count);
+    io.read(flags.data(), cell_count);
+
+    uint32_t n_layer_ref;
+    io.read(&n_layer_ref, sizeof(n_layer_ref));
+    if (n_layer_ref != layers.size()) {
+        LLAMA_LOG_ERROR("%s: mismatched layer count in the exact-tail section (%u instead of %u)\n", __func__,
+                n_layer_ref, (uint32_t) layers.size());
+        return false;
+    }
+
+    // slots for the flagged rows (only if this cache has a tail; otherwise the section is read and dropped)
+    std::vector<int32_t> slots;
+    uint32_t n_dropped = 0;
+    for (uint32_t i = 0; i < cell_count; ++i) {
+        if (!(flags[i] & 1)) {
+            continue;
+        }
+        int32_t slot = -1;
+        if (has_tail()) {
+            auto & ts = tail_streams[strm];
+            if (!ts.free_slots.empty()) {
+                const int32_t c = (int32_t) sinfo.idxs[0][i];
+                slot = ts.free_slots.back();
+                ts.free_slots.pop_back();
+                ts.slot_cell[slot] = c;
+                ts.cell_slot[c]    = slot;
+                ts.cell_head[c]    = (flags[i] & 2) ? 1 : 0;
+            } else {
+                n_dropped++;
+            }
+        }
+        slots.push_back(slot);
+    }
+    if (n_dropped > 0) {
+        LLAMA_LOG_WARN("%s: %u exact-tail rows of the state do not fit this cache's tail and are read quantized\n",
+                __func__, n_dropped);
+    }
+
+    std::vector<uint8_t> skip;
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        for (int kv = 0; kv < 2; ++kv) {
+            int32_t  type_i_ref;
+            uint64_t size_row_ref;
+            io.read(&type_i_ref,   sizeof(type_i_ref));
+            io.read(&size_row_ref, sizeof(size_row_ref));
+
+            ggml_tensor * t = has_tail() ? (kv == 0 ? tail_k_stream[ikv][strm] : tail_v_stream[ikv][strm]) : nullptr;
+            if (t && (type_i_ref != (int32_t) t->type || size_row_ref != ggml_row_size(t->type, t->ne[0]))) {
+                LLAMA_LOG_ERROR("%s: mismatched exact-tail rows (type %d, %zu bytes per row)\n", __func__,
+                        type_i_ref, (size_t) size_row_ref);
+                return false;
+            }
+            for (const int32_t slot : slots) {
+                if (t && slot >= 0) {
+                    io.read_tensor(t, (size_t) slot*size_row_ref, size_row_ref);
+                } else {
+                    skip.resize(size_row_ref);
+                    io.read(skip.data(), size_row_ref);
+                }
+            }
+        }
+    }
+
+    return true;
 }
 
 bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
@@ -3135,6 +3847,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     io.read(&n_rot_k_ref, sizeof(n_rot_k_ref));
     io.read(&n_rot_v_ref, sizeof(n_rot_v_ref));
 
+    // an exact-tail section follows the V data (see LLAMA_KV_STATE_HAS_TAIL)
+    const bool tail_present = (v_trans & LLAMA_KV_STATE_HAS_TAIL) != 0;
+    v_trans &= ~LLAMA_KV_STATE_HAS_TAIL;
+
     if (n_layer != layers.size()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
         return false;
@@ -3274,7 +3990,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     }
 
-    return true;
+    return state_read_tail(io, strm, cell_count, sinfo, tail_present);
 }
 
 void llama_kv_cache::state_clear(llama_seq_id seq_id) {
@@ -3447,7 +4163,11 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    // exact tail: release the slots of rows that left every window (positions as before this ubatch), place the
+    // ubatch, then give its rows slots
+    kv->tail_release();
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->tail_assign(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
@@ -3482,6 +4202,7 @@ uint32_t llama_kv_cache_context::get_n_kv_prefix(uint32_t n_rows) const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_n(ggml_context * ctx, int32_t il, uint32_t n_kv_view) const {
+    kv->tail_count_read(false);
     return kv->get_k(ctx, il, n_kv_view, sinfos[i_cur]);
 }
 
@@ -3506,7 +4227,45 @@ ggml_type llama_kv_cache_context::type_v() const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
+    kv->tail_count_read(false);
     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+bool llama_kv_cache_context::has_tail() const {
+    return kv->has_tail();
+}
+
+uint32_t llama_kv_cache_context::get_tail_slots() const {
+    return kv->has_tail() ? kv->get_tail_slots() : 0;
+}
+
+ggml_tensor * llama_kv_cache_context::get_tail_k(ggml_context * ctx, int32_t il) const {
+    kv->tail_count_read(true);
+    return kv->get_tail_k(ctx, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_tail_v(ggml_context * ctx, int32_t il) const {
+    return kv->get_tail_v(ctx, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_tail_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * tail_idxs, int32_t il) const {
+    return kv->cpy_tail_k(ctx, k_cur, tail_idxs, il);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_tail_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * tail_idxs, int32_t il) const {
+    return kv->cpy_tail_v(ctx, v_cur, tail_idxs, il);
+}
+
+ggml_tensor * llama_kv_cache_context::build_input_tail_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
+    return kv->build_input_tail_idxs(ctx, ubatch);
+}
+
+void llama_kv_cache_context::set_input_tail_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_tail_idxs(dst, ubatch, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor * incl, ggml_tensor * gather, const llama_ubatch * ubatch) const {
+    kv->set_input_tail_graph_mask(excl, incl, gather, ubatch, n_kv);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {

@@ -423,6 +423,12 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
+        // exact KV tail [EXPERIMENTAL]: F16 copies of the newest kv_tail positions of every sequence next to a quantized
+        // KV cache, read instead of the quantized rows (0 = off). kv_head: the first positions of a sequence kept exact
+        // as well while the tail is on. Needs flash attention. See docs/development/kv-exact-tail.md.
+        int32_t kv_tail;
+        int32_t kv_head;
+
         // optional path to a per-layer K-cache mean-centering bias file (GGUF), or NULL to disable.
         // the bias is subtracted from the K vector for each (kv-head, channel) right before it is
         // written into the K cache, which improves quantization fidelity for GGML_TYPE_Q4_0 without

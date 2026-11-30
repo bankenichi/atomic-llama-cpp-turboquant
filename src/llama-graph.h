@@ -461,6 +461,20 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
+    // exact KV tail (docs/development/kv-exact-tail.md), nullptr without one
+    ggml_tensor * self_tail_idxs = nullptr; // I64 [n_batch], slot of each row
+    // for masks computed in the graph (qwen4exp QSA), created by the first layer that needs them
+    ggml_tensor * self_tail_excl   = nullptr; // F16 [n_kv, n_batch]: -inf for the cells read from their slot
+    ggml_tensor * self_tail_incl   = nullptr; // F32 [S, n_batch]: 0 for the slots read exact
+    ggml_tensor * self_tail_gather = nullptr; // I32 [S*n_batch]: row*n_kv + cell of each slot
+
+    // the extended mask [n_kv + S, ...] of a mask computed in the graph (sel: [n_kv, n_batch], any type)
+    ggml_tensor * build_tail_mask(ggml_context * ctx, ggml_tensor * sel);
+
+    // the tail inputs, also for the inputs that wrap this one (hybrid memories)
+    void set_input_tail(const llama_kv_cache_context * mctx, const llama_ubatch * ubatch);
+    bool can_reuse_tail(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch) const;
+
     llm_attn_mask self_attn_mask;
 
     // note: assumes v_rot^2 == I
@@ -1452,7 +1466,11 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            // exact KV tail (docs/development/kv-exact-tail.md): F16 rows read in the same softmax as k/v; kq_mask then
+            // has n_kv + n_tail columns. Flash attention only.
+            ggml_tensor * k_tail = nullptr, // [n_embd_head_k, n_head_k, n_tail]
+            ggml_tensor * v_tail = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

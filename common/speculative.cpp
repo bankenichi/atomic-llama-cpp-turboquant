@@ -4952,6 +4952,9 @@ common_speculative_init_result::common_speculative_init_result(
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+    // the exact KV tail (--kv-tail) is for the target's own cache; draft contexts do not get one
+    cparams.kv_tail = 0;
+
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
 

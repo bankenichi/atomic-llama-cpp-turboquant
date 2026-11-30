@@ -37,7 +37,8 @@ static ggml_tensor * build_attn_inp_kq_mask(
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
         bool force_f16 = false) {
-    const auto n_kv     = mctx->get_n_kv();
+    // an exact tail adds one column per slot after the cell columns
+    const auto n_kv     = mctx->get_n_kv() + mctx->get_tail_slots();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
@@ -56,7 +57,7 @@ static bool can_reuse_kq_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const auto n_kv     = mctx->get_n_kv();
+    const auto n_kv     = mctx->get_n_kv() + mctx->get_tail_slots();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
@@ -791,6 +792,65 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
+
+    set_input_tail(mctx, ubatch);
+}
+
+void llm_graph_input_attn_kv::set_input_tail(const llama_kv_cache_context * mctx, const llama_ubatch * ubatch) {
+    if (self_tail_idxs && self_tail_idxs->buffer) {
+        mctx->set_input_tail_idxs(self_tail_idxs, ubatch);
+    }
+
+    if (self_tail_excl && self_tail_excl->buffer) {
+        mctx->set_input_tail_graph_mask(self_tail_excl, self_tail_incl, self_tail_gather, ubatch);
+    }
+}
+
+bool llm_graph_input_attn_kv::can_reuse_tail(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch) const {
+    bool res = (self_tail_idxs != nullptr) == mctx->has_tail();
+    if (self_tail_idxs) {
+        res &= self_tail_idxs->ne[0] == ubatch.n_tokens;
+    }
+    if (self_tail_excl) {
+        res &= self_tail_excl->ne[0] == mctx->get_n_kv() && self_tail_excl->ne[1] == ubatch.n_tokens;
+    }
+    return res;
+}
+
+ggml_tensor * llm_graph_input_attn_kv::build_tail_mask(ggml_context * ctx, ggml_tensor * sel) {
+    const int64_t n_kv     = sel->ne[0];
+    const int64_t n_tokens = ggml_nelements(sel)/n_kv;
+    const int64_t S        = mctx->get_tail_slots();
+
+    GGML_ASSERT(S > 0);
+    GGML_ASSERT(n_kv == mctx->get_n_kv());
+
+    if (!self_tail_excl) {
+        self_tail_excl = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tokens);
+        ggml_set_input(self_tail_excl);
+        ggml_set_name(self_tail_excl, "attn_inp_tail_excl");
+
+        self_tail_incl = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, n_tokens);
+        ggml_set_input(self_tail_incl);
+        ggml_set_name(self_tail_incl, "attn_inp_tail_incl");
+
+        self_tail_gather = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S*n_tokens);
+        ggml_set_input(self_tail_gather);
+        ggml_set_name(self_tail_gather, "attn_inp_tail_gather");
+    }
+
+    ggml_tensor * sel_f16 = sel->type == GGML_TYPE_F16 ? sel : ggml_cast(ctx, sel, GGML_TYPE_F16);
+    sel_f16 = ggml_reshape_2d(ctx, ggml_cont(ctx, sel_f16), n_kv, n_tokens);
+
+    // the cells read from their slot drop out of the cell columns
+    ggml_tensor * body = ggml_add(ctx, sel_f16, self_tail_excl);
+
+    // each slot column takes the selection value of its cell, if the cell is read exact
+    ggml_tensor * tail = ggml_get_rows(ctx, ggml_reshape_2d(ctx, sel_f16, 1, n_kv*n_tokens), self_tail_gather); // F32 [1, S*n_tokens]
+    tail = ggml_add(ctx, ggml_reshape_2d(ctx, tail, S, n_tokens), self_tail_incl);
+    tail = ggml_cast(ctx, tail, GGML_TYPE_F16);
+
+    return ggml_concat(ctx, body, tail, 0); // [n_kv + S, n_tokens]
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -801,6 +861,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
+
+    res &= can_reuse_tail(mctx, params.ubatch);
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
@@ -1350,6 +1412,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
 
+    inp_attn->set_input_tail(mctx->get_attn(), ubatch);
+
     inp_rs->set_input_rs(mctx->get_recr(), ubatch);
 }
 
@@ -1364,6 +1428,8 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+
+    res &= inp_attn->can_reuse_tail(mctx->get_attn(), params.ubatch);
 
     res &= inp_rs->can_reuse_rs(mctx->get_recr(), params);
 
@@ -3218,7 +3284,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * k_tail,
+         ggml_tensor * v_tail) const {
     const bool v_trans = v->nb[1] > v->nb[2];
     const auto is_turbo = [](ggml_type type) {
         return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0;
@@ -3251,10 +3319,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
+    GGML_ASSERT((k_tail == nullptr) == (v_tail == nullptr));
+    if (k_tail) {
+        k_tail = ggml_permute(ctx0, k_tail, 0, 2, 1, 3);
+        v_tail = ggml_permute(ctx0, v_tail, 0, 2, 1, 3);
+    }
+
     ggml_tensor * cur;
 
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    GGML_ASSERT((use_flash_attn || k_tail == nullptr) && "the exact KV tail needs flash attention");
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
@@ -3281,6 +3356,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
+        if (k_tail) {
+            ggml_flash_attn_ext_add_tail(cur, k_tail, v_tail);
+        }
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
@@ -3500,6 +3578,10 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
+        if (mctx_cur->has_tail()) {
+            inp->self_tail_idxs = mctx_cur->build_input_tail_idxs(ctx0, ubatch);
+        }
+
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
     }
 
@@ -3610,16 +3692,29 @@ ggml_tensor * llm_graph_context::build_attn(
 
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+
+            // exact tail: the F16 copies of the same rows
+            if (mctx_cur->has_tail()) {
+                ggml_build_forward_expand(gf, mctx_cur->cpy_tail_k(ctx0, k_cur, inp->self_tail_idxs, il));
+                ggml_build_forward_expand(gf, mctx_cur->cpy_tail_v(ctx0, v_cur, inp->self_tail_idxs, il));
+            }
         }
 
         k = mctx_cur->get_k(ctx0, il);
         v = mctx_cur->get_v(ctx0, il);
     }
 
+    ggml_tensor * k_tail = nullptr;
+    ggml_tensor * v_tail = nullptr;
+    if (!cparams.training && mctx_cur->has_tail()) {
+        k_tail = mctx_cur->get_tail_k(ctx0, il);
+        v_tail = mctx_cur->get_tail_v(ctx0, il);
+    }
+
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, k_tail, v_tail);
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     cb(cur, "kqv_out", il);
 
