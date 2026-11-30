@@ -4911,6 +4911,11 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
+        // Adreno 6xx (measured on an Adreno 622): the integer dot product shaders give wrong results for every
+        // multi-column Q2_0 mat-vec and most Q4_0 cases in test-backend-ops; with them off, Q2_0 MUL_MAT passes.
+        if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && strstr(device->properties.deviceName, "Adreno (TM) 6") != nullptr) {
+            device->integer_dot_product = false;
+        }
 
         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
 
@@ -7567,12 +7572,17 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
             return true;
         }
     case VK_VENDOR_ID_INTEL:
-        if (device->architecture == vk_device_architecture::INTEL_XE2) {
+        if (device->architecture == vk_device_architecture::INTEL_XE2 ||
+            (device->architecture == vk_device_architecture::INTEL_XE1 && device->integer_dot_product && src0_type == GGML_TYPE_PTQ1_0)) {
             // PTQ1_0 is listed here because it has a dedicated integer-dot mat-vec shader
             // (mul_mat_vecq_ptq1_0.comp); without it the blanket Intel-Windows opt-out below
             // keeps PTQ1_0 on the dequant path. Measured on Arc B390 (Bonsai 2 27B, tg128):
             // 1.62 -> 13.16 t/s. PQ2_0 is deliberately NOT listed - measured 11.56 -> 11.63 t/s,
             // i.e. no gain over its dequant mat-vec, so it stays on the existing path.
+            // INTEL_XE1-classified iGPUs (e.g. Intel Arc 140T, Arrow Lake-H, Xe-LPG+) also
+            // qualify for PTQ1_0 when integer_dot_product is set, since that classification
+            // already guarantees the accelerated 4x8 integer dot product the shader needs.
+            // Measured on Arc 140T (Bonsai 2 27B, tg): 1.3 -> 8.8 t/s.
             if (src0_type == GGML_TYPE_Q2_0 || src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_Q6_K ||
                 src0_type == GGML_TYPE_PTQ1_0) {
                 return true;
@@ -16990,6 +17000,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 };
                 if (!fa_kv_ok(op->src[1]->type) || !fa_kv_ok(op->src[2]->type)) {
+                    return false;
+                }
+                // a K/V row must be whole blocks of its type (PQ2_0M blocks are 128 wide, HSK % 8 is not enough)
+                if ((HSK % ggml_blck_size(op->src[1]->type)) != 0 || (HSV % ggml_blck_size(op->src[2]->type)) != 0) {
                     return false;
                 }
                 if ((op->src[1]->type == GGML_TYPE_BF16) != (op->src[2]->type == GGML_TYPE_BF16)) {

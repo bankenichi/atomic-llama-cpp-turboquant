@@ -7424,6 +7424,7 @@ class GGMLQuantizationType(IntEnum):
     F8_E4M3 = 43
     PQ2_0   = 142
     PTQ1_0  = 143
+    PQ1_0   = 144
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7481,11 +7482,13 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
-    # Must match llama_ftype in include/llama.h. Prism's gguf-py uses 128/129
-    # here, which the C loader does not recognise; keep the C values.
+    # Must match llama_ftype in include/llama.h. Prism's gguf-py uses 128/129/130
+    # here (its ggml_ftype values), which the C loader does not recognise as
+    # llama_ftype; keep the C values.
     MOSTLY_PQ2_0         = 141  # except 1d tensors
     MOSTLY_PQ2_0_LEGACY  = 142  # except 1d tensors (pre-rename PQ2_0 ftype)
     MOSTLY_PTQ1_0        = 143  # except 1d tensors
+    MOSTLY_PQ1_0         = 144  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -7681,6 +7684,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.F8_E4M3: (1, 1),
     GGMLQuantizationType.PQ2_0:   (128, 2 + 32),
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
+    GGMLQuantizationType.PQ1_0:   (64, 2 + 8),
 }
 
 

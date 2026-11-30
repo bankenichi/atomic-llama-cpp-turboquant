@@ -263,11 +263,12 @@ extern "C" {
         // Prism group-128 Q2_0 (PrismML-Eng/llama.cpp). Upstream type 42 remains
         // the distinct group-64 encoding; historical Bonsai files using type 42
         // with this layout are normalized by the GGUF loader after physical-layout
-        // validation. 143 and 145 are Prism's later private types; Prism leaves
-        // 144 unassigned. type_traits is sized to GGML_TYPE_COUNT with the gaps
-        // (43..141, 146..239) unused.
+        // validation. 143, 144 and 145 are Prism's later private types, taken
+        // with Prism's own IDs. type_traits is sized to GGML_TYPE_COUNT with the
+        // gaps (44..141, 146..239) unused.
         GGML_TYPE_PQ2_0  = 142,
         GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
+        GGML_TYPE_PQ1_0  = 144, // Prism-private Q1_0 codec at group 64
         GGML_TYPE_PQ2_0M = 145, // Prism min/max (range-scale) Q2_0, group 128, KV-only
 
         // Personal-fork private types. Keep these out of the upstream/Prism GGUF
@@ -340,6 +341,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_PQ2_0 = 128, // except 1d tensors (Prism-private group-128 Q2_0)
         GGML_FTYPE_MOSTLY_PTQ1_0 = 129, // except 1d tensors (Prism-private group-128 ternary)
+        GGML_FTYPE_MOSTLY_PQ1_0 = 130, // except 1d tensors (Prism-private group-64 binary)
     };
 
     // available tensor operations:

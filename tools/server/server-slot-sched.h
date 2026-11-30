@@ -123,6 +123,19 @@ struct server_prompt_cache {
             bool draft_synchronized,
             std::vector<uint8_t> data_spec);
 
+    // the cached state that is a better starting point than `prompt` for `tokens_new`, states.cend() if none
+    // lcp: the common prefix of that state with `tokens_new`
+    // lora_new: the lora config of the new prompt, the states made with another config are skipped
+    // (Prism 83b7043be, a port of upstream 82dd97047 #28992)
+    std::list<server_prompt_cache_state>::const_iterator find_better(
+            const server_prompt & prompt,
+            const server_tokens & tokens_new,
+            const std::vector<common_adapter_lora_info> & lora_new,
+            int & lcp) const;
+
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+
+    // restore the result of find_better into the slot `id_slot`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
     server_prompt_cache_load_result load(
             server_prompt & prompt,
@@ -162,5 +175,6 @@ struct server_slot_sched {
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
     // lora: the lora config of the task
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora) const;
+    // prompt_cache: nullptr if disabled
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
 };

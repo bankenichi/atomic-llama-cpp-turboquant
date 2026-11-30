@@ -209,6 +209,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-speculative-mtp.cpp  LABEL behavior)
+    llama_build_and_test(test-sampling-topk-penalties.cpp  LABEL behavior)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
@@ -403,6 +404,11 @@ target_include_directories(test-server-spec-state PRIVATE ${PROJECT_SOURCE_DIR}/
 target_link_libraries(test-server-spec-state PRIVATE server-context cpp-httplib)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)
+llama_build_and_test(test-ngram-cache-short.cpp LABEL behavior)
+# Shared-library allocation interposition is validated on Linux.
+if (NOT BUILD_SHARED_LIBS OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    llama_build_and_test(test-ngram-cache-draft.cpp LABEL behavior)
+endif()
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 
@@ -416,6 +422,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     llama_build_and_test(test-metal-graph-optimize.cpp  LABEL "main behavior backend"  LINK ggml ggml-metal)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
+llama_build_and_test(test-prism-hadamard-skip.cpp  LABEL "main behavior")
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 

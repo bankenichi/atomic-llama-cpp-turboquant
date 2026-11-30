@@ -159,6 +159,15 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 // example quantized V or TurboQuant KV). Intended for runtime diagnostics.
 LLAMA_API bool llama_context_is_flash_attn(const struct llama_context * ctx);
 
+// (llama_get_embeddings_nextn / _ith, llama_set_embeddings_layer_inp, llama_get_embeddings_layer_inp and
+// llama_get_ctx_other are public in llama.h in this fork.)
+
+// LLAMA_MTP_PREFILL_LEAN=1 (default off): unmasked nextn rows alternate between two host buffers.
+// gen counts the decodes that produced them; gen_data returns the rows of decode `gen` while they are still held
+// (the current decode: waits for it; the previous one: waits only for its own copies), nullptr otherwise.
+LLAMA_API int64_t       llama_get_embeddings_nextn_gen     (struct llama_context * ctx);
+LLAMA_API const float * llama_get_embeddings_nextn_gen_data(struct llama_context * ctx, int64_t gen);
+
 //
 // model/context data extraction
 //
