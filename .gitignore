@@ -157,3 +157,7 @@ AGENTS.local.md
 # Personal fork workspace
 .history/
 .scratch/
+
+# Machine-specific notes (paths, hosts, private project details) stay local
+docs/development/local/
+*.local.md

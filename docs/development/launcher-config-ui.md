@@ -16,7 +16,7 @@ of speculative-decoding semantics that can drift to removed flag names.
 Source stays in:
 
 ```text
-<checkout of this repository>
+<your checkout of this repository>
 ```
 
 Installed models and optional release binaries stay in:

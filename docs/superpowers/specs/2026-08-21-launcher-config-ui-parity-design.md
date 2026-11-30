@@ -15,7 +15,7 @@ the UI.
 The implementation has two storage boundaries:
 
 - source, scripts, documentation, and the UI submodule live in
-  `<checkout of this repository>`;
+  the checkout of this repository;
 - installed binaries and model artifacts live in `C:\Program Files\llamacpp`.
 
 The launcher and UI must support the existing Gemma 4 MTP and Qwen 3.6 NextN
