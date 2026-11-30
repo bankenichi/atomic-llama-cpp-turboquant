@@ -340,19 +340,54 @@ llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
-llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
-llama_test_cmd(python3
-    NAME test-conversion-fp8
-    LABEL "python behavior"
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-    ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
-)
-llama_test_cmd(python3
-    NAME test-kv-cache-scales
-    LABEL "python behavior"
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-    ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
-)
+# Python-based tests run with the interpreter FindPython selects: a bare `python3` resolves to the Windows Store alias
+# on Windows, which only prints an install hint. Each test is registered only when the interpreter can import what it
+# needs; otherwise CMake says which test is left out and why.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+function(llama_python_modules_available out)
+    if (NOT Python3_Interpreter_FOUND)
+        set(${out} FALSE PARENT_SCOPE)
+        return()
+    endif()
+    set(imports "")
+    foreach (module ${ARGN})
+        string(APPEND imports "import ${module};")
+    endforeach()
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "${imports}"
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
+    if (rc EQUAL 0)
+        set(${out} TRUE PARENT_SCOPE)
+    else()
+        set(${out} FALSE PARENT_SCOPE)
+    endif()
+endfunction()
+
+llama_python_modules_available(LLAMA_TEST_PY_JINJA jinja2)
+if (LLAMA_TEST_PY_JINJA)
+    llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
+    set_tests_properties(test-jinja-py PROPERTIES ENVIRONMENT "LLAMA_TEST_PYTHON=${Python3_EXECUTABLE}")
+else()
+    message(STATUS "test-jinja-py not registered: no Python 3 interpreter with jinja2")
+endif()
+llama_python_modules_available(LLAMA_TEST_PY_CONVERSION numpy torch safetensors)
+if (LLAMA_TEST_PY_CONVERSION)
+    llama_test_cmd(${Python3_EXECUTABLE}
+        NAME test-conversion-fp8
+        LABEL "python behavior"
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
+    )
+    llama_test_cmd(${Python3_EXECUTABLE}
+        NAME test-kv-cache-scales
+        LABEL "python behavior"
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
+    )
+else()
+    message(STATUS "test-conversion-fp8 and test-kv-cache-scales not registered: no Python 3 interpreter with numpy, torch and safetensors")
+endif()
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)

@@ -3382,10 +3382,12 @@ static void test_template_py(testing & t, const std::string & name, const std::s
             }
         }
 
+        // CTest passes the interpreter CMake's FindPython chose; the PATH lookup below can hit the Windows Store alias
+        const char * python_env = getenv("LLAMA_TEST_PYTHON");
 #ifdef _WIN32
-        const char * python_executable = "python.exe";
+        const char * python_executable = python_env && python_env[0] ? python_env : "python.exe";
 #else
-        const char * python_executable = "python3";
+        const char * python_executable = python_env && python_env[0] ? python_env : "python3";
 #endif
 
         std::vector<std::string> args = {python_executable, "-c", py_script, };
