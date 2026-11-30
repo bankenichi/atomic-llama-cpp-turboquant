@@ -21,6 +21,11 @@
 //
 // --gpu: instead of the above, the same contexts with every layer on the first GPU against the CPU (the backend that the
 // checks above verify): the GPU logits must be much closer to the CPU logits than the tail moves them.
+//
+// --k-sensitive: for models generated with larger weights (the fixture's 0.1 standard deviation gives nearly uniform
+// attention, where K hardly changes the logits): (a), the turbo check (the exact K rows must be in the rotated basis
+// of the quantized ones) and the first (c) check, with relative criteria only - the CPU reads quantized K against a
+// q8_0 Q, which with larger weights moves the logits by about 1e-3 against the F16 reference.
 
 #include "llama.h"
 #include "ggml.h"
@@ -37,6 +42,7 @@
 #include <vector>
 
 static int g_fail = 0;
+static bool g_k_sensitive = false;
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "  FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); g_fail++; } } while (0)
 
@@ -558,12 +564,35 @@ static void run_model(const std::string & dir, const model_case & mc) {
                 const double d_turbo = max_rel_diff(b, a);
                 printf("  (a) tail >= context, %s/%s vs F16 cache: max rel diff %.2e (the plain %s cache: %.2e)\n",
                         ggml_type_name(o_tail.type_k), ggml_type_name(o_tail.type_v), d_tail, ggml_type_name(t), d_turbo);
-                CHECK(d_tail <= 1e-4 && d_tail*10 <= d_turbo, "(a) an all-exact %s cache is not close to the F16 cache", ggml_type_name(t));
+                CHECK((g_k_sensitive || d_tail <= 1e-4) && d_tail*100 <= d_turbo,
+                        "(a) an all-exact %s cache is not close to the F16 cache", ggml_type_name(t));
             }
             llama_free(c_f16);
             llama_free(c_turbo);
             llama_free(c_tail);
         }
+    }
+
+    if (g_k_sensitive) {
+        // the first (c) check only, by the separation from a window one longer
+        const int32_t N = 8;
+        const int32_t M = 3;
+        ctx_opts o;
+        o.type_k  = mc.k_ref_test;
+        o.type_v  = mc.v_ref_test;
+        o.kv_tail = N;
+        o.kv_head = M;
+        llama_context * c   = make_ctx(model, o);
+        llama_context * ref = make_ctx(model, ctx_opts{});
+        CHECK(c && ref, "(c) context creation failed");
+        if (c && ref) {
+            CHECK(decode(c, toks, 0, 20, 0, 0, 16, nullptr), "(c) prompt decode failed");
+            check_against_reference(c, ref, toks, 20, 44, 20, { 0, N, M }, "(c) tail 8, head 3", INFINITY, 5.0);
+        }
+        llama_free(c);
+        llama_free(ref);
+        llama_model_free(model);
+        return;
     }
 
     // (b) --kv-tail 0 is the plain quantized cache
@@ -782,6 +811,8 @@ int main(int argc, char ** argv) {
             dir = argv[++i];
         } else if (strcmp(argv[i], "--gpu") == 0) {
             gpu = true;
+        } else if (strcmp(argv[i], "--k-sensitive") == 0) {
+            g_k_sensitive = true;
         }
     }
     if (dir.empty()) {

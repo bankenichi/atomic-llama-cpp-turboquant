@@ -293,6 +293,15 @@ set_tests_properties(test-generate-models PROPERTIES
 llama_build_and_test(test-kv-tail.cpp LABEL "main behavior" ARGS --models "${MODEL_DIR}")
 set_tests_properties(test-kv-tail PROPERTIES FIXTURES_REQUIRED generate-models)
 
+# the same models with larger weights, so that K changes the attention (see the --k-sensitive mode)
+set(KV_TAIL_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-kv-tail")
+file(MAKE_DIRECTORY "${KV_TAIL_MODEL_DIR}")
+llama_test(test-llama-archs NAME test-generate-kv-tail-models LABEL "main behavior"
+    ARGS -a "^(llama|qwen35|qwen4exp)$" -d 0.4 -s 1 -o "${KV_TAIL_MODEL_DIR}")
+set_tests_properties(test-generate-kv-tail-models PROPERTIES FIXTURES_SETUP kv-tail-models)
+llama_test(test-kv-tail NAME test-kv-tail-k LABEL "main behavior" ARGS --models "${KV_TAIL_MODEL_DIR}" --k-sensitive)
+set_tests_properties(test-kv-tail-k PROPERTIES FIXTURES_REQUIRED kv-tail-models)
+
 # Qwen3.5 files with the merged qkv+gate projection (the converter's output since upstream #32102) against the same model
 # with separate tensors, on a batch of several tokens
 set(QWEN35_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-qwen35")
