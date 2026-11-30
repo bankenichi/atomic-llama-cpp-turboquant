@@ -19,19 +19,33 @@ static thread_local size_t input_allocations = 0;
 static thread_local void * input_storage = nullptr;
 static thread_local size_t input_live_bytes = 0;
 
+// The size the standard library passes to operator new when a vector allocates n bytes. MSVC's STL allocates blocks of
+// _Big_allocation_threshold (4096) bytes or more with extra room to align them to 32 bytes by hand
+// (_Allocate_manually_vector_aligned in <xmemory>), so it asks for n + _Non_user_size. The probe matched only n and
+// never saw the drafter's input buffer on Windows; with this it checks the same property there.
+static size_t allocation_request_bytes(size_t n) {
+#if defined(_MSVC_STL_VERSION) && (defined(_M_IX86) || defined(_M_X64))
+    if (n >= std::_Big_allocation_threshold) {
+        return n + std::_Non_user_size;
+    }
+#endif
+    return n;
+}
+
 void * operator new(size_t n) {
     void * p = std::malloc(n ? n : 1);
     if (!p) {
         throw std::bad_alloc();
     }
-    if (input_bytes && n == input_bytes) {
+    const bool is_input = input_bytes && n == allocation_request_bytes(input_bytes);
+    if (is_input) {
         input_storage = p;
-        input_live_bytes = n;
+        input_live_bytes = input_bytes;
     }
     if (count_allocations) {
         ++allocation_count;
         allocation_bytes += n;
-        input_allocations += n == input_bytes;
+        input_allocations += is_input;
     }
     return p;
 }
