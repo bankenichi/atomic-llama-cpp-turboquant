@@ -204,13 +204,21 @@ set(LLAMA_CONTEXT_TEST_SRC
 )
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
+# these use only exported functions (and the static server-context), so they build with shared libraries too
+llama_build_and_test(test-speculative-mtp.cpp  LABEL behavior)
+llama_build_and_test(test-sampling-topk-penalties.cpp  LABEL behavior)
+llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
+llama_build_and_test(test-dfly-fusion.cpp LABEL behavior)
+llama_build_and_test(test-server-component.cpp  LABEL behavior)
+target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+# server-context links cpp-httplib privately; server-common.cpp needs it at link time (as for test-server-spec-state)
+target_link_libraries(test-server-component PRIVATE server-context cpp-httplib)
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+    # (each of them fails to link against llama.dll: grammar, unicode, vocab, batch, KV cache, hparams, model or sampler internals)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
-    llama_build_and_test(test-speculative-mtp.cpp  LABEL behavior)
-    llama_build_and_test(test-sampling-topk-penalties.cpp  LABEL behavior)
-    llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
@@ -218,12 +226,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    llama_build_and_test(test-dfly-fusion.cpp LABEL behavior)
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
-    llama_build_and_test(test-server-component.cpp  LABEL behavior)
-    target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-    target_link_libraries(test-server-component PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -440,7 +444,9 @@ target_link_libraries(test-server-spec-state PRIVATE server-context cpp-httplib)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)
 llama_build_and_test(test-ngram-cache-short.cpp LABEL behavior)
-# Shared-library allocation interposition is validated on Linux.
+# Shared-library allocation interposition is validated on Linux. A Windows executable's replacement operator new does
+# not see the allocations made inside llama-common.dll, so with shared libraries there the probe has nothing to count
+# (built that way it fails its first input_live_bytes == input_bytes check).
 if (NOT BUILD_SHARED_LIBS OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     llama_build_and_test(test-ngram-cache-draft.cpp LABEL behavior)
 endif()
