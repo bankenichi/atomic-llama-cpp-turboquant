@@ -6182,9 +6182,11 @@ struct test_mul_mat : public test_case {
     // Q8_K, one scale per 256 values; CUDA q8_1, an fp16 scale per 32), so a correct GPU then fails at random:
     // MUL_MAT(pq2_0, m=1, k=1024) in 14% of draws with n=1 and 5% with n=2. Few outputs are therefore measured
     // against at least the power the inputs imply, k/9 per output for operands uniform in [-1, 1]; with 16 or more
-    // outputs the realized power is always used.
+    // outputs the realized power is always used. The floor is limited to quantized type_a, the only case where the
+    // backends quantize the activations differently; float weights keep the plain NMSE so a small multiplicative
+    // error in a one-output case is still caught on every draw.
     double err(const float * a, const float * b, size_t n_out) override {
-        if (n_out >= 16) {
+        if (n_out >= 16 || !ggml_is_quantized(type_a)) {
             return test_case::err(a, b, n_out);
         }
         double mse_a_b = 0.0;
