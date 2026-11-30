@@ -7,6 +7,7 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <functional>
 #include <cassert>
 #include <cinttypes>
 #include <cmath>
@@ -2791,6 +2792,13 @@ void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & u
         auto & ts    = tail_streams[strm];
         const auto & cells = v_cells[strm];
 
+        // the lowest free slots first (the free list is popped from the back): the rows of a ubatch, in position
+        // order, get ascending slots, contiguous where the free slots are (the rows that just left the window free a
+        // contiguous run when they got one), so state save and restore move few long runs (state_write_tail)
+        if (!std::is_sorted(ts.free_slots.begin(), ts.free_slots.end(), std::greater<int32_t>())) {
+            std::sort(ts.free_slots.begin(), ts.free_slots.end(), std::greater<int32_t>());
+        }
+
         // the cells of this ubatch in this stream: their slots must not be taken for another row of the ubatch
         std::vector<uint8_t> in_ubatch(cells.size(), 0);
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
@@ -3576,14 +3584,27 @@ void llama_kv_cache::state_write_tail(llama_io_write_i & io, const cell_ranges_t
     const uint32_t n_layer = layers.size();
     io.write(&n_layer, sizeof(n_layer));
 
+    // the rows in cell order, moved as runs of consecutive slots: one transfer per run instead of one per row (slots
+    // are handed out lowest first, so a sequence's rows mostly sit in a few runs)
+    std::vector<std::pair<size_t, size_t>> runs; // (first index into slots, length)
+    for (size_t j = 0; j < slots.size(); ) {
+        size_t k = j + 1;
+        while (k < slots.size() && slots[k] == slots[k - 1] + 1) {
+            k++;
+        }
+        runs.emplace_back(j, k - j);
+        j = k;
+    }
+    LLAMA_LOG_DEBUG("%s: %zu exact rows per layer in %zu runs of consecutive slots\n", __func__, slots.size(), runs.size());
+
     for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
         for (ggml_tensor * t : { tail_k_stream[ikv][cr.strm], tail_v_stream[ikv][cr.strm] }) {
             const int32_t  type_i   = (int32_t) t->type;
             const uint64_t size_row = ggml_row_size(t->type, t->ne[0]);
             io.write(&type_i,   sizeof(type_i));
             io.write(&size_row, sizeof(size_row));
-            for (const int32_t slot : slots) {
-                io.write_tensor(t, (size_t) slot*size_row, size_row);
+            for (const auto & [j, n] : runs) {
+                io.write_tensor(t, (size_t) slots[j]*size_row, n*size_row);
             }
         }
     }
@@ -3623,7 +3644,12 @@ bool llama_kv_cache::state_read_tail(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
-    // slots for the flagged rows (only if this cache has a tail; otherwise the section is read and dropped)
+    // slots for the flagged rows (only if this cache has a tail; otherwise the section is read and dropped), lowest
+    // first so the restored rows sit in few runs of consecutive slots
+    if (has_tail()) {
+        auto & fs = tail_streams[strm].free_slots;
+        std::sort(fs.begin(), fs.end(), std::greater<int32_t>());
+    }
     std::vector<int32_t> slots;
     uint32_t n_dropped = 0;
     for (uint32_t i = 0; i < cell_count; ++i) {
@@ -3651,6 +3677,23 @@ bool llama_kv_cache::state_read_tail(llama_io_read_i & io, uint32_t strm, uint32
                 __func__, n_dropped);
     }
 
+    // runs of consecutive slots (and of rows without a slot, which are skipped): one transfer per run
+    std::vector<std::pair<size_t, size_t>> runs;
+    for (size_t j = 0; j < slots.size(); ) {
+        size_t k = j + 1;
+        if (slots[j] < 0) {
+            while (k < slots.size() && slots[k] < 0) {
+                k++;
+            }
+        } else {
+            while (k < slots.size() && slots[k] >= 0 && slots[k] == slots[k - 1] + 1) {
+                k++;
+            }
+        }
+        runs.emplace_back(j, k - j);
+        j = k;
+    }
+
     std::vector<uint8_t> skip;
     for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
         for (int kv = 0; kv < 2; ++kv) {
@@ -3665,12 +3708,12 @@ bool llama_kv_cache::state_read_tail(llama_io_read_i & io, uint32_t strm, uint32
                         type_i_ref, (size_t) size_row_ref);
                 return false;
             }
-            for (const int32_t slot : slots) {
-                if (t && slot >= 0) {
-                    io.read_tensor(t, (size_t) slot*size_row_ref, size_row_ref);
+            for (const auto & [j, n] : runs) {
+                if (t && slots[j] >= 0) {
+                    io.read_tensor(t, (size_t) slots[j]*size_row_ref, n*size_row_ref);
                 } else {
-                    skip.resize(size_row_ref);
-                    io.read(skip.data(), size_row_ref);
+                    skip.resize(n*size_row_ref);
+                    io.read(skip.data(), skip.size());
                 }
             }
         }

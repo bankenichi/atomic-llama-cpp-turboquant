@@ -208,6 +208,13 @@ where `v_trans` is 0) instead of misreading it. Loading:
 - older state (no section) into a tail cache: the rows are restored without exact copies; rows inside
   the window are read quantized until they age out (logged once, counted as above).
 
+The exact rows are written and read in cell order, but moved as runs of consecutive slots: one transfer
+per run and layer, not one per row (the file reader and writer used for slot files transfer each call
+separately). Slots are handed out lowest first, so the rows of a sequence sit in few runs: one or two
+for a prompt and its continuation, about ten for 76 rows after 600 positions of sliding in ubatches of 16
+(test-kv-tail with `KV_TAIL_TEST_VERBOSE=2` prints the counts). A restore takes the lowest free slots for
+the restored rows, so they form one run in a fresh cache.
+
 ## Not supported in this version (refused at start-up with a message)
 
 - `--kv-tail` without flash attention (the non-FA path has no second source).

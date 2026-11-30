@@ -64,7 +64,9 @@ static bool g_k_sensitive = false;
 static bool silent_progress(float, void *) { return true; }
 
 static void log_quiet(ggml_log_level level, const char * text, void *) {
-    if (level >= GGML_LOG_LEVEL_WARN && getenv("KV_TAIL_TEST_VERBOSE")) {
+    // KV_TAIL_TEST_VERBOSE=1: warnings and errors, =2: everything (also the debug lines)
+    const char * v = getenv("KV_TAIL_TEST_VERBOSE");
+    if (v && (level >= GGML_LOG_LEVEL_WARN || strcmp(v, "2") == 0)) {
         fputs(text, stderr);
     }
 }
