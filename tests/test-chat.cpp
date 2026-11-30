@@ -9238,7 +9238,7 @@ static void test_msg_diffs_compute() {
     }
 }
 
-int main(int argc, char ** argv) {
+static int run_tests(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
 
@@ -9333,4 +9333,14 @@ int main(int argc, char ** argv) {
         std::cout << "\n[chat] All tests passed!" << '\n';
     }
     return 0;
+}
+
+// an exception that leaves main ends the process with 0xc0000409 on Windows and no message: report it instead
+int main(int argc, char ** argv) {
+    try {
+        return run_tests(argc, argv);
+    } catch (const std::exception & e) {
+        std::cerr << "test-chat: uncaught exception: " << e.what() << '\n';
+        return 1;
+    }
 }

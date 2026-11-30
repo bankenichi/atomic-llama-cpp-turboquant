@@ -1945,7 +1945,17 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     }
     mapper->from_ast(active_ctx.ast, result);
 
-    if (recovered_malformed_utf8) {
+    // Malformed bytes reach the message either through the retry above or through parsers that consume them
+    // themselves: since the token-aware parser (#29307) `until` and friends record them in invalid_utf8 and map them
+    // to U+FFFD, so the first parse no longer fails and the retry (and this check) used to be skipped. Look at both.
+    bool saw_malformed_utf8 = recovered_malformed_utf8 || !result.invalid_utf8.empty();
+    if (!saw_malformed_utf8) {
+        active_ctx.ast.visit(result, [&](const common_peg_ast_node & node) {
+            saw_malformed_utf8 = saw_malformed_utf8 || !node.invalid_utf8.empty();
+        });
+    }
+
+    if (saw_malformed_utf8) {
         // Recovery must not turn a corrupted tool call into an executable one:
         // malformed bytes inside a tool call surface as U+FFFD in its fields.
         for (const auto & tool_call : msg.tool_calls) {

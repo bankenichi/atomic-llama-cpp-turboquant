@@ -675,6 +675,7 @@ void ggml_compute_forward_add(
             } break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_S1_32:
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
         case GGML_TYPE_PTQ1_0:
@@ -1135,6 +1136,7 @@ void ggml_compute_forward_add1(
             } break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_S1_32:
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
         case GGML_TYPE_PTQ1_0:
@@ -1270,6 +1272,7 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_S1_32:
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
         case GGML_TYPE_PTQ1_0:
@@ -5014,6 +5017,7 @@ void ggml_compute_forward_out_prod(
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_S1_32:
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
         case GGML_TYPE_PTQ1_0:
@@ -5347,6 +5351,7 @@ void ggml_compute_forward_set(
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_S1_32:
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
         case GGML_TYPE_PTQ1_0:
@@ -5591,9 +5596,19 @@ void ggml_compute_forward_get_rows(
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_S1_32:
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
         case GGML_TYPE_PTQ1_0:
+        // PQ2_0M is a KV-cache type with a to_float, so the generic quantized gather is exact for it. The CPU backend is
+        // the fallback of last resort: reporting the op as unsupported (what Prism did for Metal, 4a7d55fa4, where the
+        // CPU can take over) would leave a host-resident pq2_0m cache with no backend for its row gather.
+        case GGML_TYPE_PQ2_0M:
+        // turbo rows come back in the rotated domain (their to_float does not un-rotate; the attention graph
+        // un-rotates its output); without these cases a CPU gather of a turbo KV tensor aborted
+        case GGML_TYPE_TURBO2_0:
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO4_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -6301,6 +6316,7 @@ void ggml_compute_forward_clamp(
             } break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_S1_32:
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
         case GGML_TYPE_PQ2_0M:

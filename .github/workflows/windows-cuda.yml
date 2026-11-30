@@ -1,128 +1,307 @@
 name: Windows CUDA build
 
-# Builds llama-server (with CUDA + vision/mtmd) for Blackwell (sm_120, e.g. RTX 5080)
-# and uploads it as a downloadable artifact. Personal fork — Windows/CUDA only.
-# Runs on pushes to main (ignoring docs/launcher) and on manual dispatch.
+# The fork's only workflow (AGENTS.md: keep a single Windows CUDA CI file).
+#
+# One Windows x64 job that builds the tools this fork is run with, for two NVIDIA generations in the
+# same binaries: Blackwell consumer cards (sm_120, e.g. RTX 5080) and Pascal (sm_61, e.g. GTX 1080).
+# CUDA 12.8 is used because it is a 12.x release, which still compiles for Pascal (CUDA 13 removed
+# it), and it is the first one that targets Blackwell sm_120. The result is a workflow artifact with
+# the executables, the ggml/llama DLLs, the CUDA runtime DLLs and the MSVC runtime DLLs, so it runs
+# from an empty folder on a machine that has only the NVIDIA driver installed. It holds machine code
+# for sm_61 and sm_120 only and no PTX: other GPU generations need another cuda_archs input.
+# After the upload the job builds the remaining targets and runs the CPU part of ctest (the runner
+# has no GPU).
+#
+# Fetch the binaries of a run:
+#   gh run download <run-id> -R <owner>/<repo> -D <folder>
+# Start a run by hand (a workflow with this file name is on the default branch, so any ref works):
+#   gh workflow run windows-cuda.yml -R <owner>/<repo> --ref <branch> [-f ref=<commit>] [-f cuda_archs="120a-real"]
+#
+# Caches: a run reads and writes the GitHub cache scope of the branch it is started on (--ref), and
+# the compiler cache it saves is restored by later runs of that branch. Build code you do not trust
+# (a ref= from someone else) from a throw-away branch, never from main: its build steps could put
+# arbitrary objects into the cache that later main builds restore. The compiler-cache post step runs
+# even when a run is cancelled (no post-if, so always()), so a cancelled cold run still saves what it
+# compiled so far under a new timestamped key; the next run of the same architecture set restores it.
+#
+# Inputs from outside the repository: the four actions are pinned to commits; NVIDIA's archives are
+# checked against the sha256 values NVIDIA publishes; Ninja is the one Visual Studio installs on the
+# runner image; BoringSSL is fetched at a pinned commit; the prebuilt web UI is checked against the
+# sha256 recorded below (the bucket's own .sha256 file only detects corruption).
 
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - '.gitignore'
-      - '*.ps1'
   workflow_dispatch:
     inputs:
-      cuda_version:
-        description: 'CUDA toolkit version'
-        default: '13.1'
+      ref:
+        description: 'Branch, tag or commit to build (empty: the ref the run is started on)'
         required: false
+        default: ''
+      cuda_archs:
+        description: 'CMAKE_CUDA_ARCHITECTURES (default: Pascal sm_61 and Blackwell sm_120)'
+        required: false
+        default: '61-real;120a-real'
+  push:
+    branches:
+      - main
+      - 'integration/**'
+      - 'int/**'
+    # only changes that can change the binaries; documentation-only pushes do not build
+    paths:
+      - 'ggml/**'
+      - 'src/**'
+      - 'include/**'
+      - 'common/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'vendor/**'
+      - 'cmake/**'
+      - 'app/**'
+      - 'scripts/*.cmake'
+      - 'CMakeLists.txt'
+      - '**/CMakeLists.txt'
+      - '**/*.cmake'
+      - 'CMakePresets.json'
+      - '.github/workflows/windows-cuda.yml'
+      - '!**/*.md'
+      - '!docs/**'
+
+# a newer push (or dispatch) of the same ref cancels the run still going for it
+concurrency:
+  group: windows-cuda-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
-  CUDA_VERSION: ${{ github.event.inputs.cuda_version || '13.1' }}
+  CUDA_VERSION: '12.8.1'
+  CUDA_ROOT: 'C:\cuda-12.8.1'
+  CUDA_ARCHS: ${{ inputs.cuda_archs || '61-real;120a-real' }}
+  # the prebuilt web UI is downloaded by release tag; the fork's own build number is not a real tag
+  HF_UI_VERSION: 'b12643'
+  # sha256 of that tag's dist.tar.gz (the same in three downloads on 2026-11-29)
+  HF_UI_SHA256: '799c181936fb34578ae1c7489b7e9817b65a393b45b25da449ca243708a9445b'
+  # BoringSSL: vendor/cpp-httplib/CMakeLists.txt names the tag, the build uses the commit it pointed to
+  BORINGSSL_TAG: '0.20261105.0'
+  BORINGSSL_COMMIT: '3dc4b63808921e914a3fb1fa61869abc3938781b'
 
 jobs:
   windows-cuda:
     runs-on: windows-2022
-    permissions:
-      contents: write   # needed to create/update the GitHub Release
+    timeout-minutes: 330
+
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install ccache
-        uses: ggml-org/ccache-action@v1.2.21
+        # actions/checkout v6 (the version upstream llama.cpp uses), pinned to its commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          key: windows-cuda-server
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Commit and artifact name
+        id: meta
+        shell: pwsh
+        run: |
+          # the architecture list reaches a cmd command line below: accept only what an architecture list contains
+          if ($env:CUDA_ARCHS -cnotmatch '^[0-9a-z;-]+$') { throw "cuda_archs may contain only 0-9, a-z, ';' and '-': '$env:CUDA_ARCHS'" }
+          # the BoringSSL pin below must follow the vendored default
+          if (-not (Select-String -Path vendor/cpp-httplib/CMakeLists.txt -SimpleMatch "BORINGSSL_VERSION `"$env:BORINGSSL_TAG`"" -Quiet)) {
+            throw "vendor/cpp-httplib/CMakeLists.txt no longer defaults to BoringSSL $env:BORINGSSL_TAG: update BORINGSSL_TAG and BORINGSSL_COMMIT"
+          }
+          $sha = (git rev-parse --short=9 HEAD).Trim()
+          $tag = ($env:CUDA_ARCHS -replace '-real','' -replace '-virtual','v' -replace ';','-')
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "name=llama-win-x64-cuda$($env:CUDA_VERSION)-sm$tag-$sha" >> $env:GITHUB_OUTPUT
+          # the ccache key separates architecture sets: their object files differ
+          "ccache_key=windows-cuda-$($env:CUDA_VERSION)-sm$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Restore CUDA toolkit
+        id: cuda-cache
+        # actions/cache v5 (the version upstream llama.cpp uses), pinned to its commit
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: C:\cuda-12.8.1
+          key: cuda-12.8.1-windows-x86_64-cudart-nvcc-cublas-cccl-nvml-v2
+
+      - name: Install CUDA toolkit (NVIDIA redistributable archives)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          # component archives of CUDA 12.8 Update 1 (redistrib_12.8.1.json), with their published sha256
+          $parts = @(
+            @('cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip',             '4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b'),
+            @('cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.8.93-archive.zip',                 '9fdc70b4271ed9aad4d64cd7076a7d96ec36512d074b9995fe638de669197391'),
+            @('libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip',                '57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa'),
+            @('cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.90-archive.zip',                 'bd8548fa1ae82f92910bebc3079e14bd58c5a92aa64596d46bd610a478cb39d7'),
+            @('cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.8.90-archive.zip',                 '38dbd5941537fcb359137f26fe31b4e3528c504cc2a55fa10a9baaf0ff006187'),
+            @('cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.8.90-archive.zip', '0a9d628d2582bd58c78ba92827cd9613d62790924cde1178719f677fc03b6ee2'),
+            # nvml.h: ggml-cuda.cu includes it (the NVML library itself is loaded at run time from the driver)
+            @('cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.8.90-archive.zip',         '8504c77c1f28def5d66d7f1c71003bcf02083935c8d490e3538a1dda683222b7')
+          )
+          $tmp = Join-Path $env:RUNNER_TEMP 'cuda-dl'
+          New-Item -ItemType Directory -Force $tmp, $env:CUDA_ROOT | Out-Null
+          foreach ($p in $parts) {
+            $file = Split-Path $p[0] -Leaf
+            $zip  = Join-Path $tmp $file
+            curl.exe -fsSL --retry 3 -o $zip "$base/$($p[0])"
+            if ($LASTEXITCODE -ne 0) { throw "download failed: $file" }
+            $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+            if ($hash -ne $p[1]) { throw "sha256 mismatch: $file ($hash)" }
+            tar -xf $zip -C $tmp
+            if ($LASTEXITCODE -ne 0) { throw "extract failed: $file" }
+            $dir = Join-Path $tmp ([IO.Path]::GetFileNameWithoutExtension($file))
+            robocopy $dir $env:CUDA_ROOT /E /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "copy failed: $file" }
+            Remove-Item -Recurse -Force $dir, $zip
+          }
+          & "$env:CUDA_ROOT\bin\nvcc.exe" --version
+          $global:LASTEXITCODE = 0
+
+      - name: Save CUDA toolkit
+        # saved right away, so a failing build later in the job does not throw the download away
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: C:\cuda-12.8.1
+          key: cuda-12.8.1-windows-x86_64-cudart-nvcc-cublas-cccl-nvml-v2
+
+      - name: Use the CUDA toolkit
+        shell: pwsh
+        run: |
+          "CUDA_PATH=$env:CUDA_ROOT"       >> $env:GITHUB_ENV
+          "CUDA_PATH_V12_8=$env:CUDA_ROOT" >> $env:GITHUB_ENV
+          "CUDAToolkit_ROOT=$env:CUDA_ROOT" >> $env:GITHUB_ENV
+          "$env:CUDA_ROOT\bin"             >> $env:GITHUB_PATH
+
+      - name: Compiler cache
+        # ggml-org/ccache-action v1.2.24 (the version upstream llama.cpp uses), pinned to its commit
+        uses: ggml-org/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d
+        with:
+          key: ${{ steps.meta.outputs.ccache_key }}
           variant: ccache
+          max-size: 4G
           evict-old-files: 7d
 
-      - name: Install CUDA Toolkit
-        uses: ./.github/actions/windows-setup-cuda
-        with:
-          cuda_version: ${{ env.CUDA_VERSION }}
-
-      - name: Install Ninja
-        run: choco install ninja
-
-      - name: Build full tool suite (CUDA, sm_120)
+      - name: Build
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          rem Ninja: the copy Visual Studio's CMake component installs, which vcvarsall puts on PATH
+          where ninja
+          if errorlevel 1 (
+            echo ::error::no ninja on PATH after vcvarsall: the runner image's Visual Studio has no CMake component
+            exit /b 1
+          )
+          ninja --version
+          rem GGML_NATIVE=OFF: the runner's CPU is not the target's; the CPU backend is built for AVX2/FMA/F16C.
           cmake -S . -B build -G "Ninja Multi-Config" ^
             -DGGML_CUDA=ON ^
-            -DCMAKE_CUDA_ARCHITECTURES=120 ^
-            -DGGML_CUDA_CUB_3DOT2=ON ^
+            "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHS%" ^
+            -DGGML_NATIVE=OFF ^
             -DLLAMA_CURL=OFF ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
-            -DLLAMA_BUILD_TESTS=OFF ^
-            -DLLAMA_BUILD_EXAMPLES=OFF
-          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
-          rem No --target: build the full tool suite (llama-server, llama-cli, llama-quantize,
-          rem llama-mtmd-cli, llama-bench, llama-perplexity, llama-gguf-split, etc.) so the
-          rem release is a complete, usable package rather than just the server.
-          cmake --build build --config Release -j %NINJA_JOBS%
+            -DBORINGSSL_VERSION=%BORINGSSL_COMMIT% ^
+            -DLLAMA_BUILD_TESTS=ON ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON
+          if errorlevel 1 exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target ^
+            llama-server llama-cli llama-quantize llama-perplexity llama-imatrix llama-bench test-backend-ops
+          if errorlevel 1 exit /b 1
+          ccache --show-stats
+          exit /b 0
+
+      - name: Check the web UI archive
+        shell: pwsh
+        run: |
+          $archive = 'build/ui/apps/chat/dist.tar.gz'
+          if (-not (Test-Path $archive)) { throw "no $archive: the UI was not provisioned from the prebuilt archive" }
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          if ($hash -ne $env:HF_UI_SHA256) { throw "web UI archive sha256 $hash, expected $env:HF_UI_SHA256 for $env:HF_UI_VERSION" }
+          "web UI $env:HF_UI_VERSION archive sha256 matches"
 
       - name: Package
         shell: pwsh
         run: |
-          $rel = ".\build\bin\Release"
+          $ErrorActionPreference = 'Stop'
+          $bin = '.\build\bin\Release'
+          $pkg = Join-Path $env:RUNNER_TEMP 'pkg'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
 
-          # Bundle the CUDA runtime DLLs so the package runs with only the NVIDIA driver
-          # installed (no CUDA toolkit needed). Search the installed toolkit recursively —
-          # CUDA_PATH is set by the windows-setup-cuda action; fall back to the versioned dir.
-          $cudaRoot = $env:CUDA_PATH
-          if (-not $cudaRoot) { $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$($env:CUDA_VERSION)" }
-          Write-Host "CUDA root: $cudaRoot"
-          $needed = @('cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll')
-          $found = Get-ChildItem -Path $cudaRoot -Recurse -File -Include $needed -ErrorAction SilentlyContinue
-          if (-not $found) {
-            Write-Host "::warning::no CUDA DLLs under $cudaRoot — searching all of the CUDA install dir"
-            $found = Get-ChildItem -Path "C:\Program Files\NVIDIA GPU Computing Toolkit" -Recurse -File -Include $needed -ErrorAction SilentlyContinue
-          }
-          Write-Host "CUDA DLLs found:"
-          $found | ForEach-Object { Write-Host "  $($_.FullName)"; Copy-Item $_.FullName -Destination $rel -Force }
+          $exes = 'llama-server','llama-cli','llama-quantize','llama-perplexity','llama-imatrix','llama-bench','test-backend-ops'
+          foreach ($e in $exes) { Copy-Item "$bin\$e.exe" $pkg }
+          Copy-Item "$bin\*.dll" $pkg
 
-          # Fail loudly rather than publish an incomplete package.
-          foreach ($p in @('cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll')) {
-            if (-not (Get-ChildItem "$rel\$p" -ErrorAction SilentlyContinue)) {
-              Write-Host "::error::required CUDA DLL '$p' was not bundled — package would be incomplete"
-              exit 1
+          # CUDA runtime and cuBLAS (the driver itself, nvcuda.dll, comes with the NVIDIA display driver)
+          foreach ($d in 'cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll') { Copy-Item "$env:CUDA_ROOT\bin\$d" $pkg }
+
+          # MSVC runtime (app-local), including the OpenMP runtime the CPU backend uses
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory | Where-Object { Test-Path "$($_.FullName)\x64\Microsoft.VC143.CRT" } |
+                    Sort-Object Name | Select-Object -Last 1
+          Copy-Item "$($redist.FullName)\x64\Microsoft.VC143.CRT\*.dll" $pkg
+          Copy-Item "$($redist.FullName)\x64\Microsoft.VC143.OpenMP\*.dll" $pkg
+
+          # every DLL an executable or DLL of the package imports must be in the package or be part of Windows
+          $dumpbin = (& $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1)
+          $have = @{}
+          Get-ChildItem $pkg -File | ForEach-Object { $have[$_.Name.ToLower()] = $true }
+          $driver = @('nvcuda.dll')
+          $crt = '^(msvcp140.*|vcruntime140.*|concrt140|vcomp140)\.dll$'
+          $missing = @()
+          foreach ($f in Get-ChildItem $pkg -File -Include *.exe,*.dll -Recurse) {
+            # dependency lines are bare DLL names; the "Dump of file <path>" header is not one
+            $deps = & $dumpbin /nologo /dependents $f.FullName | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[^\s\\/:]+\.dll$' }
+            foreach ($d in $deps) {
+              $n = $d.ToLower()
+              if ($have.ContainsKey($n) -or $driver -contains $n) { continue }
+              if ($n -match $crt) { $missing += "$($f.Name) -> $d"; continue }
+              if ($n -like 'api-ms-win-*' -or $n -like 'ext-ms-*' -or (Test-Path "$env:WINDIR\System32\$d")) { continue }
+              $missing += "$($f.Name) -> $d"
             }
           }
+          if ($missing.Count -gt 0) { $missing | ForEach-Object { Write-Host "::error::not in the package: $_" }; exit 1 }
 
-          Write-Host "Release dir contents:"
-          Get-ChildItem $rel | ForEach-Object { Write-Host "  $($_.Name)" }
+          @"
+          Windows x64 CUDA build of the fork's tools.
+          commit:       $(git rev-parse HEAD)
+          CUDA:         $env:CUDA_VERSION (runtime and cuBLAS DLLs included)
+          architectures: $env:CUDA_ARCHS   (sm_61 = Pascal, e.g. GTX 1080; sm_120 = Blackwell, e.g. RTX 5080)
+                        machine code for these only, no PTX: other GPU generations fail with "no kernel image"
+          CPU backend:  AVX2/FMA/F16C (GGML_NATIVE=OFF)
+          needs:        an NVIDIA display driver with CUDA 12 support. NVIDIA lists 572.61 or newer for
+                        CUDA 12.8 Update 1; RTX 50 cards need an R570 or newer driver anyway. The GTX 10
+                        series stays on the R580 branch, the last one that supports Pascal.
+          "@ | Set-Content -Encoding utf8 "$pkg\BUILD-INFO.txt"
 
-          $out = "llama-win-cuda$($env:CUDA_VERSION)-sm120-x64.zip"
-          7z a -snl $out "$rel\*.exe" "$rel\*.dll"
-          echo "ARTIFACT=$out" >> $env:GITHUB_ENV
+          Get-ChildItem $pkg | Sort-Object Name | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.Name }
+          "PKG=$pkg" >> $env:GITHUB_ENV
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v6
+        # actions/upload-artifact v7 (the version upstream llama.cpp uses), pinned to its commit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: llama-win-cuda-sm120
-          path: ${{ env.ARTIFACT }}
+          name: ${{ steps.meta.outputs.name }}
+          path: ${{ env.PKG }}
           retention-days: 14
+          if-no-files-found: error
 
-      - name: Publish to "latest" release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Latest Windows CUDA build (sm_120)
-          prerelease: true
-          # replace the asset of the same name on each build so "latest" always
-          # holds the newest binary
-          files: ${{ env.ARTIFACT }}
-          body: |
-            Automated **full tool suite** Windows x64 build — CUDA, Blackwell `sm_120` (RTX 50-series).
-            Includes `llama-server`, `llama-cli`, `llama-quantize`, `llama-mtmd-cli`, `llama-bench`,
-            `llama-perplexity`, `llama-gguf-split`, etc., vision (`--mmproj`) support, and the bundled
-            CUDA runtime DLLs (runs with just the NVIDIA driver).
-
-            - Commit: `${{ github.sha }}`
-            - CUDA toolkit: `${{ env.CUDA_VERSION }}`
-            - Built on `windows-2022` (MSVC 2022)
-
-            Unzip and run any tool (e.g. `llama-server.exe`), or point `run-gemma.ps1` at the folder.
+      - name: CPU tests (ctest, no GPU on the runner)
+        # after the upload, so a failing test still leaves the binaries of the run
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS%
+          if errorlevel 1 exit /b 1
+          rem the CUDA backend finds no device here; the tests that download models from the network are left out
+          set CUDA_VISIBLE_DEVICES=-1
+          ctest --test-dir build -C Release -j %NUMBER_OF_PROCESSORS% --timeout 900 --output-on-failure ^
+            -E "^(test-download-model|test-llama-context-model|test-thread-safety|test-gguf-model-data|test-quant-type-selection|test-eval-callback-download-model|test-eval-callback)$"
+          if errorlevel 1 exit /b 1
+          exit /b 0

@@ -141,6 +141,17 @@ static __global__ void flash_attn_ext_vec(
 #ifdef V_DOT2_F32_F16_AVAILABLE
     const     half  sparse_v_threshold_h = __float2half(sparse_v_threshold_f);
 #endif
+    // Not on Maxwell/Pascal. With a data-dependent branch around the V accumulation (the `continue` below, and the
+    // same test written as an if-block), the sm_61 code that nvcc 12.8 and the 582.78 driver's PTX JIT generate gives
+    // NaN/inf for D = 256 with two query columns and quantized V (test-backend-ops FLASH_ATTN_EXT hsk=256 nb=2 on a
+    // GTX 1080, 21 of 22 such cases), while the same predicate without the branch, or no skip, is correct. The skip
+    // only drops weights below 1e-6, so leaving it out there costs dequant work, not accuracy. Volta and newer keep it
+    // and compile exactly as before.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+    constexpr bool use_sparse_v = false;
+#else
+    constexpr bool use_sparse_v = true;
+#endif
 
     float KQ_max[ncols];
     float KQ_sum[ncols];
@@ -371,7 +382,7 @@ static __global__ void flash_attn_ext_vec(
                 for (int j = 0; j < ncols; ++j) {
                     if (__hgt(__low2half(KQ_k[j]), sparse_v_threshold_h)) { dominated = false; break; }
                 }
-                if (dominated) { continue; }
+                if (use_sparse_v && dominated) { continue; }
             }
 
 #pragma unroll
@@ -411,7 +422,7 @@ static __global__ void flash_attn_ext_vec(
                 for (int j = 0; j < ncols; ++j) {
                     if (KQ_k[j] >= sparse_v_threshold_f) { dominated = false; break; }
                 }
-                if (dominated) { continue; }
+                if (use_sparse_v && dominated) { continue; }
             }
 
 #pragma unroll

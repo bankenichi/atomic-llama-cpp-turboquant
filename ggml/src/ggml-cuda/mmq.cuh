@@ -69,6 +69,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) // S1_32: built and run on CUDA only (tested at cc 12.0)
         case GGML_TYPE_S1_32:
 #endif // S1_32 CUDA only
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
 #if !defined(GGML_USE_HIP)
@@ -421,6 +422,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) // S1_32: built and run on CUDA only (tested at cc 12.0)
         case GGML_TYPE_S1_32:   return MMQ_DP4A_TXS_Q8_0;
 #endif // S1_32 CUDA only
+        case GGML_TYPE_PQ1_0:   return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_Q2_0:    return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_PQ2_0:
             return MMQ_DP4A_TXS_Q8_0;
@@ -644,6 +646,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                     ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
                     ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
 #endif // S1_32 CUDA only
+            case GGML_TYPE_PQ1_0:
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_Q1_0_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_pq1_0<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
             case GGML_TYPE_Q2_0:
                 return ggml_cuda_mmq_util_funcs(
                     VDR_Q2_0_Q8_1_MMQ,
@@ -840,6 +848,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
 #endif // S1_32 CUDA only
+        case GGML_TYPE_PQ1_0:
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_pq1_0<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
         case GGML_TYPE_Q2_0:
             return ggml_cuda_mmq_util_funcs(
                 -1,
@@ -856,7 +870,7 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
         case GGML_TYPE_PTQ1_0:
             return ggml_cuda_mmq_util_funcs(
                 -1, ggml_cuda_mmq_load_tiles_ptq1_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                ggml_cuda_mmq_vec_dot_ptq1_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
 #endif
         case GGML_TYPE_Q4_0:
@@ -1641,8 +1655,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // Bit-exact PQ2_0 J=128 (prefill) kernel at 16 warps per SM on NVIDIA sm_90+ (mmq-pq2-j128.cuh, adapted from the
     // Yukon cuda.fast Bonsai engine): same work partition, same fixup, same FP32 order. Default on for Hopper,
     // GGML_CUDA_PQ2_J128=0/1 overrides.
-    if constexpr (type == GGML_TYPE_PQ2_0 && J == 128 && !fallback) {
-        if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_pq2_j128_enabled(cc) && cc >= GGML_CUDA_CC_HOPPER && warp_size == 32 &&
+    if constexpr ((type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PTQ1_0) && J == 128 && !fallback) {
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && (type == GGML_TYPE_PTQ1_0 ? ggml_cuda_ptq1_j128_enabled(cc) : ggml_cuda_pq2_j128_enabled(cc)) && cc >= GGML_CUDA_CC_HOPPER && warp_size == 32 &&
                 ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_HOPPER &&
                 ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1).I == 128 && ggml_cuda_mmq_get_stream_k(type, J, fallback, cc, prec_src1) &&
                 ggml_cuda_mmq_pq2_j128_use(args, nsm)) {
@@ -1653,7 +1667,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
             }
             static bool logged = false;
             if (!logged) {
-                GGML_LOG_INFO("%s: GGML_CUDA_PQ2_J128: using the PQ2_0 J=128 sm_90+ kernel\n", __func__);
+                GGML_LOG_INFO("%s: J128: using the %s J=128 sm_90+ kernel\n", __func__, ggml_type_name(type));
                 logged = true;
             }
             ggml_cuda_mmq_pq2_j128_run<type>(args, grid, tmp_fixup.ptr, stream);
@@ -1884,6 +1898,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) // S1_32: built and run on CUDA only (tested at cc 12.0)
 extern DECL_MMQ_CASE(GGML_TYPE_S1_32);
 #endif // S1_32 CUDA only
+extern DECL_MMQ_CASE(GGML_TYPE_PQ1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
 extern DECL_MMQ_CASE(GGML_TYPE_PQ2_0);
 #if !defined(GGML_USE_HIP)

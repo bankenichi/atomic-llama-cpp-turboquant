@@ -283,6 +283,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
         }
     }
 
+    // gqa_ratio 6 (e.g. 24 Q heads on 4 KV heads): with ncols2 = 8 two of the eight head slots of every MMA tile are padding (25 % of the MMA work).
+    // For many query tokens (prompt processing) that waste outweighs the repeated K/V loads of ncols2 = 2; for few tokens (decode, MTP verify) it does not.
+    if (use_gqa_opt && gqa_ratio == 6 && Q->ne[1] >= 64) {
+        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 2, type_KV>(ctx, dst);
+        return;
+    }
+
     if (use_gqa_opt && gqa_ratio > 4) {
         ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_KV>(ctx, dst);
         return;
@@ -742,6 +749,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // a K/V row must be whole blocks of its type (PQ2_0 / PQ2_0M blocks are 128 wide, D = 64 is half a block)
+    if (K->ne[0] % ggml_blck_size(K->type) != 0 || V->ne[0] % ggml_blck_size(V->type) != 0) {
         return BEST_FATTN_KERNEL_NONE;
     }
 

@@ -79,7 +79,7 @@ There are three supported draft layouts:
 - TurboQuant KV (`turbo2`, `turbo3`, `turbo4`) and TQ3/TQ4 weight formats on CPU
   and CUDA, including adaptive boundary-layer promotion.
 - CPU-offloaded MoE expert prefetch and Windows mmap host registration.
-- Windows CUDA CI for Blackwell (`sm_120`) with a self-contained runtime bundle.
+- Windows CUDA CI for Blackwell (`sm_120`) and Pascal (`sm_61`) with a self-contained runtime bundle.
 
 The vision behavior is a compatibility requirement, not an optional extension.
 Changes to prompt caching, speculative decoding, chat templates, KV shifting, or
@@ -105,7 +105,11 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 The only CI workflow is [`.github/workflows/windows-cuda.yml`](.github/workflows/windows-cuda.yml).
-It builds the complete tool suite and publishes the rolling `latest` release.
+It builds `llama-server`, `llama-cli`, `llama-quantize`, `llama-perplexity`, `llama-imatrix`,
+`llama-bench` and `test-backend-ops` with CUDA 12.8 for `sm_61` and `sm_120` in the same binaries,
+and keeps them as a workflow artifact (with the CUDA and MSVC runtime DLLs) for 14 days. It runs
+on pushes to `main` and `integration/**` that change source or CMake files, and by hand:
+`gh workflow run windows-cuda.yml --ref <branch>`, then `gh run download <run-id>`.
 
 For a host-only diagnostic build, use a separate directory so it cannot reuse
 CUDA configuration accidentally:

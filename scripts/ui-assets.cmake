@@ -69,12 +69,7 @@ endfunction()
 
 # Fail when a dist tree is present but is missing files the UI needs at
 # runtime; catches truncated/stale asset trees early with a useful message.
-function(ui_validate_assets files in_dir)
-    list(LENGTH files n_assets)
-    if(n_assets EQUAL 0)
-        return()
-    endif()
-
+function(ui_missing_assets files out_var)
     set(found_index FALSE)
     set(found_manifest FALSE)
     set(found_sw FALSE)
@@ -136,6 +131,16 @@ function(ui_validate_assets files in_dir)
         list(APPEND missing "_app/immutable/assets/[name][hash].css (or bundle[hash].css)")
     endif()
 
+    set(${out_var} "${missing}" PARENT_SCOPE)
+endfunction()
+
+function(ui_validate_assets files in_dir)
+    list(LENGTH files n_assets)
+    if(n_assets EQUAL 0)
+        return()
+    endif()
+
+    ui_missing_assets("${files}" missing)
     if(missing)
         set(listing "")
         foreach(f ${files})

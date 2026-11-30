@@ -520,7 +520,10 @@ static void test_server_pipe(testing & t) {
         server_pipe<int> p;
         std::thread producer([&]() {
             for (int i = 0; i < n; i++) {
-                p.write(int(i));
+                // an explicit temporary: MSVC keeps the functional cast int(i) of an int lvalue an lvalue, which does not
+                // bind to write(T &&) (C2664)
+                int item = i;
+                p.write(std::move(item));
             }
             p.close_write();
         });

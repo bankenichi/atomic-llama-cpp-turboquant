@@ -1735,6 +1735,16 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // prism.hadamard is allowed for LLM_ARCH_DFLASH because the base and DFlash2 graphs (dflash.cpp, dflash2.cpp)
+    // read every foldable weight through build_lora_mm, the only place the transform is applied. The DSV4 and
+    // Mistral Large 4 backbones that the same arch also selects (dspark.cpp) multiply attn_q and the MLA weights
+    // with plain ggml_mul_mat, so a folded weight there would silently give wrong attention: refuse it. The backbone
+    // is only known from the arch hparams, hence the check here rather than in load_hparams_hadamard.
+    if (arch == LLM_ARCH_DFLASH && (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) &&
+            (!hdmd.weight_blocks.empty() || !hdmd.inverse_blocks.empty())) {
+        throw std::runtime_error("prism.hadamard: DSV4/ML4 DFlash backbones read weights outside build_lora_mm");
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
@@ -2384,6 +2394,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN3NEXT:
             case LLM_ARCH_DSPARK:
             case LLM_ARCH_GEMMA4:
+            case LLM_ARCH_DFLASH: // dflash.cpp reads fc, attn/ffn conv_proj and the attn/ffn weights only through build_lora_mm
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2393,7 +2404,10 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
         // a folded weight W_f = W*D*H is the weight W with the +1/-1 signs D and the normalized block Hadamard H folded in
         // H*H = I and D*D = I, so W*x = W_f*(H*(D*x)): the graph applies D, then H, to the matmul input
-        const auto is_foldable_weight = [](const std::string & name) {
+        const auto is_foldable_weight = [this](const std::string & name) {
+            if (arch == LLM_ARCH_DFLASH && name == "fc.weight") {
+                return true;
+            }
             static const char * kinds[] = {
                 "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
@@ -2415,6 +2429,11 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 return false;
             }
             pos++;
+            if (arch == LLM_ARCH_DFLASH &&
+                (name.compare(pos, std::string::npos, "attn_conv_proj.weight") == 0 ||
+                 name.compare(pos, std::string::npos, "ffn_conv_proj.weight") == 0)) {
+                return true;
+            }
             for (const char * kind : kinds) {
                 const std::string suffix = std::string(kind) + ".weight";
                 if (name.compare(pos, std::string::npos, suffix) == 0) {
@@ -2497,6 +2516,11 @@ void llama_model_base::load_tensors_hadamard() {
                 if (!weight || strcmp(weight->name, "token_embd.weight") != 0) {
                     throw std::runtime_error("prism.hadamard.tied_output is not bound to the token embedding");
                 }
+            }
+            if (weight == nullptr && ml->skipped_tensors.count(weight_name)) {
+                // deliberately not loaded (e.g. the MTP block with speculation off): nothing to rotate
+                LLAMA_LOG_DEBUG("%s: prism.hadamard: skipping unloaded tensor %s\n", __func__, weight_name.c_str());
+                continue;
             }
             if (weight == nullptr) {
                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));

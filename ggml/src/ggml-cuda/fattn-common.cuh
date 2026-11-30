@@ -578,7 +578,13 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
     }
 
     yq32[threadIdx.x] = q32;
-    if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
+    // Every lane of a q8_1 block stores its (d, sum): the xor-butterfly reductions above give all QI8_1 lanes the
+    // same values bit for bit, so the stores agree. Only the first lane used to store. nvcc 12.8 (NVVM) then
+    // simplified the store address with that lane condition (threadIdx.x % QI8_1 == 0) and reused it for the
+    // unconditional scale load after __syncthreads in flash_attn_ext_vec. In the sm_120a pq2_0m-pq2_0m D = 128 kernel
+    // every thread read Q_ds at byte 128 + threadIdx.x instead of 128 + 8*(threadIdx.x/8), which is the wrong
+    // scale for 7 lanes in 8 and a misaligned shared read for 3 in 4 (CUDA error: misaligned address on an RTX 5080).
+    if (ni == WARP_SIZE || threadIdx.x < ni) {
         if (std::is_same<Tds, half2>::value) {
             ((half2  *) yds)[threadIdx.x/QI8_1] =  make_half2(d, sum);
         } else {

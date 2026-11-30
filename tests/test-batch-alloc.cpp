@@ -899,7 +899,9 @@ static void test_mrope(testing & t) {
     });
 
     t.test("pos_jump_allowed", [&](testing & t) {
-        const uint32_t n_pos  = 4;
+        // static constexpr: the array bound below sits in a [&] lambda, where MSVC does not take a captured const
+        // local as a constant expression (C2131)
+        static constexpr uint32_t n_pos = 4;
         const uint32_t n_embd = 2;
 
         mock_memory mem;

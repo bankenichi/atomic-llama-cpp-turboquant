@@ -166,6 +166,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_PQ2_0        = 141, // except 1d tensors (Prism group-128 Q2_0; matches published PQ2_0 ggufs)
         LLAMA_FTYPE_MOSTLY_PQ2_0_LEGACY = 142, // pre-rename value for the same format, still found in published ggufs
         LLAMA_FTYPE_MOSTLY_PTQ1_0       = 143, // except 1d tensors (Prism group-128 ternary, 1.75 bpw)
+        LLAMA_FTYPE_MOSTLY_PQ1_0        = 144, // except 1d tensors (Prism group-64 binary, 1.25 bpw)
 
         // Personal-fork private quantization file types. Keep these outside
         // the upstream range for the same reason as the private ggml types.
