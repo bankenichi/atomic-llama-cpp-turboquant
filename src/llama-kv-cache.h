@@ -294,11 +294,10 @@ public:
     ggml_tensor * build_input_tail_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
     void          set_input_tail_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
-    // masks computed in the graph (qwen4exp QSA): per query row, -inf in `excl` for the cells read from their slot,
-    // 0 in `incl` for the slots read exact (-inf elsewhere), and in `gather` the flat index (row*n_kv + cell) of each
-    // slot's cell in the row's selection mask
-    void set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor * incl, ggml_tensor * gather,
-            const llama_ubatch * ubatch, uint32_t n_kv) const;
+    // masks computed in the graph (qwen4exp QSA): per query row, 0 in `incl` for the slots read exact (-inf
+    // elsewhere), and in `sidx` the flat index (row*n_kv + cell) of each such slot's cell in the row's selection mask,
+    // or n_kv*n_tokens + row*S + slot (a padding element of its own) for the other slots
+    void set_input_tail_graph_mask(ggml_tensor * incl, ggml_tensor * sidx, const llama_ubatch * ubatch, uint32_t n_kv) const;
 
     void set_input_tail_shift(ggml_tensor * dst) const;
 
@@ -627,7 +626,7 @@ public:
     ggml_tensor * cpy_tail_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * tail_idxs, int32_t il) const;
     ggml_tensor * build_input_tail_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
     void          set_input_tail_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
-    void          set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor * incl, ggml_tensor * gather, const llama_ubatch * ubatch) const;
+    void          set_input_tail_graph_mask(ggml_tensor * incl, ggml_tensor * sidx, const llama_ubatch * ubatch) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

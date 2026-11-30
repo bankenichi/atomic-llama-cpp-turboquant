@@ -801,8 +801,8 @@ void llm_graph_input_attn_kv::set_input_tail(const llama_kv_cache_context * mctx
         mctx->set_input_tail_idxs(self_tail_idxs, ubatch);
     }
 
-    if (self_tail_excl && self_tail_excl->buffer) {
-        mctx->set_input_tail_graph_mask(self_tail_excl, self_tail_incl, self_tail_gather, ubatch);
+    if (self_tail_sidx && self_tail_sidx->buffer) {
+        mctx->set_input_tail_graph_mask(self_tail_incl, self_tail_sidx, ubatch);
     }
 }
 
@@ -811,8 +811,8 @@ bool llm_graph_input_attn_kv::can_reuse_tail(const llama_kv_cache_context * mctx
     if (self_tail_idxs) {
         res &= self_tail_idxs->ne[0] == ubatch.n_tokens;
     }
-    if (self_tail_excl) {
-        res &= self_tail_excl->ne[0] == mctx->get_n_kv() && self_tail_excl->ne[1] == ubatch.n_tokens;
+    if (self_tail_sidx) {
+        res &= self_tail_n_kv == (int64_t) mctx->get_n_kv() && self_tail_incl->ne[1] == ubatch.n_tokens;
     }
     return res;
 }
@@ -825,28 +825,36 @@ ggml_tensor * llm_graph_input_attn_kv::build_tail_mask(ggml_context * ctx, ggml_
     GGML_ASSERT(S > 0);
     GGML_ASSERT(n_kv == mctx->get_n_kv());
 
-    if (!self_tail_excl) {
-        self_tail_excl = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tokens);
-        ggml_set_input(self_tail_excl);
-        ggml_set_name(self_tail_excl, "attn_inp_tail_excl");
-
+    if (!self_tail_sidx) {
         self_tail_incl = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, n_tokens);
         ggml_set_input(self_tail_incl);
         ggml_set_name(self_tail_incl, "attn_inp_tail_incl");
 
-        self_tail_gather = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S*n_tokens);
-        ggml_set_input(self_tail_gather);
-        ggml_set_name(self_tail_gather, "attn_inp_tail_gather");
+        self_tail_sidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S*n_tokens);
+        ggml_set_input(self_tail_sidx);
+        ggml_set_name(self_tail_sidx, "attn_inp_tail_sidx");
+
+        self_tail_n_kv = n_kv;
     }
+    GGML_ASSERT(self_tail_n_kv == n_kv);
 
     ggml_tensor * sel_f16 = sel->type == GGML_TYPE_F16 ? sel : ggml_cast(ctx, sel, GGML_TYPE_F16);
-    sel_f16 = ggml_reshape_2d(ctx, ggml_cont(ctx, sel_f16), n_kv, n_tokens);
+    sel_f16 = ggml_reshape_2d(ctx, ggml_cont(ctx, sel_f16), 1, n_kv*n_tokens);
 
-    // the cells read from their slot drop out of the cell columns
-    ggml_tensor * body = ggml_add(ctx, sel_f16, self_tail_excl);
+    // the selection followed by one padding element per (row, slot) (any value), for the slots a row does not read
+    // exact: so every index of self_tail_sidx is distinct
+    ggml_tensor * pad  = ggml_cast(ctx, ggml_reshape_2d(ctx, self_tail_incl, 1, S*n_tokens), GGML_TYPE_F16);
+    ggml_tensor * flat = ggml_concat(ctx, sel_f16, pad, 1); // F16 [1, (n_kv + S)*n_tokens]
 
-    // each slot column takes the selection value of its cell, if the cell is read exact
-    ggml_tensor * tail = ggml_get_rows(ctx, ggml_reshape_2d(ctx, sel_f16, 1, n_kv*n_tokens), self_tail_gather); // F32 [1, S*n_tokens]
+    // each slot column takes the selection value of its cell if the row reads the cell exact, -inf otherwise
+    ggml_tensor * tail = ggml_get_rows(ctx, flat, self_tail_sidx); // F32 [1, S*n_tokens]
+
+    // ... and those cells drop out of the cell columns: -inf written to them (the other slots write into their padding
+    // element). The values come from the gathered ones (x + -inf), so the write happens after the gather.
+    ggml_tensor * neg = ggml_scale_bias(ctx, tail, 1.0f, -INFINITY);
+    flat = ggml_set_rows(ctx, flat, neg, self_tail_sidx);
+    ggml_tensor * body = ggml_view_2d(ctx, flat, n_kv, n_tokens, n_kv*ggml_element_size(flat), 0);
+
     tail = ggml_add(ctx, ggml_reshape_2d(ctx, tail, S, n_tokens), self_tail_incl);
     tail = ggml_cast(ctx, tail, GGML_TYPE_F16);
 

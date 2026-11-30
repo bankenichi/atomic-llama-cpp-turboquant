@@ -464,9 +464,10 @@ public:
     // exact KV tail (docs/development/kv-exact-tail.md), nullptr without one
     ggml_tensor * self_tail_idxs = nullptr; // I64 [n_batch], slot of each row
     // for masks computed in the graph (qwen4exp QSA), created by the first layer that needs them
-    ggml_tensor * self_tail_excl   = nullptr; // F16 [n_kv, n_batch]: -inf for the cells read from their slot
-    ggml_tensor * self_tail_incl   = nullptr; // F32 [S, n_batch]: 0 for the slots read exact
-    ggml_tensor * self_tail_gather = nullptr; // I32 [S*n_batch]: row*n_kv + cell of each slot
+    ggml_tensor * self_tail_incl = nullptr; // F32 [S, n_batch]: 0 for the slots read exact, -inf elsewhere
+    ggml_tensor * self_tail_sidx = nullptr; // I32 [S*n_batch]: row*n_kv + cell of each slot the row reads exact,
+                                            // else n_kv*n_batch + row*S + slot (a padding element of its own)
+    int64_t       self_tail_n_kv = 0;       // n_kv the indices were built for
 
     // the extended mask [n_kv + S, ...] of a mask computed in the graph (sel: [n_kv, n_batch], any type)
     ggml_tensor * build_tail_mask(ggml_context * ctx, ggml_tensor * sel);

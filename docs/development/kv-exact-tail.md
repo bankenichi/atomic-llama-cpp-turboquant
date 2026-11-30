@@ -189,11 +189,16 @@ Two consequences worth knowing:
   ratio and GPU class belong next to the numbers (they decide which kernel each pass gets).
 
 For qwen4exp QSA layers the mask is computed in the graph from the indexer selection. With the tail on,
-the graph builds the extended mask from that selection with three per-ubatch inputs: an exclusion mask
-for the quantized columns (`-inf` where the cell is exact for the query), an inclusion mask for the slot
-columns, and the gather indices that copy each slot's selection value from its cell's column
-(`ggml_get_rows` on the flattened selection), then concatenates. The QSA sparse FlashAttention bound
-(`n_kv_max`) is unchanged: every selected cell is still visible exactly once.
+the graph builds the extended mask from that selection with two per-ubatch inputs of `S * n_tokens`
+entries: an inclusion mask for the slot columns (0 where the slot is read exact by the query, `-inf`
+elsewhere) and one index per (query, slot): the flat position of the slot's cell in the query's row of the
+selection if the query reads it exact, else a padding element of its own after the selection. The graph
+gathers each slot's selection value through these indices (`ggml_get_rows`), then writes `-inf` through
+the same indices (`ggml_set_rows`), which drops the exact cells from the cell columns, and concatenates.
+The first version uploaded a dense `[n_kv, n_tokens]` F16 exclusion mask instead: 64 MiB per ubatch at
+n_kv = 64k and 512 tokens, now `2 * S * n_tokens * 4` bytes (7 MiB at S = 1792), plus one device-side copy
+of the selection. The QSA sparse FlashAttention bound (`n_kv_max`) is unchanged: every selected cell is
+still visible exactly once.
 
 ## State save and restore
 

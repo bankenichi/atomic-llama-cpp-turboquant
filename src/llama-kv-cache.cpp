@@ -3026,26 +3026,22 @@ static bool llama_kv_tail_row_exact(const llama_kv_cells & cells, const std::vec
     return cell_head[c] || p_q - cells.pos_get(c) < (llama_pos) n_tail;
 }
 
-void llama_kv_cache::set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor * incl, ggml_tensor * gather,
-        const llama_ubatch * ubatch, uint32_t n_kv) const {
+void llama_kv_cache::set_input_tail_graph_mask(ggml_tensor * incl, ggml_tensor * sidx, const llama_ubatch * ubatch, uint32_t n_kv) const {
     GGML_ASSERT(has_tail());
-    GGML_ASSERT(excl->type == GGML_TYPE_F16 && incl->type == GGML_TYPE_F32 && gather->type == GGML_TYPE_I32);
-    GGML_ASSERT(ggml_backend_buffer_is_host(excl->buffer) && ggml_backend_buffer_is_host(incl->buffer) &&
-                ggml_backend_buffer_is_host(gather->buffer));
+    GGML_ASSERT(incl->type == GGML_TYPE_F32 && sidx->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(incl->buffer) && ggml_backend_buffer_is_host(sidx->buffer));
 
     const uint32_t n_tokens = ubatch->n_tokens;
     const uint32_t S        = tail_size;
 
-    GGML_ASSERT(ggml_nelements(excl) == (int64_t) n_kv*n_tokens);
     GGML_ASSERT(ggml_nelements(incl) == (int64_t) S*n_tokens);
-    GGML_ASSERT(ggml_nelements(gather) == (int64_t) S*n_tokens);
+    GGML_ASSERT(ggml_nelements(sidx) == (int64_t) S*n_tokens);
+    GGML_ASSERT((int64_t) (n_kv + S)*n_tokens <= INT32_MAX);
 
-    ggml_fp16_t * e = (ggml_fp16_t *) excl->data;
-    float       * m = (float *)       incl->data;
-    int32_t     * g = (int32_t *)     gather->data;
+    float   * m = (float *)   incl->data;
+    int32_t * g = (int32_t *) sidx->data;
 
-    const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
-    const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+    const int64_t pad0 = (int64_t) n_kv*n_tokens;
 
     for (uint32_t i = 0; i < n_tokens; ++i) {
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
@@ -3054,18 +3050,12 @@ void llama_kv_cache::set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor *
         const auto & ts    = tail_streams[strm];
         const llama_pos p_q = ubatch->pos[i];
 
-        std::fill(e + (size_t) i*n_kv, e + (size_t) (i + 1)*n_kv, keep);
-
         for (uint32_t t = 0; t < S; ++t) {
             const int32_t c = ts.slot_cell[t];
             const bool valid = c >= 0 && (uint32_t) c < n_kv && !cells.is_empty(c) && ts.cell_slot[c] == (int32_t) t;
-            g[(size_t) i*S + t] = (int32_t) ((int64_t) i*n_kv + (valid ? c : 0));
-            if (valid && cells.seq_has(c, seq_id) && llama_kv_tail_row_exact(cells, ts.cell_head, c, p_q, tail_n)) {
-                e[(size_t) i*n_kv + c] = drop;
-                m[(size_t) i*S + t]    = 0.0f;
-            } else {
-                m[(size_t) i*S + t]    = -INFINITY;
-            }
+            const bool exact = valid && cells.seq_has(c, seq_id) && llama_kv_tail_row_exact(cells, ts.cell_head, c, p_q, tail_n);
+            g[(size_t) i*S + t] = (int32_t) (exact ? (int64_t) i*n_kv + c : pad0 + (int64_t) i*S + t);
+            m[(size_t) i*S + t] = exact ? 0.0f : -INFINITY;
         }
     }
 }
@@ -4348,8 +4338,8 @@ void llama_kv_cache_context::set_input_tail_idxs(ggml_tensor * dst, const llama_
     kv->set_input_tail_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
-void llama_kv_cache_context::set_input_tail_graph_mask(ggml_tensor * excl, ggml_tensor * incl, ggml_tensor * gather, const llama_ubatch * ubatch) const {
-    kv->set_input_tail_graph_mask(excl, incl, gather, ubatch, n_kv);
+void llama_kv_cache_context::set_input_tail_graph_mask(ggml_tensor * incl, ggml_tensor * sidx, const llama_ubatch * ubatch) const {
+    kv->set_input_tail_graph_mask(incl, sidx, ubatch, n_kv);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
