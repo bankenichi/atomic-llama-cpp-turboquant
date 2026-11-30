@@ -202,9 +202,9 @@ happens only when no prompt-cache entry shares the checkpoint.
 | Stage 4 `test-backend-ops -b CUDA0` | 23030/23031; the one failure (`MUL_MAT pq2_0 m=1 n=1 k=1024`, NMSE 0.0020 vs 0.0005 for a single output element) passes 5/5 when run alone, so it is input-order sensitivity, not a kernel change |
 | CPU build + CTest | `build-cpu-converge` complete; CTest 63/66 at `b09de0b68`, the same three environmental/drift failures |
 | Granite-1B F16 perplexity | 7.6363 ± 0.0459 vs reference 7.6360 (+0.004 %), CUDA, `-c 2048 -ngl 99` |
-| Granite HF → GGUF conversion | converted from the `<local model cache>` snapshot with `<python environment>` python; all 242 tensors bit-identical to the reference GGUF (metadata differs only in names derived from the snapshot directory, the newer chat-template revision and two newer tokenizer keys); output deleted afterwards |
+| Granite HF → GGUF conversion | converted from a local Hugging Face snapshot; all 242 tensors bit-identical to the reference GGUF (metadata differs only in names derived from the snapshot directory, the newer chat-template revision and two newer tokenizer keys); output deleted afterwards |
 | Review fixes (`docs/development/reviews/2026-11-convergence-fixes--claude-sonnet-5.5.md`) | `test-dspark-draft-cap` (new, CPU): before the fix draft `n_ctx`/window 16384/16384 for `--parallel 1` + `draft-dflash` and for 4 unified slots; after 4096/4096 and 16384/4096. `test-moe-weighted-reduce` (CUDA) 168/168 with the new `expert_scale` layouts. `test-gguf` 111/111 with the explicit unassigned-id error. `test-backend-ops -b CUDA0` MUL_MAT / MUL_MAT_ID `pq2_0` 263/263, 83/83 |
-| Acceptance: Bonsai + DSpark + mmproj | Pass at `1d2b2c9bb` (exact owner files from `<folder with the model files>`, `--parallel 1` without a unified KV cache, Turbo4/Turbo3 target KV, Q8_0 draft KV, 32768 target context, draft window 4096): "What is 19 + 23" -> `42`, 61/92 drafts accepted; 11,421-token prompt across the private 4096-position draft window, 853/1,476; image -> "Apollo 11 moon landing", 564/844; retained-image follow-up -> "1969 ... Eagle", 619/824 (prompt cache reused). No CPU offload, so no pinned host buffers |
+| Acceptance: Bonsai + DSpark + mmproj | Pass at `1d2b2c9bb` (the owner's exact model files, `--parallel 1` without a unified KV cache, Turbo4/Turbo3 target KV, Q8_0 draft KV, 32768 target context, draft window 4096): "What is 19 + 23" -> `42`, 61/92 drafts accepted; 11,421-token prompt across the private 4096-position draft window, 853/1,476; image -> "Apollo 11 moon landing", 564/844; retained-image follow-up -> "1969 ... Eagle", 619/824 (prompt cache reused). No CPU offload, so no pinned host buffers |
 | Acceptance: Gemma 4 26B-A4B + assistant + mmproj | Pass (`--n-cpu-moe 14`, Turbo4/Turbo2 KV, assistant Turbo3 KV): `42`, 2/2 drafts; image -> "astronauts landing on the moon", 7/16; retained-image follow-up -> "1969 ... Eagle", 58/64. **Run unpinned** (`GGML_CUDA_NO_PINNED=1`; correctness only, its speed is not comparable with pinned runs): the first pinned attempt was stopped by the GPU watchdog's shared-memory rule before host-memory declarations existed |
 | Acceptance: Qwen 3.6 35B-A3B NextN + mmproj | Pass (`--n-cpu-moe 28`, pinned host buffers declared with `gpulock --host-mib 11088`, Turbo4/Turbo3 KV, embedded `draft-mtp`): `42`, 2/2 drafts; image -> "first manned moon landing by Apollo 11 ... Armstrong and Aldrin", 22/34; retained-image follow-up -> "1969 ... Eagle", 58/64 |
 
@@ -242,12 +242,9 @@ must name a real upstream release tag; the fork's own commit count produces a
 when it changes.
 
 On the owner's machine every GPU job runs under the machine-wide lock with a
-declared VRAM reservation, sized close to its measured peak (see
-`<local peak log>`):
-
-```text
-python -m gpulock run --label "<what>" --vram-mib <N> -- <command>
-```
+declared VRAM reservation, sized close to its measured peak. The lock is a local
+tool outside this repository; any wrapper that admits one GPU job at a time and
+enforces the reservation serves the same purpose.
 
 The exact-model acceptance runs omit `--vram-mib`, so they reserve the whole budget and run alone.
 

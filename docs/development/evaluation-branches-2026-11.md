@@ -1,6 +1,6 @@
-# Branches from the evaluation work (2026-11-24)
+# Branches from the 2026-11-24 evaluation work
 
-Written by an AI agent (Claude Opus 5.5) for the owner's the external project project; merged on the owner's decision.
+Written by an AI agent (Claude Opus 5.5); merged on the owner's decision.
 
 ## Merged into `main`
 
@@ -16,8 +16,7 @@ Each as its own merge commit (`--no-ff`), so each can be reverted alone:
 
 `feat/cuda-mmq-iq1m-fd715c8` and `feat/imatrix-collector-fd715c8` carry the same IQ1_M kernel and imatrix
 collector (plus a cherry-pick of upstream #31910, the IQ2 quantization speedup) on `fd715c856`, the source of the
-frozen llama.cpp copy that the external project scores its baselines with (`<frozen llama.cpp build>`, built from
-`962495a4c`). They predate the 2026-11 upstream convergence: do not merge them into `main`; keep them so that build
+frozen llama.cpp build that an external evaluation scores its baselines with (built from `962495a4c`). They predate the 2026-11 upstream convergence: do not merge them into `main`; keep them so that build
 can be reproduced.
 
 ## Upstream

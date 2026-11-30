@@ -140,6 +140,13 @@ changes, require:
   backend layout assumptions. Explain *why* the branch exists and what regression
   a tempting simplification would reintroduce; avoid comments that merely restate
   the next line.
+- This repository is public. Tracked files, commit messages and branch names
+  carry no personal or machine-specific details: no local paths or drive letters,
+  no user or machine names, no network addresses, no driver versions of a
+  particular machine, and no names or internals of private projects. Write
+  `<folder with the model files>` or "a local snapshot" instead. Notes that need
+  such details go under `docs/development/local/` or in a `*.local.md` file; both
+  are ignored by git.
 - Maintain only the single Windows-CUDA CI workflow.
 - Preserve unrelated owner changes in a dirty worktree.
 - Create and publish a backup branch/tag before pushing a major convergence to
