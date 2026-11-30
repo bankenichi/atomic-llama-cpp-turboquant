@@ -465,6 +465,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 llama_build_and_test(test-prism-hadamard-skip.cpp  LABEL "main behavior")
+llama_build_and_test(test-draft-target-positions.cpp  LABEL "main behavior")
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
