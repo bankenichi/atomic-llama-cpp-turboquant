@@ -2320,6 +2320,16 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // Second K/V source in the same softmax (the exact tail of a quantized KV cache).
+    // k_tail: [n_embd_k, n_tail, n_head_kv, ne3] F16, v_tail: [n_embd_v, n_tail, n_head_kv, ne3] F16
+    // The mask must then have at least n_kv + n_tail columns: column i < n_kv is row i of k/v,
+    // column n_kv + j is row j of k_tail/v_tail. Not combinable with ggml_flash_attn_ext_rows.
+    // Backends that do not implement it report the op as unsupported.
+    GGML_API void ggml_flash_attn_ext_add_tail(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_tail,
+            struct ggml_tensor * v_tail);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,

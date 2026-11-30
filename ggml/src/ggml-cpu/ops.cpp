@@ -9027,6 +9027,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * k_tail  = dst->src[6];
+    const ggml_tensor * v_tail  = dst->src[7];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9190,6 +9192,62 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             }
 
             S = S*ms + vs; // scale and increment sum with partial sum
+        }
+
+        // exact tail (ggml_flash_attn_ext_add_tail): the rows of k_tail/v_tail are the mask columns after the n_kv
+        // columns of k/v, continuing the same online softmax. Q is converted to the vec-dot type of F16 and every row
+        // is processed as for an F16 cache, so an all-exact tail reproduces an F16 cache on this path.
+        if (k_tail) {
+            GGML_ASSERT(!kv_rows && ic_start == 0 && ic_end == nek1);
+
+            const ggml_type         vdt_f16    = ggml_get_type_traits_cpu(GGML_TYPE_F16)->vec_dot_type;
+            ggml_from_float_t const q_to_vdt   = ggml_get_type_traits_cpu(vdt_f16)->from_float;
+            ggml_vec_dot_t    const kq_dot_f16 = ggml_get_type_traits_cpu(GGML_TYPE_F16)->vec_dot;
+            GGML_ASSERT(q_to_vdt && kq_dot_f16);
+
+            // the body loop is done with Q_q, so the buffer (DK floats) can take Q for the F16 rows
+            q_to_vdt(pq, Q_q, DK);
+
+            const int64_t n_tail = k_tail->ne[1];
+            for (int64_t it = 0; it < n_tail; ++it) {
+                const float mv = slope*GGML_CPU_FP16_TO_FP32(mp[nek1 + it]);
+                if (mv == -INFINITY) {
+                    continue;
+                }
+
+                float s;
+
+                const char * k_data = (const char *) k_tail->data + (it*k_tail->nb[1] + ik2*k_tail->nb[2] + ik3*k_tail->nb[3]);
+                kq_dot_f16(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+
+                s = s*scale;
+
+                if (logit_softcap != 0.0f) {
+                    s = logit_softcap*tanhf(s);
+                }
+
+                s += mv;
+
+                const float Mold = M;
+
+                float ms = 1.0f;
+                float vs = 1.0f;
+
+                const char * v_data = (const char *) v_tail->data + (it*v_tail->nb[1] + iv2*v_tail->nb[2] + iv3*v_tail->nb[3]);
+
+                if (s > M) {
+                    M = s;
+                    ms = expf(Mold - M);
+
+                    ggml_vec_scale_f32(DV, VKQ32, ms);
+                } else {
+                    vs = expf(s - M);
+                }
+
+                ggml_vec_mad_f16_f32(DV, VKQ32, (const ggml_fp16_t *) v_data, vs);
+
+                S = S*ms + vs;
+            }
         }
 
         // sinks - apply only on the first kv-chunk
@@ -9821,7 +9879,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    // an exact tail (src[6], src[7]) is only handled by the one_chunk loop
+    const bool has_tail = dst->src[6] != nullptr;
+    const bool use_split_kv_path = !use_ref && !kv_rows && !has_tail && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
@@ -9887,7 +9947,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !has_tail &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&

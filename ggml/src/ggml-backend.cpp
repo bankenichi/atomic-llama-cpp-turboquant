@@ -1040,6 +1040,16 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
 
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(device);
+    // FLASH_ATTN_EXT with an exact tail (src[6], src[7], ggml_flash_attn_ext_add_tail) is a fork extension that only
+    // the CPU and CUDA backends implement. A backend that does not know about it would ignore the second source and
+    // attend without the tail, so it is refused here for every other backend and the scheduler runs it on the CPU.
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[6] != nullptr) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+        const char * name = reg ? ggml_backend_reg_name(reg) : "";
+        if (strcmp(name, "CPU") != 0 && strcmp(name, "CUDA") != 0) {
+            return false;
+        }
+    }
     return device->iface.supports_op(device, op);
 }
 

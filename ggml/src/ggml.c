@@ -5626,6 +5626,37 @@ void ggml_flash_attn_ext_add_sinks(
     a->src[4] = sinks;
 }
 
+void ggml_flash_attn_ext_add_tail(
+        struct ggml_tensor * a,
+        struct ggml_tensor * k_tail,
+        struct ggml_tensor * v_tail) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (!k_tail && !v_tail) {
+        a->src[6] = NULL;
+        a->src[7] = NULL;
+        return;
+    }
+
+    const struct ggml_tensor * k    = a->src[1];
+    const struct ggml_tensor * v    = a->src[2];
+    const struct ggml_tensor * mask = a->src[3];
+
+    GGML_ASSERT(k_tail && v_tail);
+    GGML_ASSERT(a->src[5] == NULL && "a tail cannot be combined with kv_rows");
+    GGML_ASSERT(k_tail->type == GGML_TYPE_F16 && v_tail->type == GGML_TYPE_F16);
+    GGML_ASSERT(k_tail->ne[0] == k->ne[0] && v_tail->ne[0] == v->ne[0]);
+    GGML_ASSERT(k_tail->ne[1] == v_tail->ne[1]);
+    GGML_ASSERT(k_tail->ne[2] == k->ne[2] && v_tail->ne[2] == v->ne[2]);
+    GGML_ASSERT(k_tail->ne[3] == k->ne[3] && v_tail->ne[3] == v->ne[3]);
+    GGML_ASSERT(k_tail->nb[0] == ggml_type_size(GGML_TYPE_F16) && v_tail->nb[0] == ggml_type_size(GGML_TYPE_F16));
+    // the tail columns follow the columns of k/v in the same mask row
+    GGML_ASSERT(mask && mask->ne[0] >= k->ne[1] + k_tail->ne[1]);
+
+    a->src[6] = k_tail;
+    a->src[7] = v_tail;
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(

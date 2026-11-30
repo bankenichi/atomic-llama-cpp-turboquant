@@ -469,6 +469,9 @@ llama_build_and_test(test-draft-target-positions.cpp  LABEL "main behavior")
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+# FLASH_ATTN_EXT with an exact KV tail on the CPU (docs/development/kv-exact-tail.md)
+llama_build_and_test(test-fa-tail.cpp LABEL "main backend" LINK ggml)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
