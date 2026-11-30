@@ -351,6 +351,9 @@ private:
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
+    // why the automatic flash attention check turned FA off for an op with an exact KV tail (for the --kv-tail error)
+    std::string fa_tail_off_reason;
+
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);

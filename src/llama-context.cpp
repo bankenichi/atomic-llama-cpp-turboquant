@@ -711,7 +711,12 @@ llama_context::llama_context(
 
         if (cparams.kv_tail > 0) {
             if (!cparams.flash_attn) {
-                throw std::runtime_error("--kv-tail needs flash attention, which is not available here (-fa on to force it)");
+                if (!fa_tail_off_reason.empty()) {
+                    throw std::runtime_error("--kv-tail needs flash attention, which the automatic check turned off: " +
+                            fa_tail_off_reason + " (the CPU and CUDA backends have FlashAttention with an exact tail)");
+                }
+                throw std::runtime_error("--kv-tail needs flash attention, which the automatic check turned off here "
+                        "(the backend of a layer has no FlashAttention for this model; -fa on to force it)");
             }
             // every attention read of the cache in the reserved graphs must have read the tail as well
             std::string err;
@@ -817,6 +822,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                         device_layer ? ggml_backend_dev_name(device_layer) : "none",
                         probe.name,
                         device_fused ? ggml_backend_dev_name(device_fused) : "none");
+                if (probe.op == LLM_FUSED_OP_FLASH_ATTN && node.tensor->src[6] != nullptr) {
+                    fa_tail_off_reason = format("layer %d's FlashAttention with the exact tail (head size %" PRId64 ", V %s) "
+                            "is not available on %s and was assigned to %s", node.il, node.tensor->src[2]->ne[0],
+                            ggml_type_name(node.tensor->src[2]->type),
+                            device_layer ? ggml_backend_dev_name(device_layer) : "none",
+                            device_fused ? ggml_backend_dev_name(device_fused) : "none");
+                }
                 device_mismatch = true;
                 break;
             }
