@@ -581,6 +581,12 @@ llama_context::llama_context(
             if (!cparams.flash_attn) {
                 throw std::runtime_error("--kv-tail needs flash attention (-fa on)");
             }
+            // tensor parallelism splits the KV cache along the head axis (llama_meta_device_get_split_state), the
+            // tail buffers and the tail sources of the FlashAttention op have no split rule
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+                throw std::runtime_error("--kv-tail is not supported with --split-mode tensor (use the layer or row "
+                        "split modes, or no --kv-tail)");
+            }
             llama_kv_cache * kv = memory ? memory->get_kv_tail_cache() : nullptr;
             if (!kv) {
                 throw std::runtime_error("--kv-tail is not supported for this model's cache (sliding-window, DSA, MSA "

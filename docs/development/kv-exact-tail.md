@@ -205,6 +205,10 @@ where `v_trans` is 0) instead of misreading it. Loading:
   another cache, and MLA models (V is a view of K). `--kv-tail` with such a model fails with
   "--kv-tail is not supported for this model's cache".
 - F16/BF16/F32 K and V together (nothing to make exact).
+- `--split-mode tensor`: tensor parallelism splits the KV cache along the head axis, while the tail buffers
+  and the tail sources of the FlashAttention op have no split rule ("--kv-tail is not supported with
+  --split-mode tensor"). The layer and row split modes keep each layer's cache, and so its tail, on one
+  device.
 - Training contexts.
 - `kv_rows` attention (`ggml_flash_attn_ext_rows`, the per-sequence cell lists of a unified cache) is
   switched off when the tail is on; attention then reads the whole unified cache with a dense mask, as

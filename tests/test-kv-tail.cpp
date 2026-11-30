@@ -16,8 +16,9 @@
 //       into a tail context, and a tail state into a context without one
 //   (e) (c) still holds after a rollback inside the tail, a context shift and the removal of a second sequence
 //   (f) the tail size matches the formula of the design note
-// plus: the configurations the first version refuses fail at context creation, and with turbo caches (stored rotated,
-// so not bit-identical) a tail covering the context stays close to an F16 cache.
+// plus: the configurations the first version refuses (no flash attention, F16 K and V, --split-mode tensor) fail at
+// context creation, and with turbo caches (stored rotated, so not bit-identical) a tail covering the context stays
+// close to an F16 cache.
 //
 // --gpu: instead of the above, the same contexts with every layer on the first GPU against the CPU (the backend that the
 // checks above verify): with the tail GPU and CPU must agree about as well as they do without it, and the tail must
@@ -807,6 +808,33 @@ static void run_model(const std::string & dir, const model_case & mc) {
         CHECK(c2 == nullptr, "--kv-tail with an F16 cache was accepted");
         llama_free(c2);
         printf("  refused: no flash attention, F16 K and V\n");
+
+        // --split-mode tensor: the same file loaded over a meta device of the CPU (one device), refused before anything
+        // is split
+        llama_model_params mpt = llama_model_default_params();
+        static ggml_backend_dev_t devs_t[2] = { nullptr, nullptr };
+        devs_t[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        mpt.devices           = devs_t;
+        mpt.split_mode        = LLAMA_SPLIT_MODE_TENSOR;
+        mpt.progress_callback = silent_progress;
+        llama_model * mt = llama_model_load_from_file((dir + "/" + mc.file).c_str(), mpt);
+        CHECK(mt != nullptr, "cannot load %s with --split-mode tensor", mc.file);
+        if (mt) {
+            ctx_opts o3;
+            o3.type_k  = GGML_TYPE_Q8_0;
+            o3.type_v  = GGML_TYPE_Q8_0;
+            o3.kv_tail = 16;
+            llama_context * c3 = make_ctx(mt, o3);
+            CHECK(c3 == nullptr, "--kv-tail with --split-mode tensor was accepted");
+            llama_free(c3);
+            // the same model without the tail still works, so the refusal is the tail's
+            o3.kv_tail = 0;
+            llama_context * c4 = make_ctx(mt, o3);
+            CHECK(c4 != nullptr, "--split-mode tensor without --kv-tail failed as well");
+            llama_free(c4);
+            llama_model_free(mt);
+            printf("  refused: --split-mode tensor\n");
+        }
     }
 
     llama_model_free(model);
