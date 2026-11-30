@@ -289,6 +289,10 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# exact KV tail on the generated llama, qwen35 and qwen4exp models (docs/development/kv-exact-tail.md)
+llama_build_and_test(test-kv-tail.cpp LABEL "main behavior" ARGS --models "${MODEL_DIR}")
+set_tests_properties(test-kv-tail PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # Qwen3.5 files with the merged qkv+gate projection (the converter's output since upstream #32102) against the same model
 # with separate tensors, on a batch of several tokens
 set(QWEN35_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-qwen35")
