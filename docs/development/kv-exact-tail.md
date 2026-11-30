@@ -247,7 +247,18 @@ where `v_trans` is 0) instead of misreading it. Loading:
   old state without it, (e) context shift, sequence removal and a rollback inside the tail keep (c),
   (f) the reported tail size matches the formula (default and explicit reserve), (g) after a rollback
   within the reserve no row inside the window lacks its copy, after a deeper one the cache counts exactly
-  the rows the reference state finds without a copy (and the logits still match the reference).
+  the rows the reference state finds without a copy (and the logits still match the reference),
+  (h) per-sequence streams (`kv_unified` off): (c) per stream, after a cross-stream `seq_cp` and after a
+  state round trip of one stream, (i) a prompt in ubatches gives each query the logits token-by-token
+  decoding gives it, far below what the tail changes (the rule is per query), (j) 600 positions with
+  S = 256 < n_ctx (the slots recycle more than twice) and two sequences far past their windows: (c), no
+  row inside a window without its copy, and every exact row of the first attention layer equal bit for
+  bit to an F16 cache's row of the same position (nothing before that layer attends, so its K and V do not
+  depend on the cache type; this checks the slot contents themselves, which (c)'s reference takes over
+  from the state), (k) on the M-RoPE model, 300 rows at one position exceed the slots: the oldest give up
+  their copies, are counted, and the next tokens match the reference. On the hybrid-idx model every
+  check uses a quantized K as well: the indexer pool takes the K type, and the reference converts the
+  indexer keys to F16, which is exact for the fixture (its indexer selects every cell).
 - `test-kv-tail-k` (`--k-sensitive`, the same models written with larger weights, where K changes the
   attention): an all-exact turbo cache equals F16 up to rounding (the exact K rows are in the rotated
   basis) and (c) separates from an off-by-one window.
