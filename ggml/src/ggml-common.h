@@ -96,6 +96,9 @@ typedef sycl::half2 ggml_half2;
 #define QI1_0 (QK1_0 / 32)
 #define QR1_0 1
 
+// S1_32 (sign factors): one uint32 of 32 signs per block
+#define QI_S1_32 (QK_S1_32 / 32)
+#define QR_S1_32 1
 #define QI_PQ1_0 (QK_PQ1_0 / 32)
 #define QR_PQ1_0 1
 
@@ -192,6 +195,14 @@ typedef struct {
 } block_q1_0;
 static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
 
+// S1_32: pure signs, 32 per uint32 and nothing else (exactly 1 bit per weight). Bit j of qs (bit j%8 of byte
+// j/8) is the sign of element j: 1 means +1, 0 means -1, as in Q1_0. The value of an element is that sign; any
+// scale lives in separate tensors (the binary-factor experts keep per-channel fp16 scales beside the signs).
+#define QK_S1_32 32
+typedef struct {
+    uint32_t qs; // 32 sign bits
+} block_s1_32;
+static_assert(sizeof(block_s1_32) == QK_S1_32 / 8, "wrong s1_32 block size/padding");
 // PQ1_0: Prism-private Q1_0 at group size 64. Same codec as Q1_0 (sign bit per weight, LSB first,
 // one fp16 scale), for weights whose contraction dim is a multiple of 64 but not of 128.
 #define QK_PQ1_0 64

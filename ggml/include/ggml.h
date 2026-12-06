@@ -281,8 +281,12 @@ extern "C" {
         GGML_TYPE_TURBO4_0 = 242, // TurboQuant 4-bit KV cache: WHT + 4-bit PolarQuant
         GGML_TYPE_TQ3_1S   = 243, // TurboQuant 3-bit weight: WHT-rotated Lloyd-Max
         GGML_TYPE_TQ4_1S   = 244, // TurboQuant 4-bit weight: WHT-rotated Lloyd-Max
+        // 245 is written into model files (packed binary-factor experts,
+        // docs/development/packed-factor-experts.md). Before an upstream or
+        // Prism merge, check that neither has claimed an id in 240..245.
+        GGML_TYPE_S1_32    = 245, // binary-factor experts: 32 signs per uint32, bit 1 = +1, no scale (1 bpw)
 
-        GGML_TYPE_COUNT   = 245,
+        GGML_TYPE_COUNT   = 246,
     };
 
     // [TAG_GGML_PREC]

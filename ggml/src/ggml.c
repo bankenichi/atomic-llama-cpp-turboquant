@@ -691,6 +691,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_q1_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q1_0_ref,
     },
+    [GGML_TYPE_S1_32] = {
+        .type_name                = "s1_32",
+        .blck_size                = QK_S1_32,
+        .type_size                = sizeof(block_s1_32),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_s1_32,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_s1_32_ref,
+    },
     [GGML_TYPE_PQ1_0] = {
         .type_name                = "pq1_0",
         .blck_size                = QK_PQ1_0,
@@ -8356,6 +8364,7 @@ size_t ggml_quantize_chunk(
 
     switch (type) {
         case GGML_TYPE_Q1_0:    result = quantize_q1_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_S1_32:   result = quantize_s1_32  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_PQ1_0:   result = quantize_pq1_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q2_0:    result = quantize_q2_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_PQ2_0: result = quantize_pq2_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

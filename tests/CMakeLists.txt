@@ -519,6 +519,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-ptq1_0-element-map.cpp LABEL behavior LINK ggml)
     llama_build_and_test(test-ptq1_0-cuda-dot.cpp LABEL behavior LINK ggml)
     llama_build_and_test(test-pq2-row-shapes.cpp LABEL behavior LINK ggml)
+    # binary-factor experts: the S1_32 sign type
+    llama_build_and_test(test-s1-32.cpp LABEL behavior LINK ggml)
 endif()
 
 # libmtmd
