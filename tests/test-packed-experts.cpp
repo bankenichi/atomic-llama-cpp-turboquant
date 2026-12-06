@@ -313,12 +313,19 @@ static double nmse(const std::vector<float> & ref, const std::vector<float> & go
     return den > 0 ? num/den : num;
 }
 
+// error-level log text since the last clear: a refusal must come with the loader's own message for that defect, not
+// with any load failure (a missing file, an unrelated check)
+static std::string g_errors;
+
 } // namespace
 
 int main() {
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
-        if (level >= GGML_LOG_LEVEL_ERROR) { std::fputs(text, stderr); }
+        if (level >= GGML_LOG_LEVEL_ERROR) {
+            std::fputs(text, stderr);
+            g_errors += text;
+        }
     }, nullptr);
 
     ggml_backend_reg_t cpu_reg = ggml_backend_reg_by_name("CPU");
@@ -375,16 +382,25 @@ int main() {
     check("packed, CPU float path, one token per ubatch, vs dense", e_f32_ub1 <= 1e-9, e_f32_ub1);
     check("packed, CPU Q8_0 path, vs dense (activation quantization)", e_q8 <= 2e-3 && e_q8 > 1e-12, e_q8);
 
-    // the loader's refusals
-    const struct { const char * file; const char * what; } refusals[] = {
-        { "bad_sign_type.gguf", "refuses a sign tensor stored as F16" },
-        { "bad_scale_type.gguf", "refuses a scale stored as BF16" },
-        { "one_bank.gguf",      "refuses a layer with only one factored bank" },
-        { "rank_mismatch.gguf", "refuses a U whose rank differs from V's" },
+    // the loader's refusals, each by the check meant for its defect (the packed file above, without the defect, loads)
+    const struct { const char * file; const char * what; const char * message; } refusals[] = {
+        { "bad_sign_type.gguf",  "refuses a sign tensor stored as F16",
+          "blk.0.ffn_gate_up_exps_v.weight has type f16, expected s1_32" },
+        { "bad_scale_type.gguf", "refuses a scale stored as BF16",
+          "blk.0.ffn_gate_up_exps_v.scale has type bf16, expected f16 or f32" },
+        { "one_bank.gguf",       "refuses a layer with only one factored bank",
+          "layer 1 has binary-factor experts for only one bank" },
+        { "rank_mismatch.gguf",  "refuses a U whose rank differs from V's",
+          "tensor 'blk.0.ffn_gate_up_exps_u.weight' has wrong shape" },
     };
     for (const auto & r : refusals) {
+        g_errors.clear();
         llama_model * m = load(path(r.file), nullptr);
-        check(r.what, m == nullptr, 0.0);
+        const bool by_its_check = g_errors.find(r.message) != std::string::npos;
+        check(r.what, m == nullptr && by_its_check, 0.0);
+        if (m == nullptr && !by_its_check) {
+            std::printf("    refused, but without \"%s\" in the error log\n", r.message);
+        }
         if (m) {
             llama_model_free(m);
         }

@@ -355,6 +355,10 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
     return d/n;
 }
 
+// error-level log text since the last clear: a refusal must come with the loader's own message for that defect, not
+// with any load failure (a missing file, an unrelated check)
+static std::string g_errors;
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s MODEL_DIR (the models of test-llama-archs -o)\n", argv[0]);
@@ -363,7 +367,10 @@ int main(int argc, char ** argv) {
     const fs::path dir = argv[1];
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
-        if (level >= GGML_LOG_LEVEL_ERROR) { std::fputs(text, stderr); }
+        if (level >= GGML_LOG_LEVEL_ERROR) {
+            std::fputs(text, stderr);
+            g_errors += text;
+        }
     }, nullptr);
 
     struct model_case { const char * file; bool moe; int64_t r_gu, r_dn; bool mtp; };
@@ -496,25 +503,28 @@ int main(int argc, char ** argv) {
 
         rw.embd_scale = 1.0f;
 
-        // the loader's refusals
-        const std::pair<defect, const char *> bads[] = {
-            { defect::sign_f16, "sign tensors stored as F16" },
-            { defect::scale_q8, "scales stored as Q8_0" },
-            { defect::one_bank, "one bank only" },
+        // the loader's refusals, each by the check meant for its defect (the packed files above, without it, load)
+        const struct { defect d; const char * what; const char * message; } bads[] = {
+            { defect::sign_f16, "sign tensors stored as F16", "_v.weight has type f16, expected s1_32" },
+            { defect::scale_q8, "scales stored as Q8_0",      "_v.scale has type q8_0, expected f16 or f32" },
+            { defect::one_bank, "one bank only",              "for only one bank" },
         };
         for (const auto & bad : bads) {
             const std::string p_bad = (tmp / "test-factored-model-bad.gguf").string();
-            write_file(rw, first, plans, true, bad.first, p_bad);
+            write_file(rw, first, plans, true, bad.d, p_bad);
             bool loaded = false;
+            g_errors.clear();
             try {
                 logits_of(p_bad, tokens, &loaded, mc.mtp);   // MTP files: the defect is in the MTP block
             } catch (const std::exception &) {
                 loaded = true;   // it loaded and then failed: not a refusal
             }
-            std::printf("%s %s: a file with %s%s is %s\n", loaded ? "FAIL" : "ok  ", mc.file, bad.second,
+            const bool by_its_check = g_errors.find(bad.message) != std::string::npos;
+            const bool ok = !loaded && by_its_check;
+            std::printf("%s %s: a file with %s%s is %s\n", ok ? "ok  " : "FAIL", mc.file, bad.what,
                         mc.mtp ? " in the MTP block" : "",
-                        loaded ? "loaded" : "refused");
-            failures += loaded;
+                        loaded ? "loaded" : by_its_check ? "refused" : "refused, but not by its check");
+            failures += !ok;
         }
     }
     llama_backend_free();
