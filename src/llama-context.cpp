@@ -718,29 +718,40 @@ llama_context::llama_context(
                 throw std::runtime_error("--kv-tail needs flash attention, which the automatic check turned off here "
                         "(the backend of a layer has no FlashAttention for this model; -fa on to force it)");
             }
-            // every attention read of the cache in the reserved graphs must have read the tail as well
-            std::string err;
-            if (!memory->get_kv_tail_cache()->tail_check_reads(err)) {
-                throw std::runtime_error("--kv-tail is not supported for this model's attention: " + err);
-            }
             // a FlashAttention op with a tail that the device holding the cache does not take (for example a head size
             // the CUDA tail passes have no combine kernel for) would be scheduled on the CPU and read the cache across
-            // the bus at every step: refused instead of running that way silently
-            for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
-                if (node.op != LLM_FUSED_OP_FLASH_ATTN || node.tensor->src[6] == nullptr) {
-                    continue;
+            // the bus at every step: refused instead of running that way silently. Whether a backend takes the op can
+            // depend on the number of queries (its kernel choice), so besides the reserved prompt graph the graphs of
+            // a few smaller batches are split (not allocated) and checked: decode, speculative verification widths
+            std::string err = tail_fa_on_cpu();
+            if (err.empty()) {
+                llama_memory_context_ptr mctx = memory->init_full();
+                if (!mctx) {
+                    throw std::runtime_error("failed to initialize memory module");
                 }
-                ggml_backend_t     be  = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
-                ggml_backend_dev_t dev = be ? ggml_backend_get_device(be) : nullptr;
-                const ggml_tensor * k  = node.tensor->src[1];
-                const ggml_tensor * v  = node.tensor->src[2];
-                ggml_backend_buffer_t kbuf = k->view_src ? k->view_src->buffer : k->buffer;
-                if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && kbuf && !ggml_backend_buffer_is_host(kbuf)) {
-                    throw std::runtime_error(format("--kv-tail is not supported for this model on %s: FlashAttention with "
-                            "the exact tail is not available there for layer %d (K %s with head size %" PRId64 ", V %s with head "
-                            "size %" PRId64 ") and would run on the CPU", ggml_backend_buffer_name(kbuf), node.il,
-                            ggml_type_name(k->type), k->ne[0], ggml_type_name(v->type), v->ne[0]));
+                const uint32_t n_ub = std::min(cparams.n_ctx, cparams.n_ubatch);
+                // one sequence and all of them; with a stream per sequence, a graph always spans every stream
+                for (const uint32_t n_seqs : { cparams.kv_unified ? 1u : cparams.n_seq_max, cparams.n_seq_max }) {
+                    for (const uint32_t n_per_seq : { 1u, 2u, 3u, 8u, 16u, 64u }) {
+                        if (!err.empty() || n_per_seq*n_seqs > n_ub) {
+                            continue;
+                        }
+                        if (!graph_reserve(n_per_seq*n_seqs, n_seqs, n_seqs, mctx.get(), true)) {
+                            throw std::runtime_error("failed to reserve a graph for the --kv-tail device check");
+                        }
+                        err = tail_fa_on_cpu();
+                    }
+                    if (n_seqs == cparams.n_seq_max) {
+                        break; // the second entry would repeat the same graphs
+                    }
                 }
+            }
+            if (!err.empty()) {
+                throw std::runtime_error("--kv-tail is not supported for this model on " + err);
+            }
+            // every attention read of the cache in the reserved graphs must have read the tail as well
+            if (!memory->get_kv_tail_cache()->tail_check_reads(err)) {
+                throw std::runtime_error("--kv-tail is not supported for this model's attention: " + err);
             }
         }
     }
@@ -784,6 +795,27 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+}
+
+std::string llama_context::tail_fa_on_cpu() const {
+    for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+        if (node.op != LLM_FUSED_OP_FLASH_ATTN || node.tensor->src[6] == nullptr) {
+            continue;
+        }
+        ggml_backend_t     be  = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+        ggml_backend_dev_t dev = be ? ggml_backend_get_device(be) : nullptr;
+        const ggml_tensor * q  = node.tensor->src[0];
+        const ggml_tensor * k  = node.tensor->src[1];
+        const ggml_tensor * v  = node.tensor->src[2];
+        ggml_backend_buffer_t kbuf = k->view_src ? k->view_src->buffer : k->buffer;
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && kbuf && !ggml_backend_buffer_is_host(kbuf)) {
+            return format("%s: FlashAttention with the exact tail is not available there for layer %d (K %s with head "
+                    "size %" PRId64 ", V %s with head size %" PRId64 ", %" PRId64 " queries per sequence) and would run on "
+                    "the CPU", ggml_backend_buffer_name(kbuf), node.il, ggml_type_name(k->type), k->ne[0],
+                    ggml_type_name(v->type), v->ne[0], q->ne[1]);
+        }
+    }
+    return "";
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {

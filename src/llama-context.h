@@ -354,6 +354,10 @@ private:
     // why the automatic flash attention check turned FA off for an op with an exact KV tail (for the --kv-tail error)
     std::string fa_tail_off_reason;
 
+    // the first FlashAttention op with an exact KV tail in the last reserved graph that the scheduler put on the CPU
+    // while its cache lives in device memory ("<buffer>: <what>"), or an empty string
+    std::string tail_fa_on_cpu() const;
+
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
