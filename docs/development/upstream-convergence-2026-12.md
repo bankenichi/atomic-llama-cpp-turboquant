@@ -224,6 +224,7 @@ speeds are decode tokens/s, the median of three 400-token answers in one server.
 | Minor 5 | Old and new margins of both `test-kv-tail` fixture sets recorded in its header; the tightest is check (a) on the base set, 1.7x below its ceiling (was 5.1x) |
 | Minor 6 | At `61f4196c3` on the RTX 5080: `S1_32` 405/405, gathered 49/49, no-fuse 353/353, FA tail 302/302, mask scan 34/34, sparse 29/29, GDN 132/132, `test-kv-tail --gpu` 6/6, factored/packed/model tests pass, whole suite 26,151/26,151. CPU: CTest 83/83 at `a3b82772c`, `test-backend-ops -b CPU` 30,710/30,710 (`a3b82772c` changes only the server) |
 | Required regressions at `a3b82772c` | Gemma 4 + assistant + mmproj: 2/2, 146/146, 4/4, 100/100; Qwen 3.6 NextN + mmproj: 2/2, 138/162, 4/4, 94/110 (the same as at `baffa141e` and on `main`) |
+| `windows-cuda.yml` | green at `a3c103a23` (dispatched run, the code of `a3b82772c` plus the docs); this line is a docs-only commit after it |
 
 ## Not verified
 
