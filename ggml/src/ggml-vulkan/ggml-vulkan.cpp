@@ -16841,6 +16841,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         return false;
     }
 
+    // S1_32 (binary-factor signs, docs/development/packed-factor-experts.md) has kernels on the CPU and CUDA only.
+    // The type lists below already leave it out except for a same-type copy; refuse every op that reads or writes it
+    // explicitly, so the loader keeps such weights in host memory and the scheduler runs their ops on the CPU
+    if (op->type == GGML_TYPE_S1_32) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->type == GGML_TYPE_S1_32) {
+            return false;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {

@@ -1600,6 +1600,18 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         }
     }
 
+    // S1_32 (binary-factor signs, docs/development/packed-factor-experts.md) has kernels on the CPU and CUDA only, and
+    // the GET_ROWS and mat-mul checks below exclude types by list: refuse every op that reads or writes S1_32, so the
+    // loader keeps such weights in host memory and the scheduler runs their ops on the CPU
+    if (op->type == GGML_TYPE_S1_32) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != NULL && op->src[i]->type == GGML_TYPE_S1_32) {
+            return false;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_SCALE:
             return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);

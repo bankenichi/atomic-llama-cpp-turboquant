@@ -9371,6 +9371,17 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
     ggml_backend_sycl_device_context *sycl_ctx =
         (ggml_backend_sycl_device_context *)dev->context;
     int device = sycl_ctx->device;
+    // S1_32 (binary-factor signs, docs/development/packed-factor-experts.md) has kernels on the CPU and CUDA only, and
+    // some checks below (SET_ROWS) exclude types by list: refuse every op that reads or writes S1_32, so the loader
+    // keeps such weights in host memory and the scheduler runs their ops on the CPU
+    if (op->type == GGML_TYPE_S1_32) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->type == GGML_TYPE_S1_32) {
+            return false;
+        }
+    }
     switch (op->op) {
         case GGML_OP_CONV_TRANSPOSE_1D:
             {
