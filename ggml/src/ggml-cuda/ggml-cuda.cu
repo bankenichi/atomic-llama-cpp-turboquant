@@ -7,6 +7,7 @@
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
+#include "ggml-cuda/mul-gathered.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
 #include "ggml-cuda/argsort.cuh"
@@ -5883,6 +5884,16 @@ static std::map<const ggml_tensor *, ggml_cuda_tail_verify_entry> & ggml_cuda_ta
 
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
+    // binary-factor scales: GET_ROWS (F16 table by expert ids) -> RESHAPE -> MUL in one kernel (bit-identical),
+    // at the GET_ROWS when only views lie between it and the MUL (mul-gathered.cuh). Called before the fusion switch so
+    // that the per-graph count of fused and unfused scale gathers is kept with fusion off too.
+    if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS) {
+        const int r = ggml_cuda_try_fuse_mul_gathered(*cuda_ctx, cgraph, i, !ggml_cuda_fusion_disabled());
+        if (r != 0) {
+            return r;
+        }
+    }
+
     if (ggml_cuda_fusion_disabled()) {
         return 0;
     }
@@ -7869,7 +7880,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
+    ggml_cuda_mul_gathered_graph_begin();
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_mul_gathered_graph_end();
 
     return GGML_STATUS_SUCCESS;
 }
@@ -9323,6 +9336,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    // counts of the fused S1_32 scale gathers (mul-gathered.cuh), for tests
+    if (strcmp(name, "ggml_backend_cuda_mul_gathered_stats") == 0) {
+        return (void *)ggml_backend_cuda_mul_gathered_stats;
+    }
+    if (strcmp(name, "ggml_backend_cuda_mul_gathered_reset") == 0) {
+        return (void *)ggml_backend_cuda_mul_gathered_reset;
     }
     return nullptr;
 }
