@@ -1180,6 +1180,54 @@ static int ggml_cuda_fattn_tail_max_blocks(const int device, const ggml_tensor *
     return (int) std::min<int64_t>(std::min<int64_t>(by_mem, by_kv), 1024);
 }
 
+static int64_t ggml_cuda_fattn_tail_next_pow2(const int64_t x) {
+    int64_t p = 1;
+    while (p < x) {
+        p *= 2;
+    }
+    return p;
+}
+
+// float2 entries of stream-k scratch an MMA pass with partial results may need (launch_fattn, stream_k && parts):
+// ntiles_dst*P blocks of ncols*(2 + DV/2) each. P = 2 has to fit for every column choice of the MMA kernel (ncols2 up
+// to 8 and to the GQA ratio's next power of 2, ncols1 = ncols/ncols2 for ncols 8..64); more blocks per tile, up to
+// filling the GPU at the configuration's occupancy for the columns the kernel takes for this many queries, only make
+// the pass faster (launch_fattn stays within what is reserved)
+static size_t ggml_cuda_fattn_tail_fixup_size(const int device, const ggml_tensor * op) {
+    const ggml_tensor * Q = op->src[0];
+    const ggml_tensor * K = op->src[1];
+    const ggml_tensor * V = op->src[2];
+
+    const int cc  = ggml_cuda_info().devices[device].cc;
+    const int nsm = ggml_cuda_info().devices[device].nsm;
+
+    const int     DKQ  = (int) Q->ne[0];
+    const int     DV   = (int) V->ne[0];
+    const int64_t gqa  = Q->ne[2]/K->ne[2];
+    const int64_t ne01 = Q->ne[1];
+
+    size_t cols_two  = 0; // two blocks per tile
+    size_t cols_fill = 0; // the GPU filled
+    for (int64_t ncols2 = 1; ncols2 <= 8 && ncols2 <= ggml_cuda_fattn_tail_next_pow2(gqa); ncols2 *= 2) {
+        for (int64_t ncols = 8; ncols <= 64; ncols *= 2) {
+            const int64_t ncols1 = ncols/ncols2;
+            if (ncols1 < 1) {
+                continue;
+            }
+            const fattn_mma_config cfg = ggml_cuda_fattn_mma_get_config(DKQ, DV, (int) ncols, cc);
+            if (cfg.nbatch_fa == 0) {
+                continue;
+            }
+            const int64_t ntiles_dst = (ne01 + ncols1 - 1)/ncols1 * ((gqa + ncols2 - 1)/ncols2) * K->ne[2] * Q->ne[3];
+            cols_two = std::max<size_t>(cols_two, size_t(2*ntiles_dst*ncols));
+            if (ncols1 <= std::max<int64_t>(16/ncols2, ggml_cuda_fattn_tail_next_pow2(ne01))) {
+                cols_fill = std::max<size_t>(cols_fill, size_t(nsm)*cfg.occupancy*ncols);
+            }
+        }
+    }
+    return std::max(cols_two, cols_fill) * size_t(2 + DV/2);
+}
+
 // where the passes leave their partial results, as byte offsets from dst->data
 struct ggml_cuda_fattn_tail_layout {
     int    blocks_a; // entries per row of the body pass
@@ -1189,7 +1237,9 @@ struct ggml_cuda_fattn_tail_layout {
     size_t meta_a;
     size_t parts_b;
     size_t meta_b;
-    size_t end;      // total allocation of dst
+    size_t fixup;      // stream-k scratch of the MMA passes (shared: the passes run one after the other)
+    size_t fixup_size; // in float2
+    size_t end;        // total allocation of dst
 };
 
 static ggml_cuda_fattn_tail_layout ggml_cuda_fattn_tail_get_layout(const int device, const ggml_tensor * dst) {
@@ -1201,10 +1251,13 @@ static ggml_cuda_fattn_tail_layout ggml_cuda_fattn_tail_get_layout(const int dev
     const size_t nrows = ggml_nrows(dst);
     const size_t DV    = dst->src[2]->ne[0];
 
+    const bool mma_a = ggml_cuda_get_best_fattn_kernel(device, &body) == BEST_FATTN_KERNEL_MMA_F16;
+    const bool mma_b = ggml_cuda_get_best_fattn_kernel(device, &tail) == BEST_FATTN_KERNEL_MMA_F16;
+
     ggml_cuda_fattn_tail_layout l = {};
     l.blocks_a = ggml_cuda_fattn_tail_max_blocks(device, &body);
     l.blocks_b = ggml_cuda_fattn_tail_max_blocks(device, &tail);
-    l.a_in_dst = ggml_cuda_get_best_fattn_kernel(device, &body) == BEST_FATTN_KERNEL_MMA_F16;
+    l.a_in_dst = mma_a;
 
     // first what the passes' kernels keep behind dst themselves (F16 copies of K/V where a kernel needs them); the
     // passes run one after the other and share that space
@@ -1219,6 +1272,9 @@ static ggml_cuda_fattn_tail_layout ggml_cuda_fattn_tail_get_layout(const int dev
     l.meta_a  = take(nrows*l.blocks_a*sizeof(float2));
     l.parts_b = take(nrows*l.blocks_b*DV*sizeof(float));
     l.meta_b  = take(nrows*l.blocks_b*sizeof(float2));
+    l.fixup_size = std::max(mma_a ? ggml_cuda_fattn_tail_fixup_size(device, &body) : 0,
+                            mma_b ? ggml_cuda_fattn_tail_fixup_size(device, &tail) : 0);
+    l.fixup   = take(l.fixup_size*sizeof(float2));
     l.end     = off;
     return l;
 }
@@ -1249,8 +1305,9 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
     const ggml_cuda_fattn_tail_layout l = ggml_cuda_fattn_tail_get_layout(device, dst);
 
     char * base = (char *) dst->data;
-    ggml_cuda_fattn_parts req_a = { l.a_in_dst ? (float *) base : (float *) (base + l.parts_a), (float2 *) (base + l.meta_a), l.blocks_a, 0 };
-    ggml_cuda_fattn_parts req_b = { (float *) (base + l.parts_b), (float2 *) (base + l.meta_b), l.blocks_b, 0 };
+    float2 * fixup = l.fixup_size > 0 ? (float2 *) (base + l.fixup) : nullptr;
+    ggml_cuda_fattn_parts req_a = { l.a_in_dst ? (float *) base : (float *) (base + l.parts_a), (float2 *) (base + l.meta_a), l.blocks_a, 0, fixup, l.fixup_size };
+    ggml_cuda_fattn_parts req_b = { (float *) (base + l.parts_b), (float2 *) (base + l.meta_b), l.blocks_b, 0, fixup, l.fixup_size };
 
     ggml_tensor mask_body;
     ggml_tensor mask_tail;

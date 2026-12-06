@@ -58,13 +58,16 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
 // reports the number of blocks per row it left (used_blocks <= max_blocks):
 // - parallel-blocks kernels (vector, tile): one entry per parallel block, also with a single block;
 // - stream-k kernels (MMA): at least two CUDA blocks per output tile, so that every block leaves a partial result,
-//   merged per tile by flash_attn_stream_k_fixup_uniform<..., true> into one entry per row (used_blocks = 1).
+//   merged per tile by flash_attn_stream_k_fixup_uniform<..., true> into one entry per row (used_blocks = 1). The
+//   blocks' own scratch (fixup, fixup_size float2) is reserved behind dst as well and bounds the blocks per tile.
 // Host-side, one request per thread at a time.
 struct ggml_cuda_fattn_parts {
     float  * parts;
     float2 * meta;
     int      max_blocks;
     int      used_blocks;
+    float2 * fixup;
+    size_t   fixup_size;
 };
 extern thread_local ggml_cuda_fattn_parts * ggml_cuda_fattn_parts_request;
 
@@ -1614,19 +1617,36 @@ void launch_fattn(
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
+    float2 * parts_fixup = nullptr; // stream-k scratch of a pass with partial results
     if (stream_k && parts) {
         // every CUDA block leaves a partial result only if no block covers a whole output tile: P >= 2 blocks per
         // tile (the tail's KV lengths are multiples of FATTN_KQ_STRIDE, nbatch_fa <= 128 for the head sizes it takes)
         GGML_ASSERT(ntiles_KV >= 2);
         GGML_ASSERT(parts->max_blocks >= 1);
         const int max_blocks = max_blocks_per_sm*nsm;
-        const int P = std::max(2, std::min(ntiles_KV, max_blocks / std::max(1, ntiles_dst)));
+        int P = std::max(2, std::min(ntiles_KV, max_blocks / std::max(1, ntiles_dst)));
+
+        // the scratch of one block per tile, in float2
+        const size_t fixup_per_P = size_t(ntiles_dst) * ncols * (2 + DV/2);
+        if (parts->fixup != nullptr && parts->fixup_size >= 2*fixup_per_P) {
+            // reserved behind dst (ggml_cuda_flash_attn_ext_get_alloc_size): it bounds the blocks per tile
+            P = (int) std::min<size_t>(P, parts->fixup_size / fixup_per_P);
+            parts_fixup = parts->fixup;
+        } else {
+            // not expected (the reservation covers every column choice of the MMA kernel); from the pool as before
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                GGML_LOG_WARN("%s: FlashAttention tail pass: stream-k scratch of %zu float2 not reserved (%zu), taken "
+                        "from the pool\n", __func__, size_t(P)*fixup_per_P, parts->fixup_size);
+            }
+            parts_fixup = dst_tmp_meta.alloc(size_t(P)*fixup_per_P);
+        }
 
         blocks_num.x = ntiles_dst*P;
         blocks_num.y = 1;
         blocks_num.z = 1;
 
-        dst_tmp_meta.alloc(size_t(blocks_num.x) * ncols * (2 + DV/2));
         parts->used_blocks = 1;
     } else if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
@@ -1751,7 +1771,7 @@ void launch_fattn(
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         parts ? parts->parts : !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data,
-        parts && !stream_k ? parts->meta : dst_tmp_meta.ptr,
+        parts ? (stream_k ? parts_fixup : parts->meta) : dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
@@ -1775,7 +1795,7 @@ void launch_fattn(
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, true>, launch_params,
-            parts->parts, dst_tmp_meta.ptr, parts->meta,
+            parts->parts, parts_fixup, parts->meta,
              Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
              gqa_ratio, bpt, fd0, fd1, fd2);
     } else if (stream_k) {
