@@ -9929,12 +9929,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             // pending tokens (src[6..9], ggml_gated_delta_net_ext); those ops run on the CPU. Every delta-net layer of a
             // speculative-decoding context (MTP, DSpark) carries the replay, so say once why that decode is slow
             if (ggml_gated_delta_net_has_replay(op)) {
-                static bool logged_replay = false;
-                if (!logged_replay) {
-                    logged_replay = true;
-                    GGML_LOG_WARN("%s: SYCL has no gated delta net replay kernel (speculative decoding on a delta-net "
-                                  "model): those ops run on the CPU\n", __func__);
-                }
+                // supports_op can be called from several threads: one line, from whichever thread gets here first
+                static std::once_flag logged_replay;
+                std::call_once(logged_replay, [] {
+                    GGML_LOG_WARN("ggml_sycl: no gated delta net replay kernel (speculative decoding on a delta-net "
+                                  "model): those ops run on the CPU\n");
+                });
                 return false;
             }
             return !ggml_gated_delta_net_is_rows(op) && !ggml_gated_delta_net_has_raw_gates(op);

@@ -59,11 +59,14 @@
 // test-llama-archs makes about ten times more KV-sensitive models from the same seed and stdev, so the fixtures in
 // tests/CMakeLists.txt changed. A fixture change that moves these much should be a decision, not a side effect.
 //   base set, now -d 0.03 -s 22: (a) the all-exact turbo3 tail differs from F16 by 5.8e-5 / 5.6e-5 / 8.7e-6, that is
-//     1.7x / 1.8x / 11.5x below the 1e-4 ceiling, and the plain turbo3 cache is 810x / 702x / 494x further (rule
-//     100x); the separations of (c), (e) and (h) are at least 78x / 68x / 65x (rule 5x).
+//     3.4x / 3.6x / 23x below the 2e-4 ceiling, and the plain turbo3 cache is 810x / 702x / 494x further (rule
+//     100x); the separations of (c), (e) and (h) are at least 78x / 68x / 65x, so 13x or more above their 5x rule.
+//     The (a) ceiling was 1e-4 until the convergence follow-ups (1.7x / 1.8x / 11.5x below it, thin for other CPUs and
+//     their dot product order); 2e-4 is still at least 12x below what a plain turbo cache moves the logits on these
+//     models (turbo4 on qwen4exp: 2.5e-3), and the relative rule (100x) is unchanged.
 //     Before (default stdev 0.1, -s 22, the old generator): 1.4e-5 / 2.0e-5 / 1.3e-6 (7.2x / 5.1x / 80x below the
-//     ceiling), 1043x / 563x / 523x, separations at least 83x / 85x / 47x. The old stdev with the new generator misses
-//     the 1e-4 ceiling of (a) on every seed.
+//     1e-4 ceiling of then), 1043x / 563x / 523x, separations at least 83x / 85x / 47x. The old stdev with the new
+//     generator misses the 1e-4 ceiling of (a) on every seed.
 //   --k-sensitive set, now -d 0.12 -s 1: (a) plain/tail 529x / 576x / 527x (rule 100x), (c) separation 60x / 158x /
 //     102x (rule 5x). Before (-d 0.4 -s 1, the old generator): 681x / 567x / 827x and 14x / 20x / 18x; -d 0.4 with the
 //     new generator fails the (c) separation on four seeds of six.
@@ -1218,7 +1221,9 @@ static void run_model(const std::string & dir, const model_case & mc) {
                         "pick another one there: the weights a seed gives depend on the C++ standard library "
                         "(std::normal_distribution), so a seed that passes with one library can fail with another",
                         d_turbo);
-                CHECK((g_k_sensitive || d_tail <= 1e-4) && d_tail*100 <= d_turbo,
+                // the absolute ceiling: about 3.5x above the fixture's largest measured value (5.8e-5, see the header),
+                // for other CPUs and their dot product order; the relative rule carries the check
+                CHECK((g_k_sensitive || d_tail <= 2e-4) && d_tail*100 <= d_turbo,
                         "(a) an all-exact %s cache is not close to the F16 cache", ggml_type_name(t));
             }
             llama_free(c_f16);

@@ -3450,9 +3450,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     GGML_ASSERT((k_tail == nullptr) == (v_tail == nullptr));
     if (k_tail && bias) {
-        // the bias indices cover the cache columns only, the tail columns have none (ggml_flash_attn_ext_add_tail
-        // asserts it). No architecture passes both today (only the iswa path has a bias, and it has no tail); a
-        // throw here is reached by the graph reserve of llama_context and becomes a start-up refusal, not an abort
+        // the plain KV path passes the model's kq_b here (T5's decoder self-attention has one): a bias without indices
+        // turns flash attention off, which the tail needs, and indexed bias covers the cache columns only, the tail
+        // columns have none (ggml_flash_attn_ext_add_tail asserts it). A throw here is reached by the graph reserve of
+        // llama_context and becomes a start-up refusal, not an abort
         throw std::runtime_error("--kv-tail is not supported for a model whose attention has a bias");
     }
     if (k_tail) {
