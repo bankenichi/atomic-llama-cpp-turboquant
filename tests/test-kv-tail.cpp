@@ -827,7 +827,7 @@ static void gpu_compare_exact(const char * what, const gpu_run & all, const gpu_
     const double q = max_rel_diff(plain.logits, f16.logits);
     printf("  %-40s on the GPU, against its F16 cache: tail over the whole context %.2e, plain cache %.2e (%.0fx)%s\n",
             what, e, q, e > 0 ? q/e : INFINITY, g_k_sensitive ? "" : ", not checked with these weights");
-    CHECK(!g_k_sensitive || e*4 <= q, "--gpu: %s: on the GPU a tail over the whole context is %.3e from the F16 cache, "
+    CHECK(!g_k_sensitive || (q > 0 && e*4 <= q), "--gpu: %s: on the GPU a tail over the whole context is %.3e from the F16 cache, "
             "not much closer than the plain quantized cache (%.3e): the exact rows are not read", what, e, q);
 }
 
@@ -1201,7 +1201,10 @@ static void run_model(const std::string & dir, const model_case & mc) {
                 CHECK(g_k_sensitive || t != GGML_TYPE_TURBO3_0 || d_turbo >= 1e-4,
                         "(a) a turbo3 cache moves this model's logits by only %.3e: the KV cache hardly matters to them "
                         "with these weights, so the checks below cannot resolve the tail; generate the models with the "
-                        "fixed seed of tests/CMakeLists.txt (kv-tail-base-models)", d_turbo);
+                        "fixed seed of tests/CMakeLists.txt (kv-tail-base-models), and if that seed already is in use, "
+                        "pick another one there: the weights a seed gives depend on the C++ standard library "
+                        "(std::normal_distribution), so a seed that passes with one library can fail with another",
+                        d_turbo);
                 CHECK((g_k_sensitive || d_tail <= 1e-4) && d_tail*100 <= d_turbo,
                         "(a) an all-exact %s cache is not close to the F16 cache", ggml_type_name(t));
             }
