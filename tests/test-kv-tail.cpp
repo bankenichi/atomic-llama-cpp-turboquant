@@ -42,10 +42,12 @@
 // --gpu: instead of the above, the same contexts with every layer (or half of them) on the first GPU against the CPU
 // (the backend that the checks above verify), with and without the tail: a short script (prompt batches, single
 // tokens, batches of 2, 3 and 8, a rollback, a state round trip) and a long one (5135 positions, tail 1024, ubatches
-// of 1024). With the tail GPU and CPU must agree about as well as they do without it, the GPU must be closer to the CPU
-// with the tail than to a result without it wherever the tail's effect stands out of the device's noise floor, the
-// state round trip must hold on the GPU, and no batch may grow the compute buffers reserved at start-up. Plus the
-// start-up refusals that need a device without the tail op (a head size the CUDA tail does not take).
+// of 1024). With the tail GPU and CPU must agree about as well as they do without it; on the GPU alone, a tail covering
+// the whole context must be much closer to an F16 cache than the plain quantized cache is (the device's own noise
+// cancels, so this holds for every type pair on every architecture); the state round trip must hold on the GPU; no
+// batch may grow the compute buffers reserved at start-up, and the tail passes must never fall back to the memory pool
+// for their stream-k scratch. Plus the start-up refusals that need a device without the tail op (a head size the CUDA
+// tail does not take).
 //
 // --k-sensitive: for models generated with larger weights (the fixture's 0.1 standard deviation gives nearly uniform
 // attention, where K hardly changes the logits): (a), the turbo check (the exact K rows must be in the rotated basis
@@ -722,12 +724,17 @@ static void check_against_reference(llama_context * ctx_tail, llama_context * ct
 // --gpu: the tail contexts with the layers on the GPU against the same on the CPU (the backend that the checks above
 // verify), with and without the tail. GPU and CPU differ by a noise floor of their own (on a Blackwell consumer GPU,
 // sm_120, about 8e-4 relative: the F16 arithmetic of its MMA kernels and matrix products; on a Pascal GPU 1e-7 to
-// 4e-5 with the fixture's weights), the same with and without the tail. Per type pair, with x = GPU against CPU with the tail, y = the same without it, w = GPU without the
-// tail against CPU with it (what a GPU that ignored the tail would show):
-//   - x <= 2y + 1e-5: the tail path agrees across the backends as well as the plain cache does;
-//   - when the tail's effect is resolvable above that floor (w > 4 max(x, y)): x <= y + (w - y)/2, i.e. the GPU result
-//     lies closer to the CPU result with the tail than to a result without it. Below the floor (q8_0, whose rows are
-//     nearly exact anyway) it is reported, not checked; the per-op agreement is pinned by the test-backend-ops cases.
+// 4e-5 with the fixture's weights), the same with and without the tail. Per type pair:
+//   - across the backends, with x = GPU against CPU with the tail and y = the same without it: x <= 2y + 1e-5, the
+//     tail path agrees across the backends as well as the plain cache does. A GPU that ignored the tail would differ
+//     from the CPU by the tail's effect as well, which on sm_120 is often below that floor (q8_0, whose rows are nearly
+//     exact anyway, and the QSA model with the fixture's weights), so this alone cannot show that the GPU reads the
+//     tail; it is printed together with w = GPU without the tail against CPU with it, for reference.
+//   - on the GPU alone, where the device's own noise cancels: with e = a tail covering the whole context against an
+//     F16 cache and q = the plain quantized cache against the same F16 cache, all three on the GPU over the same
+//     script, e*4 <= q: every row read exact must bring the result much closer to the F16 cache than the quantized
+//     rows leave it. A GPU that ignored the tail (or read the quantized rows where the tail holds exact ones) gives
+//     e = q. This is checked for every type pair, in the short script and in the long run (5135 positions).
 
 // the sum of the compute buffers of a context (llama_get_memory_breakdown)
 static size_t compute_bytes(const llama_context * ctx) {
@@ -792,25 +799,30 @@ static bool gpu_script_long(llama_context * ctx, const std::vector<llama_token> 
     return ok;
 }
 
-// the criteria above for one type pair; a = CPU with the tail, b = GPU with it, c = GPU without, d = CPU without
+// the first criterion above for one type pair; a = CPU with the tail, b = GPU with it, c = GPU without, d = CPU without
 static void gpu_compare(const char * what, const gpu_run & a, const gpu_run & b, const gpu_run & c, const gpu_run & d) {
     const double x = max_rel_diff(b.logits, a.logits);
     const double y = max_rel_diff(c.logits, d.logits);
     const double w = max_rel_diff(c.logits, a.logits);
     const double z = max_rel_diff(b.logits, c.logits);
-    const bool resolvable = w > 4*std::max(x, y);
     printf("  %-40s GPU vs CPU %.2e (without the tail %.2e), GPU without vs CPU with the tail %.2e, tail effect on the "
-            "GPU %.2e: %s\n", what, x, y, w, z,
-            resolvable ? "resolvable" : "tail effect below the device noise floor, not checked");
+            "GPU %.2e\n", what, x, y, w, z);
     CHECK(x <= 2*y + 1e-5, "--gpu: %s: with the tail GPU and CPU differ by %.3e, without it by %.3e", what, x, y);
-    if (resolvable) {
-        CHECK(x <= y + 0.5*(w - y), "--gpu: %s: the GPU result (%.3e from the CPU) is not closer to the CPU with the "
-                "tail than a result without the tail (%.3e)", what, x, w);
-    }
     // a context's compute buffers must not grow after its reservation (every batch of 1 to 8 tokens and the
     // prompt batches fit what was reserved; docs/development/kv-exact-tail.md, memory)
     CHECK(b.compute == b.compute_pre, "--gpu: %s: the GPU compute buffers grew from %zu to %zu bytes after the "
             "reservation", what, b.compute_pre, b.compute);
+}
+
+// the second criterion, on the GPU alone: all = a tail covering the context, plain = the quantized cache without a tail,
+// f16 = an F16 cache, all three on the GPU over the same script
+static void gpu_compare_exact(const char * what, const gpu_run & all, const gpu_run & plain, const gpu_run & f16) {
+    const double e = max_rel_diff(all.logits, f16.logits);
+    const double q = max_rel_diff(plain.logits, f16.logits);
+    printf("  %-40s on the GPU, against its F16 cache: tail over the whole context %.2e, plain cache %.2e (%.0fx)\n",
+            what, e, q, e > 0 ? q/e : INFINITY);
+    CHECK(e*4 <= q, "--gpu: %s: on the GPU a tail over the whole context is %.3e from the F16 cache, not much closer "
+            "than the plain quantized cache (%.3e): the exact rows are not read", what, e, q);
 }
 
 static llama_model * load_model(const std::string & path, ggml_backend_dev_t dev, int32_t n_gpu_layers) {
@@ -858,6 +870,25 @@ static void run_model_gpu(const std::string & dir, const model_case & mc) {
         { GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_0 },
         { GGML_TYPE_Q8_0,     GGML_TYPE_TURBO2_0 },
     };
+
+    // the F16 caches on the GPU, for the second criterion: the short script and the long run
+    gpu_run f16_short;
+    gpu_run f16_long;
+    bool f16_ok = true;
+    {
+        ctx_opts o;
+        llama_context * c = make_ctx(m_gpu, o);
+        f16_ok = c != nullptr && gpu_script(c, toks, alt, mc.can_shift, f16_short);
+        llama_free(c);
+        o.n_ctx    = 6144;
+        o.n_batch  = 1024;
+        o.n_ubatch = 1024;
+        c = f16_ok ? make_ctx(m_gpu, o) : nullptr;
+        f16_ok = c != nullptr && gpu_script_long(c, toks_long, f16_long);
+        llama_free(c);
+        CHECK(f16_ok, "--gpu: the F16 cache on the GPU: context creation or decode failed");
+    }
+
     for (const auto & [tk, tv] : types) {
         const bool more = tk == GGML_TYPE_Q4_0 || tk == GGML_TYPE_TURBO4_0; // the long run and the layer split
 
@@ -888,6 +919,19 @@ static void run_model_gpu(const std::string & dir, const model_case & mc) {
                 gpu_compare(what, r[0], r[1], r[2], r[3]);
                 printf("  %-40s state round trip: GPU %.2e, CPU %.2e\n", "", r[1].rt, r[0].rt);
                 CHECK(r[1].rt <= 1e-4, "--gpu: %s: the GPU state round trip changed the logits by %.3e", what, r[1].rt);
+            }
+
+            // the tail over the whole context on the GPU against its F16 cache and its plain quantized cache (r[2])
+            ctx_opts o_all = o;
+            o_all.kv_tail = (int32_t) o.n_ctx;
+            o_all.kv_head = 0;
+            gpu_run r_all;
+            llama_context * c = ok && f16_ok ? make_ctx(m_gpu, o_all) : nullptr;
+            const bool ok_all = c != nullptr && gpu_script(c, toks, alt, mc.can_shift, r_all);
+            llama_free(c);
+            CHECK(!(ok && f16_ok) || ok_all, "--gpu: %s: the tail over the whole context failed", what);
+            if (ok_all) {
+                gpu_compare_exact(what, r_all, r[2], f16_short);
             }
         }
 
@@ -937,6 +981,18 @@ static void run_model_gpu(const std::string & dir, const model_case & mc) {
             CHECK(ok, "--gpu: %s: context creation or decode failed", what);
             if (ok) {
                 gpu_compare(what, r[0], r[1], r[2], r[3]);
+            }
+
+            ctx_opts ol_all = ol;
+            ol_all.kv_tail = (int32_t) ol.n_ctx;
+            ol_all.kv_head = 0;
+            gpu_run r_all;
+            llama_context * c = ok && f16_ok ? make_ctx(m_gpu, ol_all) : nullptr;
+            const bool ok_all = c != nullptr && gpu_script_long(c, toks_long, r_all);
+            llama_free(c);
+            CHECK(!(ok && f16_ok) || ok_all, "--gpu: %s: the tail over the whole context failed", what);
+            if (ok_all) {
+                gpu_compare_exact(what, r_all, r[2], f16_long);
             }
         }
     }
@@ -1751,6 +1807,9 @@ int main(int argc, char ** argv) {
     }
     if (gpu) {
         run_refusals_gpu(dir);
+        // the tail passes' stream-k scratch is reserved behind dst; the pool fallback logs once per process
+        printf("stream-k scratch of the tail passes taken from the pool: %s\n", g_warn_scratch == 0 ? "never" : "YES");
+        CHECK(g_warn_scratch == 0, "--gpu: a tail pass took its stream-k scratch from the pool (under-reserved)");
     }
 
     llama_backend_free();
