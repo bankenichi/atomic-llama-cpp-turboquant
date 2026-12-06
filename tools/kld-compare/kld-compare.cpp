@@ -161,7 +161,10 @@ static pos_result compare_position(const float * a, const float * b, int n_vocab
         const double lb = b[v] - lse_b;
         kl += std::exp(la)*(la - lb);
     }
-    return { (float) std::max(kl, 0.0), top_a == top_b, lse_a - a[next], lse_b - b[next] };
+    // a NaN or infinite logit in either model gives an infinite KLD, not a NaN: std::max(NaN, 0.0) would keep the NaN
+    // and the sorts in summarize() need an ordering (as compare_captured does for the NMSE)
+    const float kld = std::isfinite(kl) ? (float) std::max(kl, 0.0) : INFINITY;
+    return { kld, top_a == top_b, lse_a - a[next], lse_b - b[next] };
 }
 
 // decodes the first n_eval tokens; logits for positions 0 .. n_cmp-1
