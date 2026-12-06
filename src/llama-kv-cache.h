@@ -485,6 +485,7 @@ private:
 
     uint32_t tail_missed_ubatch = 0; // see tail_missed_last()
     uint64_t tail_missed_total  = 0;
+    uint64_t tail_missed_warned = 0; // tail_missed_total at the last warning (the next one once it has doubled)
 
     // rows inside a window may lack their exact copy: set by the operations that can cause it (seq_rm, seq_cp, seq_add,
     // seq_div, a state read, evictions in tail_assign), cleared when tail_assign counts none. While it is clear, every

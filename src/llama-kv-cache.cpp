@@ -2898,7 +2898,8 @@ void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & u
 
     // rows inside the window of a query of this ubatch that have no exact copy: after a rollback deeper than the
     // reserve, an older state without copies, or evictions as above. They are read quantized (the mask finds no
-    // slot); counted per ubatch, summed, and logged: a warning when such rows appear or grow in number, debug output
+    // slot); counted per ubatch, summed, and logged: a warning when such rows appear or grow in number (at most each
+    // time the running total has doubled, so routine deep rollbacks in a server do not log every time), debug output
     // while the same rows age out of the window. Counted only while an operation that can cause them happened since
     // the last count of zero (tail_may_miss).
     uint32_t n_missed = 0;
@@ -2934,10 +2935,12 @@ void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & u
     const uint32_t n_missed_prev = tail_missed_ubatch;
     tail_missed_ubatch = n_missed;
     tail_missed_total += n_missed;
-    if (n_missed > n_missed_prev) {
+    if (n_missed > n_missed_prev && tail_missed_total >= 2*tail_missed_warned) {
         LLAMA_LOG_WARN("%s: kv tail: %u rows inside the window have no exact copy and are read quantized until they "
                 "leave it (a rollback deeper than the reserve of %u positions, a state saved without the tail, or rows "
-                "sharing positions); %llu so far\n", __func__, n_missed, tail_r, (unsigned long long) tail_missed_total);
+                "sharing positions); %llu so far (logged again once that total has doubled)\n", __func__, n_missed,
+                tail_r, (unsigned long long) tail_missed_total);
+        tail_missed_warned = tail_missed_total;
     } else if (n_missed > 0) {
         LLAMA_LOG_DEBUG("%s: kv tail: %u rows inside the window have no exact copy\n", __func__, n_missed);
     }
