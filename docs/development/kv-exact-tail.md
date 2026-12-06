@@ -291,15 +291,16 @@ the restored rows, so they form one run in a fresh cache.
   8), sinks and softcap on the MMA passes, tails of 256 to 4096 rows, head size 64 on the MMA passes
   (with 256-row passes of exactly two 128-row KV blocks), GQA 3, 5 and 6, and two streams with 8 and 64
   queries.
-- `test-kv-tail` (synthetic llama, qwen35 hybrid and qwen4exp hybrid-idx models from the
-  `generate-models` fixture): (a) N >= n_ctx equals an F16 cache, (b) N = 0 equals the plain quantized
+- `test-kv-tail` (synthetic llama, qwen35 hybrid and qwen4exp hybrid-idx models from their own fixture,
+  `kv-tail-base-models`, with a fixed seed): (a) N >= n_ctx equals an F16 cache, (b) N = 0 equals the plain quantized
   cache, (c) logits for a prompt longer than N equal a reference that holds exactly the rows older than N
   quantized, built in the test from the context's own state, (d) state round trip with the tail and an
   old state without it, (e) context shift, sequence removal and a rollback inside the tail keep (c),
   (f) the reported tail size matches the formula (default and explicit reserve), (g) after a rollback
   within the reserve no row inside the window lacks its copy, after a deeper one the cache counts exactly
-  the rows the reference state finds without a copy (and the logits still match the reference),
-  (h) per-sequence streams (`kv_unified` off): (c) per stream, after a cross-stream `seq_cp` and after a
+  the rows the reference state finds without a copy (and the logits still match the reference); the count is
+  kept per sequence (a ubatch of another sequence in between does not drop it) and repeated deep rollbacks warn
+  only when the running total has doubled, (h) per-sequence streams (`kv_unified` off): (c) per stream, after a cross-stream `seq_cp` and after a
   state round trip of one stream, (i) a prompt in ubatches gives each query the logits token-by-token
   decoding gives it, far below what the tail changes (the rule is per query), (j) 600 positions with
   S = 256 < n_ctx (the slots recycle more than twice) and two sequences far past their windows: (c), no
@@ -310,6 +311,13 @@ the restored rows, so they form one run in a fresh cache.
   their copies, are counted, and the next tokens match the reference. On the hybrid-idx model every
   check uses a quantized K as well: the indexer pool takes the K type, and the reference converts the
   indexer keys to F16, which is exact for the fixture (its indexer selects every cell).
+  The seed is fixed because the separation checks need a cache that matters to the logits: with fresh weights on
+  every run (the shared `generate-models` fixture, as before) about one draw in five (12 of 60 seeds) left the
+  QSA model's logits almost independent of its cache (a turbo3 cache moved them by 1e-6 to 6e-5 instead of 1e-4
+  to 2e-3), a window one position longer then moved them by little more than the F32 rounding of the logits, and
+  those checks failed at random (the tail agreed with its reference to about 2e-7 in every such run). The test now
+  fails at once, with that reason, on weights where a turbo3 cache moves a model's logits by less than 1e-4;
+  every seed above that passed (33 of 60), with at least 8.8x separation against the 5x required.
 - `test-kv-tail-k` (`--k-sensitive`, the same models written with larger weights, where K changes the
   attention): an all-exact turbo cache equals F16 up to rounding (the exact K rows are in the rotated
   basis) and (c) separates from an off-by-one window.
@@ -317,13 +325,15 @@ the restored rows, so they form one run in a fresh cache.
   the rest and their cache on the CPU) against the CPU, with and without the tail, over a short script
   (prompt batches, single tokens, batches of 2, 3 and 8, a rollback inside the reserve, a state round
   trip) and a long one (5135 positions, tail 1024, head 128, ubatches of 1024). The tail path must agree
-  across the backends as well as the plain cache does (`x <= 2y + 1e-5`); where the tail's effect stands
-  out of the device's own noise floor (`w > 4 max(x, y)`, w = the GPU without the tail against the CPU
-  with it) the GPU must be closer to the CPU with the tail than to a result without it
-  (`x <= y + (w - y)/2`), else that is reported as below the floor (an sm_120 GPU differs from the CPU by
-  about 8e-4 with the fixture's weights, with and without the tail, which a q8_0 tail's effect does not
-  exceed); the state round trip must hold on the GPU, and no batch may grow the compute buffers reserved
-  at start-up. It also checks the start-up refusal on a head size the CUDA tail does not take (96): with
+  across the backends as well as the plain cache does (`x <= 2y + 1e-5`). That alone cannot show that the
+  GPU reads the tail where the tail's effect is below the device's noise against the CPU (an sm_120 GPU
+  differs from the CPU by about 8e-4 with the fixture's weights, with and without the tail, more than a q8_0
+  tail or the QSA model's tail changes), so a second check runs on the GPU alone, where that noise cancels:
+  a tail over the whole context must be at least 4x closer to an F16 cache than the plain quantized cache
+  is (`4e <= q`, all three on the GPU over the same script, short and long); a GPU that ignored the tail
+  gives `e = q`. It applies to every type pair on every GPU. The state round trip must hold on the GPU, no
+  batch may grow the compute buffers reserved at start-up, and no tail pass may take its stream-k scratch
+  from the memory pool (the warning of that fallback fails the test). It also checks the start-up refusal on a head size the CUDA tail does not take (96): with
   `-fa on` and with `-fa auto` the context is refused ("would run on the CPU"), while the same model
   works without the tail.
 
