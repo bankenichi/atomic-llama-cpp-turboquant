@@ -490,10 +490,16 @@ private:
     uint64_t tail_missed_total  = 0;
     uint64_t tail_missed_warned = 0; // tail_missed_total at the last warning (the next one once it has doubled)
 
-    // rows inside a window may lack their exact copy: set by the operations that can cause it (seq_rm, seq_cp, seq_add,
-    // seq_div, a state read, evictions in tail_assign), cleared when tail_assign counts none. While it is clear, every
-    // window row has its copy and tail_assign skips the count (a walk over up to N positions per sequence and ubatch).
-    bool tail_may_miss = false;
+    // per sequence: rows inside its windows may lack their exact copy. Set by the operations that can cause it, for the
+    // sequences they touch (seq_rm, the destination of seq_cp, seq_add and seq_div for every sequence of the stream since
+    // cells shared by sequences move together, a state read, and the sequences of a row evicted in tail_assign); cleared
+    // for a sequence when tail_assign walks its windows and counts none. While a sequence's flag is clear, every row of
+    // its windows has its copy and tail_assign skips its walk (up to N positions per sequence and ubatch). One flag for
+    // the whole cache would be cleared by a ubatch of another sequence and lose the count of the one rolled back.
+    std::bitset<LLAMA_MAX_SEQ> tail_may_miss;
+
+    void tail_mark_may_miss(llama_seq_id seq_id);   // seq_id < 0: every sequence
+    void tail_mark_may_miss_stream(uint32_t strm);  // every sequence of the stream
 
     void tail_free_slot(kv_tail_stream & ts, int32_t slot);
     static int32_t tail_pop_free_slot(kv_tail_stream & ts);

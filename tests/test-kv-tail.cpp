@@ -22,7 +22,9 @@
 //   (e) (c) still holds after a rollback inside the tail, a context shift and the removal of a second sequence
 //   (f) the tail size matches the formula of the design note (default and explicit rollback reserve)
 //   (g) rows inside the window without an exact copy are counted by the cache: none after a rollback within the
-//       reserve, the expected rows after a deeper one (the same number the reference state finds), read quantized
+//       reserve, the expected rows after a deeper one (the same number the reference state finds), read quantized;
+//       counted per sequence (a ubatch of another sequence in between does not drop the count), and repeated deep
+//       rollbacks warn only when the running total has doubled since the last warning
 //   (h) per-sequence streams (kv_unified off): (c) per stream, after a cross-stream seq_cp and after a per-stream
 //       state round trip
 //   (i) a prompt decoded in ubatches gives every query the logits token-by-token decoding gives it (the rule is per
@@ -73,7 +75,16 @@ static bool g_k_sensitive = false;
 
 static bool silent_progress(float, void *) { return true; }
 
+// warnings counted while the test runs: the cache's "rows inside the window have no exact copy" (rate-limited, (g)) and
+// the CUDA tail passes' "stream-k scratch ... taken from the pool" (never expected: the reservation covers it, --gpu)
+static int g_warn_missed  = 0;
+static int g_warn_scratch = 0;
+
 static void log_quiet(ggml_log_level level, const char * text, void *) {
+    if (level == GGML_LOG_LEVEL_WARN && text) {
+        g_warn_missed  += strstr(text, "rows inside the window have no exact copy") != nullptr ? 1 : 0;
+        g_warn_scratch += strstr(text, "stream-k scratch") != nullptr ? 1 : 0;
+    }
     // KV_TAIL_TEST_VERBOSE=1: warnings and errors, =2: everything (also the debug lines)
     const char * v = getenv("KV_TAIL_TEST_VERBOSE");
     if (v && (level >= GGML_LOG_LEVEL_WARN || strcmp(v, "2") == 0)) {
@@ -1401,6 +1412,56 @@ static void run_model(const std::string & dir, const model_case & mc) {
         }
         llama_free(c);
         llama_free(ref);
+    }
+
+    // (g) per sequence, and the warning's rate limit: two sequences in one unified cache, sequence 0 at positions 0..39
+    // and sequence 1 at 0..15. Eight rounds of: sequence 0 rolled back to 20 (deeper than the reserve), one token of
+    // sequence 1 (none of its window rows misses a copy, and it must not clear the count of sequence 0), then positions
+    // 20..27 of sequence 0 one at a time: the 28 rows of the single-sequence case above every round (positions 13..19
+    // lost their copies before the first round and never get them back). The warning repeats only when the running
+    // total has doubled since the last one: totals 7, 35, 63, 91, .., 203 at the first token of each round against
+    // thresholds 0, 14, 70, 70, 182, .., 182, so rounds 1, 2, 4 and 8 warn.
+    if (mc.can_shift) {
+        ctx_opts o;
+        o.type_k          = GGML_TYPE_Q4_0;
+        o.type_v          = GGML_TYPE_Q4_0;
+        o.kv_tail         = 8;
+        o.kv_head         = 3;
+        o.kv_tail_reserve = 4;
+        o.n_seq           = 2;
+        llama_context * c = make_ctx(model, o);
+        CHECK(c != nullptr, "(g) context creation failed");
+        if (c) {
+            llama_memory_t mem = llama_get_memory(c);
+            CHECK(decode(c, toks, 0, 40, 0, 0, 16, nullptr) && decode(c, toks, 40, 56, 0, 1, 16, nullptr), "(g) prompt decode failed");
+            const int want_warn[8] = { 1, 1, 0, 1, 0, 0, 0, 1 };
+            std::string counts;
+            std::string warns;
+            bool counts_ok = true;
+            bool warns_ok  = true;
+            bool other_ok  = true;
+            for (int r = 0; r < 8; ++r) {
+                CHECK(llama_memory_seq_rm(mem, 0, 20, -1), "(g) rollback refused");
+                const int w0 = g_warn_missed;
+                CHECK(decode(c, toks, 56 + r, 57 + r, 16 + r, 1, 1, nullptr), "(g) decode of sequence 1 failed");
+                other_ok = other_ok && llama_kv_tail_missed(c) == 0;
+                const uint64_t t0 = llama_kv_tail_missed_total(c);
+                CHECK(decode(c, toks, 60, 68, 20, 0, 1, nullptr), "(g) decode of sequence 0 failed");
+                const uint64_t n = llama_kv_tail_missed_total(c) - t0;
+                const int      w = g_warn_missed - w0;
+                counts += (r ? " " : "") + std::to_string(n);
+                warns  += (r ? " " : "") + std::to_string(w);
+                counts_ok = counts_ok && n == 28;
+                warns_ok  = warns_ok && w == want_warn[r];
+            }
+            printf("  (g) two sequences, 8 deep rollbacks of sequence 0 with a token of sequence 1 in between: rows without "
+                    "copy %s, warnings %s\n", counts.c_str(), warns.c_str());
+            CHECK(counts_ok, "(g) per round, rows without copy %s, expected 28 each (the count of sequence 0 lost after a "
+                    "ubatch of sequence 1?)", counts.c_str());
+            CHECK(other_ok, "(g) the ubatch of sequence 1 counted rows without copy");
+            CHECK(warns_ok, "(g) warnings per round %s, expected 1 1 0 1 0 0 0 1", warns.c_str());
+        }
+        llama_free(c);
     }
 
     const double tol_ref      = 1e-4;
