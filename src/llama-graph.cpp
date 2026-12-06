@@ -2080,7 +2080,7 @@ ggml_tensor * llm_graph_context::build_factored_ffn(
     cb(gu.y_unscaled, "ffn_f_gate_up_uz", il);
     cb(gu.y,          "ffn_f_gate_up",    il);
 
-    // gate rows first, then up (the exporter's w_in), split by two views as build_moe_ffn's merged gate_up path does
+    // gate rows first, then up (the fused bank's order), split by two views as build_moe_ffn's merged gate_up path does
     const int64_t n_ff = gu.y->ne[0] / 2;
     ggml_tensor * gate = ggml_view_2d(ctx0, gu.y, n_ff, gu.y->ne[1], gu.y->nb[1], 0);
     ggml_tensor * up   = ggml_view_2d(ctx0, gu.y, n_ff, gu.y->ne[1], gu.y->nb[1], n_ff*gu.y->nb[0]);

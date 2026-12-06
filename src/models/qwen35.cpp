@@ -649,7 +649,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
     // Qwen3.5 does not use MoE FFN
     GGML_ASSERT(model.layers[il].ffn_gate_inp == nullptr);
 
-    // binary factors (a packed student's quantized blocks; the other blocks keep their matrices)
+    // binary factors (the blocks a packed model holds as factors; the other blocks keep their matrices)
     if (model.layers[il].ffn_gate_up_f.present()) {
         cur = build_factored_ffn(model.layers[il].ffn_gate_up_f, model.layers[il].ffn_down_f, cur, il);
         cb(cur, "ffn_out", il);

@@ -1,6 +1,6 @@
 // binary-factor experts through llama: a small Granite-MoE model is written twice, once with dense F32 experts
-// and once packed (the eight factored tensors per layer: S1_32 signs, F16 scales, the layout the exporter
-// writes), from the same signs and scales; both files are loaded with llama_model_load_from_file and decoded.
+// and once packed (the eight factored tensors per layer: S1_32 signs, F16 scales, the layout of packed files),
+// from the same signs and scales; both files are loaded with llama_model_load_from_file and decoded.
 //
 // Checks:
 //  - the packed file loads, builds its graph and computes logits; on the CPU's float path they equal the dense file's
@@ -28,7 +28,7 @@
 namespace {
 
 constexpr int64_t N_VOCAB = 96, N_EMBD = 128, N_HEAD = 4, N_HEAD_KV = 2, N_FF = 64, N_EXPERT = 4, N_USED = 2, N_LAYER = 2;
-constexpr int64_t R_GU = 96, R_DN = 64;   // ranks: multiples of 32, as the exporter writes them
+constexpr int64_t R_GU = 96, R_DN = 64;   // ranks: multiples of 32, as packed files hold them
 constexpr int64_t HEAD_DIM = N_EMBD / N_HEAD;
 
 typedef void (*s1_32_set_mode_t)(int);
@@ -210,7 +210,7 @@ static void write_model(const std::string & path, const model_weights & m, varia
         w.f32(blk(il, "ffn_norm.weight"), { N_EMBD }, l.ffn_norm);
         w.f32(blk(il, "ffn_gate_inp.weight"), { N_EMBD, N_EXPERT }, l.gate_inp);
         if (var == variant::dense) {
-            // gate rows first, then up (the exporter's fused bank order)
+            // gate rows first, then up (the fused bank's order in packed files)
             const std::vector<float> gu = l.gu.dense();
             std::vector<float> gate((size_t) N_EXPERT*N_FF*N_EMBD), up(gate.size());
             for (int64_t e = 0; e < N_EXPERT; ++e) {

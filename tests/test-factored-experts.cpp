@@ -74,7 +74,7 @@ static bank_data make_data(const bank_case & c, std::mt19937 & rng) {
     d.uu.resize((size_t) E*n_out*r);
     for (float & s : d.vt) { s = coin(rng) ? 1.0f : -1.0f; }
     for (float & s : d.uu) { s = coin(rng) ? 1.0f : -1.0f; }
-    // scales: random, either sign, rounded to fp16 as the exporter stores them
+    // scales: random, either sign, rounded to fp16 as packed files store them
     d.sp.resize((size_t) E*n_in);
     d.so.resize((size_t) E*n_out);
     for (float & s : d.sp) { s = ggml_fp16_to_fp32(ggml_fp32_to_fp16(0.05f*c.scale_mul*nd(rng))); }

@@ -8,8 +8,8 @@
 // and scales, two files are written: "dense", the layers' feed-forward tensors replaced by the F32 matrices
 // diag(s_post) sign(U) sign(V)^T diag(s_pre) (gate rows first), and "packed", the same layers holding the factored
 // tensors instead (dense: blk.N.ffn_gate_up_{v,u}, blk.N.ffn_down_{v,u}; MoE: blk.N.ffn_gate_up_exps_{v,u},
-// blk.N.ffn_down_exps_{v,u}; .weight S1_32, .scale F16). Checked on the CPU, for the first layer only (a partial-depth
-// student) and for every layer:
+// blk.N.ffn_down_exps_{v,u}; .weight S1_32, .scale F16). Checked on the CPU, for the first layer only (a model packed
+// only in part) and for every layer:
 //   - both files load; the float path (F32 activations) gives the dense file's logits to float rounding,
 //     the 8-bit path (Q8_0 activations) to activation-quantization noise;
 //   - the loader refuses a sign tensor that is not S1_32, a scale that is neither F16 nor F32, and a layer with only
