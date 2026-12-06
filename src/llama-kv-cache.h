@@ -468,7 +468,7 @@ private:
         std::vector<int32_t> cell_slot; // [kv_size] slot of the cell, -1 if none (may be stale for an empty cell)
         std::vector<int32_t> slot_cell; // [S]       cell of the slot, -1 if free
         std::vector<uint8_t> cell_head; // [kv_size] the row was written at a position < tail_m
-        std::vector<int32_t> free_slots;
+        std::vector<int32_t> free_slots; // min-heap (std::greater): the lowest free slot first
     };
     std::vector<kv_tail_stream> tail_streams;
 
@@ -486,7 +486,13 @@ private:
     uint32_t tail_missed_ubatch = 0; // see tail_missed_last()
     uint64_t tail_missed_total  = 0;
 
+    // rows inside a window may lack their exact copy: set by the operations that can cause it (seq_rm, seq_cp, seq_add,
+    // seq_div, a state read, evictions in tail_assign), cleared when tail_assign counts none. While it is clear, every
+    // window row has its copy and tail_assign skips the count (a walk over up to N positions per sequence and ubatch).
+    bool tail_may_miss = false;
+
     void tail_free_slot(kv_tail_stream & ts, int32_t slot);
+    static int32_t tail_pop_free_slot(kv_tail_stream & ts);
     void tail_reset(uint32_t strm);
 
 

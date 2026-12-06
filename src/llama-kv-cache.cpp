@@ -561,6 +561,7 @@ void llama_kv_cache::clear(bool data) {
             tail_reset(s);
         }
     }
+    tail_may_miss = false;
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -576,6 +577,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
+    }
+
+    // a rollback deeper than the reserve leaves window rows of the next queries without their copies
+    if (has_tail()) {
+        tail_may_miss = true;
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
@@ -633,6 +639,11 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
+    }
+
+    // the destination's windows can reach rows whose copies the source's windows released
+    if (has_tail()) {
+        tail_may_miss = true;
     }
 
     GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
@@ -759,6 +770,11 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
         return;
     }
 
+    // shifted positions can bring rows whose copies were released back into a window
+    if (has_tail()) {
+        tail_may_miss = true;
+    }
+
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
 
@@ -807,6 +823,11 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
+    }
+
+    // shifted positions can bring rows whose copies were released back into a window
+    if (has_tail()) {
+        tail_may_miss = true;
     }
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
@@ -2742,9 +2763,9 @@ void llama_kv_cache::tail_reset(uint32_t strm) {
     ts.cell_head.assign(kv_size, 0);
     ts.slot_cell.assign(tail_size, -1);
     ts.free_slots.resize(tail_size);
-    // popped from the back: slot 0 first, so a fresh sequence fills the slots in position order
+    // ascending order is a min-heap: slot 0 first, so a fresh sequence fills the slots in position order
     for (uint32_t i = 0; i < tail_size; ++i) {
-        ts.free_slots[i] = (int32_t) (tail_size - 1 - i);
+        ts.free_slots[i] = (int32_t) i;
     }
 }
 
@@ -2756,6 +2777,15 @@ void llama_kv_cache::tail_free_slot(kv_tail_stream & ts, int32_t slot) {
     }
     ts.slot_cell[slot] = -1;
     ts.free_slots.push_back(slot);
+    std::push_heap(ts.free_slots.begin(), ts.free_slots.end(), std::greater<int32_t>());
+}
+
+int32_t llama_kv_cache::tail_pop_free_slot(kv_tail_stream & ts) {
+    GGML_ASSERT(!ts.free_slots.empty());
+    std::pop_heap(ts.free_slots.begin(), ts.free_slots.end(), std::greater<int32_t>());
+    const int32_t slot = ts.free_slots.back();
+    ts.free_slots.pop_back();
+    return slot;
 }
 
 void llama_kv_cache::tail_release() {
@@ -2808,12 +2838,9 @@ void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & u
         auto & ts    = tail_streams[strm];
         const auto & cells = v_cells[strm];
 
-        // the lowest free slots first (the free list is popped from the back): the rows of a ubatch, in position
-        // order, get ascending slots, contiguous where the free slots are (the rows that just left the window free a
-        // contiguous run when they got one), so state save and restore move few long runs (state_write_tail)
-        if (!std::is_sorted(ts.free_slots.begin(), ts.free_slots.end(), std::greater<int32_t>())) {
-            std::sort(ts.free_slots.begin(), ts.free_slots.end(), std::greater<int32_t>());
-        }
+        // the lowest free slots first (the free list is a min-heap): the rows of a ubatch, in position order, get
+        // ascending slots, contiguous where the free slots are (the rows that just left the window free a contiguous
+        // run when they got one), so state save and restore move few long runs (state_write_tail)
 
         // the cells of this ubatch in this stream: their slots must not be taken for another row of the ubatch
         std::vector<uint8_t> in_ubatch(cells.size(), 0);
@@ -2853,9 +2880,9 @@ void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & u
                     GGML_ASSERT(victim >= 0 && "kv tail: no slot to evict");
                     tail_free_slot(ts, victim);
                     n_evicted++;
+                    tail_may_miss = true;
                 }
-                slot = ts.free_slots.back();
-                ts.free_slots.pop_back();
+                slot = tail_pop_free_slot(ts);
                 ts.slot_cell[slot] = c;
                 ts.cell_slot[c]    = slot;
             }
@@ -2872,9 +2899,10 @@ void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & u
     // rows inside the window of a query of this ubatch that have no exact copy: after a rollback deeper than the
     // reserve, an older state without copies, or evictions as above. They are read quantized (the mask finds no
     // slot); counted per ubatch, summed, and logged: a warning when such rows appear or grow in number, debug output
-    // while the same rows age out of the window
+    // while the same rows age out of the window. Counted only while an operation that can cause them happened since
+    // the last count of zero (tail_may_miss).
     uint32_t n_missed = 0;
-    {
+    if (tail_may_miss) {
         llama_pos p_lo[LLAMA_MAX_SEQ];
         llama_pos p_hi[LLAMA_MAX_SEQ];
         std::fill(p_lo, p_lo + LLAMA_MAX_SEQ, std::numeric_limits<llama_pos>::max());
@@ -2901,6 +2929,7 @@ void llama_kv_cache::tail_assign(const slot_info & sinfo, const llama_ubatch & u
                 n_missed += slot < 0 || ts.slot_cell[slot] != (int32_t) c ? 1 : 0;
             }
         }
+        tail_may_miss = n_missed > 0;
     }
     const uint32_t n_missed_prev = tail_missed_ubatch;
     tail_missed_ubatch = n_missed;
@@ -3367,6 +3396,11 @@ const slot_info_vec_t *   sinfos_in) {
         return;
     }
 
+    // a state without copies (or with fewer than this cache keeps) leaves window rows without them
+    if (has_tail()) {
+        tail_may_miss = true;
+    }
+
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
     }
@@ -3654,11 +3688,7 @@ bool llama_kv_cache::state_read_tail(llama_io_read_i & io, uint32_t strm, uint32
     }
 
     // slots for the flagged rows (only if this cache has a tail; otherwise the section is read and dropped), lowest
-    // first so the restored rows sit in few runs of consecutive slots
-    if (has_tail()) {
-        auto & fs = tail_streams[strm].free_slots;
-        std::sort(fs.begin(), fs.end(), std::greater<int32_t>());
-    }
+    // first (the free list is a min-heap) so the restored rows sit in few runs of consecutive slots
     std::vector<int32_t> slots;
     uint32_t n_dropped = 0;
     for (uint32_t i = 0; i < cell_count; ++i) {
@@ -3670,8 +3700,7 @@ bool llama_kv_cache::state_read_tail(llama_io_read_i & io, uint32_t strm, uint32
             auto & ts = tail_streams[strm];
             if (!ts.free_slots.empty()) {
                 const int32_t c = (int32_t) sinfo.idxs[0][i];
-                slot = ts.free_slots.back();
-                ts.free_slots.pop_back();
+                slot = tail_pop_free_slot(ts);
                 ts.slot_cell[slot] = c;
                 ts.cell_slot[c]    = slot;
                 ts.cell_head[c]    = (flags[i] & 2) ? 1 : 0;
