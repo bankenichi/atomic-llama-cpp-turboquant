@@ -151,13 +151,31 @@ visible in its slot column; every other slot column is `-inf`.
   block plus (max, sum)); they now also write it with a single block when asked to. The MMA kernel works
   stream-k: with a tail it is launched with at least two CUDA blocks per output tile, so no block finishes
   a tile alone and every block leaves a partial result, and its fixup kernel merges the blocks of a tile
-  into one unnormalised result per row instead of normalising it. Two blocks per tile always exist here:
-  the KV lengths of both passes are multiples of 256 and the MMA kernel's KV blocks are at most 128 rows
-  for the head sizes the tail takes (64/128/256). For the same reason a pass does not use the sparse
-  gather when its per-query bound `n_kv_max` is 256 or less. The partial results live behind the op's
-  output in the compute buffer, reserved at start-up like the other FlashAttention scratch: one entry per
-  row for an MMA pass (the body's goes to the output itself), a few parallel blocks per row for decode,
-  together at most `rows * DV * 4` bytes per pass for prompt batches (rows = queries * Q heads).
+  into one unnormalised result per row instead of normalising it. Two blocks per tile need a pass longer
+  than one KV block of the MMA kernel: the KV lengths of both passes are multiples of 256 and those blocks
+  are at most 128 rows for the head sizes the tail takes (64/128/256) today; the supports check refuses a
+  pass whose length does not exceed the largest KV block of its head size's MMA configurations, so a
+  future configuration with 256-row blocks makes such a context refuse at start-up instead of aborting
+  mid-decode. For the same reason a pass does not use the sparse gather when its per-query bound
+  `n_kv_max` is 256 or less (no configuration has larger KV blocks).
+
+  Everything the passes keep lives behind the op's output in the compute buffer, reserved at start-up like
+  the other FlashAttention scratch, so the logged compute buffer is what the tail costs there:
+  - the partial results: one entry per row for an MMA pass (the body's goes to the output itself), and for
+    a vector or tile pass as many parallel blocks per row as the kernel wants within 8 MiB per pass. The
+    region is padded to 16 MiB, so every batch small enough for the budget (decode, the 2-8 queries of
+    speculative verification) reserves the same and none needs more than the reserved decode graph; prompt
+    batches need `rows * DV * 4` bytes for the tail pass (rows = queries * Q heads; 16 MiB for a
+    512-query ubatch with 32 heads of 256);
+  - the stream-k scratch of an MMA pass (`ncols * (2 + DV/2)` float2 per CUDA block): sized so that two
+    blocks per output tile fit for every column split the MMA kernel can choose, and more blocks, up to
+    filling the GPU at the configuration's occupancy, for few queries; the kernel launch stays within it.
+    The passes run one after the other and share it. For a 512-query ubatch with 32 heads of 256 at GQA 8
+    it is `2 * 16384 * 130 * 8` bytes, about 33 MiB; for decode a few MiB.
+  In batch-invariant mode (`GGML_CUDA_BATCH_INVARIANT`, which sends 1-8 queries to the vector kernel) the
+  number of parallel blocks of a pass is bounded as for 8 queries whatever the batch size, so a query's
+  partial results are split and merged alike when decoded alone and when verified in a batch. The MMA
+  passes' stream-k split depends on the batch, as it does for the plain op.
 
   The first version of this branch handled prompt batches (and, on Ada and newer GPUs, every batch the
   selector sends to the MMA kernel: one or two queries with q4_0/q8_0 pairs at GQA above 4, any batch of
@@ -175,8 +193,15 @@ visible in its slot column; every other slot column is `-inf`.
   `ggml_backend_dev_supports_op`). The context does not let that turn into a CPU fallback: if a
   FlashAttention op with a tail is scheduled on the CPU while its cache is in device memory (another
   backend, or on CUDA a head size other than 64/128/256 or K and V of different widths), the context is
-  refused at start-up, naming the layer, the types and the head sizes. With the cache in host memory
-  (`--no-kv-offload`) the CPU runs it as intended.
+  refused at start-up, naming the layer, the types, the head sizes and the batch. Whether a backend takes
+  the op can depend on the number of queries (its kernel choice), so besides the reserved prompt graph the
+  graphs of 1, 2, 3, 8, 16 and 64 queries per sequence (one sequence and all of them) are split at
+  start-up, without allocating, and checked as well. With the cache in host memory (`--no-kv-offload`)
+  the CPU runs it as intended.
+- **Validated** GPU architectures: the vector and tile passes on Pascal (sm_61), all three kinds of pass
+  (vector, tile, MMA with the stream-k partial results) on Blackwell consumer GPUs (sm_120). Volta,
+  Turing, Ampere/Ada and AMD have their own MMA code paths (fragment layouts, meta writes of the stream-k
+  blocks) and have not run the tail: the CI builds sm_61 and sm_120a only.
 
 Two consequences worth knowing:
 
@@ -259,8 +284,10 @@ the restored rows, so they form one run in a fresh cache.
 - `test-backend-ops -o FLASH_ATTN_EXT -p n_tail`: cases with a tail, compared between the CPU and CUDA,
   chosen to reach every pass on Ada and newer GPUs: the vector kernel (1-2 queries, GQA <= 4), the
   in-place MMA kernel (1-2 queries at GQA 8 with q4_0/q8_0, 3-8 queries, prompt batches), the mask scan
-  (1024 queries), the sparse gather (`n_kv_max` with head size 256 and GQA 8), sinks and softcap on the
-  MMA passes, tails of 256 to 4096 rows.
+  (1024 queries; 64 queries with two streams), the sparse gather (`n_kv_max` with head size 256 and GQA
+  8), sinks and softcap on the MMA passes, tails of 256 to 4096 rows, head size 64 on the MMA passes
+  (with 256-row passes of exactly two 128-row KV blocks), GQA 3, 5 and 6, and two streams with 8 and 64
+  queries.
 - `test-kv-tail` (synthetic llama, qwen35 hybrid and qwen4exp hybrid-idx models from the
   `generate-models` fixture): (a) N >= n_ctx equals an F16 cache, (b) N = 0 equals the plain quantized
   cache, (c) logits for a prompt longer than N equal a reference that holds exactly the rows older than N
@@ -283,8 +310,19 @@ the restored rows, so they form one run in a fresh cache.
 - `test-kv-tail-k` (`--k-sensitive`, the same models written with larger weights, where K changes the
   attention): an all-exact turbo cache equals F16 up to rounding (the exact K rows are in the rotated
   basis) and (c) separates from an off-by-one window.
-- `test-kv-tail --gpu` (run by hand on a GPU machine): every layer on the GPU against the CPU, with and
-  without the tail; the tail path must agree across the backends at least as well as the plain cache.
+- `test-kv-tail --gpu` (run by hand on a GPU machine): the layers on the GPU (all, or half of them with
+  the rest and their cache on the CPU) against the CPU, with and without the tail, over a short script
+  (prompt batches, single tokens, batches of 2, 3 and 8, a rollback inside the reserve, a state round
+  trip) and a long one (5135 positions, tail 1024, head 128, ubatches of 1024). The tail path must agree
+  across the backends as well as the plain cache does (`x <= 2y + 1e-5`); where the tail's effect stands
+  out of the device's own noise floor (`w > 4 max(x, y)`, w = the GPU without the tail against the CPU
+  with it) the GPU must be closer to the CPU with the tail than to a result without it
+  (`x <= y + (w - y)/2`), else that is reported as below the floor (an sm_120 GPU differs from the CPU by
+  about 8e-4 with the fixture's weights, with and without the tail, which a q8_0 tail's effect does not
+  exceed); the state round trip must hold on the GPU, and no batch may grow the compute buffers reserved
+  at start-up. It also checks the start-up refusals on a head size the CUDA tail does not take (96): with
+  `-fa on` ("would run on the CPU") and with automatic flash attention ("the automatic check turned
+  off"), while the same model works without the tail.
 
 ## Expected memory at 64k on the owner's class of model
 
@@ -300,6 +338,12 @@ attention cache (at most `960 Mi * 2 B = 1,920 MiB`, less by the indexer share, 
 | 4096 | 5376 | 158 MiB |
 
 The server log prints the exact figure (`KV tail buffer size`, `exact tail: ... MiB`).
+
+The compute buffer grows as well (see "How attention reads the mixed cache"): by the partial results and the
+MMA passes' stream-k scratch of the largest FlashAttention op, about 16 + 33 MiB for a 512-query ubatch with
+32 heads of 256 at GQA 8, and 16 MiB plus a few MiB for the decode graph; the logged `compute buffer size`
+includes it. (Before this was reserved, the stream-k scratch came from the CUDA pool at run time, outside the
+logged figures.)
 
 ## Part C: KVarN for this fork (design and estimate only, nothing implemented)
 
