@@ -328,10 +328,16 @@ the restored rows, so they form one run in a fresh cache.
   across the backends as well as the plain cache does (`x <= 2y + 1e-5`). That alone cannot show that the
   GPU reads the tail where the tail's effect is below the device's noise against the CPU (an sm_120 GPU
   differs from the CPU by about 8e-4 with the fixture's weights, with and without the tail, more than a q8_0
-  tail or the QSA model's tail changes), so a second check runs on the GPU alone, where that noise cancels:
-  a tail over the whole context must be at least 4x closer to an F16 cache than the plain quantized cache
-  is (`4e <= q`, all three on the GPU over the same script, short and long); a GPU that ignored the tail
-  gives `e = q`. It applies to every type pair on every GPU. The state round trip must hold on the GPU, no
+  tail or the QSA model's tail changes), so a second check runs on the GPU alone, where the matrix products
+  and every other op are the same on both sides: a tail over the whole context must be at least 4x closer to
+  an F16 cache than the plain quantized cache is (`4e <= q`, all three on the GPU over the same script,
+  short and long); a GPU that ignored the tail gives `e = q`. What stays in `e` is the attention kernels'
+  own noise (two passes and a merge against one pass, F16 operands): on sm_120 6e-5 to 4e-4 with the
+  fixture's weights, where a q8_0 cache or the QSA model's long run changes the logits only 1.7 to 3.3 times
+  as much, and 4e-4 to 2e-3 with weights 0.4, where `q/e` is 7 to 501 for every type pair. The check is
+  therefore enforced with `--k-sensitive` on the 0.4-weight models (`test-kv-tail --models <models-k>
+  --gpu --k-sensitive`: every type pair, every model, short and long) and only printed on the fixture's
+  weights. The state round trip must hold on the GPU, no
   batch may grow the compute buffers reserved at start-up, and no tail pass may take its stream-k scratch
   from the memory pool (the warning of that fallback fails the test). It also checks the start-up refusal on a head size the CUDA tail does not take (96): with
   `-fa on` and with `-fa auto` the context is refused ("would run on the CPU"), while the same model

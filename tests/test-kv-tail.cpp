@@ -43,8 +43,8 @@
 // (the backend that the checks above verify), with and without the tail: a short script (prompt batches, single
 // tokens, batches of 2, 3 and 8, a rollback, a state round trip) and a long one (5135 positions, tail 1024, ubatches
 // of 1024). With the tail GPU and CPU must agree about as well as they do without it; on the GPU alone, a tail covering
-// the whole context must be much closer to an F16 cache than the plain quantized cache is (the device's own noise
-// cancels, so this holds for every type pair on every architecture); the state round trip must hold on the GPU; no
+// the whole context must be much closer to an F16 cache than the plain quantized cache is (with --k-sensitive, on the
+// models with weights 0.4, for every type pair; see the criteria below); the state round trip must hold on the GPU; no
 // batch may grow the compute buffers reserved at start-up, and the tail passes must never fall back to the memory pool
 // for their stream-k scratch. Plus the start-up refusals that need a device without the tail op (a head size the CUDA
 // tail does not take).
@@ -52,7 +52,8 @@
 // --k-sensitive: for models generated with larger weights (the fixture's 0.1 standard deviation gives nearly uniform
 // attention, where K hardly changes the logits): (a), the turbo check (the exact K rows must be in the rotated basis
 // of the quantized ones) and the first (c) check, with relative criteria only - the CPU reads quantized K against a
-// q8_0 Q, which with larger weights moves the logits by about 1e-3 against the F16 reference.
+// q8_0 Q, which with larger weights moves the logits by about 1e-3 against the F16 reference. With --gpu: the check
+// on the GPU alone is enforced (on the fixture's weights it is printed only).
 
 #include "llama.h"
 #include "ggml.h"
@@ -730,11 +731,16 @@ static void check_against_reference(llama_context * ctx_tail, llama_context * ct
 //     from the CPU by the tail's effect as well, which on sm_120 is often below that floor (q8_0, whose rows are nearly
 //     exact anyway, and the QSA model with the fixture's weights), so this alone cannot show that the GPU reads the
 //     tail; it is printed together with w = GPU without the tail against CPU with it, for reference.
-//   - on the GPU alone, where the device's own noise cancels: with e = a tail covering the whole context against an
-//     F16 cache and q = the plain quantized cache against the same F16 cache, all three on the GPU over the same
-//     script, e*4 <= q: every row read exact must bring the result much closer to the F16 cache than the quantized
-//     rows leave it. A GPU that ignored the tail (or read the quantized rows where the tail holds exact ones) gives
-//     e = q. This is checked for every type pair, in the short script and in the long run (5135 positions).
+//   - on the GPU alone, where the matrix products and every other op are the same on both sides: with e = a tail
+//     covering the whole context against an F16 cache and q = the plain quantized cache against the same F16 cache,
+//     all three on the GPU over the same script, e*4 <= q: every row read exact must bring the result much closer to
+//     the F16 cache than the quantized rows leave it. A GPU that ignored the tail (or read the quantized rows where
+//     the tail holds exact ones) gives e = q. What remains of the device's noise in e is that of the attention kernels
+//     themselves (two passes and a merge against one pass, F16 operands): on sm_120 e is 6e-5 to 4e-4 with the
+//     fixture's weights, about what a q8_0 cache or the QSA model's long run changes (q/e 1.7 to 3.3), and 4e-4 to 2e-3
+//     with weights 0.4, where q/e is 7 to 501 for every type pair (q8_0 7 to 10). So the check is enforced with
+//     --k-sensitive (the 0.4-weight models: every type pair, the short script and the long run of 5135 positions,
+//     every model) and only printed on the fixture's weights.
 
 // the sum of the compute buffers of a context (llama_get_memory_breakdown)
 static size_t compute_bytes(const llama_context * ctx) {
@@ -819,10 +825,10 @@ static void gpu_compare(const char * what, const gpu_run & a, const gpu_run & b,
 static void gpu_compare_exact(const char * what, const gpu_run & all, const gpu_run & plain, const gpu_run & f16) {
     const double e = max_rel_diff(all.logits, f16.logits);
     const double q = max_rel_diff(plain.logits, f16.logits);
-    printf("  %-40s on the GPU, against its F16 cache: tail over the whole context %.2e, plain cache %.2e (%.0fx)\n",
-            what, e, q, e > 0 ? q/e : INFINITY);
-    CHECK(e*4 <= q, "--gpu: %s: on the GPU a tail over the whole context is %.3e from the F16 cache, not much closer "
-            "than the plain quantized cache (%.3e): the exact rows are not read", what, e, q);
+    printf("  %-40s on the GPU, against its F16 cache: tail over the whole context %.2e, plain cache %.2e (%.0fx)%s\n",
+            what, e, q, e > 0 ? q/e : INFINITY, g_k_sensitive ? "" : ", not checked with these weights");
+    CHECK(!g_k_sensitive || e*4 <= q, "--gpu: %s: on the GPU a tail over the whole context is %.3e from the F16 cache, "
+            "not much closer than the plain quantized cache (%.3e): the exact rows are not read", what, e, q);
 }
 
 static llama_model * load_model(const std::string & path, ggml_backend_dev_t dev, int32_t n_gpu_layers) {
