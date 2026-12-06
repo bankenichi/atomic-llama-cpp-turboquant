@@ -33,8 +33,8 @@
 // close to an F16 cache.
 //
 // --gpu: instead of the above, the same contexts with every layer on the first GPU against the CPU (the backend that the
-// checks above verify): with the tail GPU and CPU must agree about as well as they do without it, and the tail must
-// move the GPU logits more than that.
+// checks above verify): with the tail GPU and CPU must agree about as well as they do without it, and where the tail's
+// effect stands out of the device's noise floor, the GPU must be closer to the CPU with the tail than without it.
 //
 // --k-sensitive: for models generated with larger weights (the fixture's 0.1 standard deviation gives nearly uniform
 // attention, where K hardly changes the logits): (a), the turbo check (the exact K rows must be in the rotated basis
@@ -699,7 +699,11 @@ static void check_against_reference(llama_context * ctx_tail, llama_context * ct
 }
 
 // --gpu: the tail context with every layer on the GPU against the same on the CPU; a prompt in ubatches of 16 (the
-// prompt-processing kernels) and single tokens (the vector kernel)
+// prompt-processing kernels) and single tokens (the vector kernel). GPU and CPU differ by a noise floor of their own (on
+// a Blackwell consumer GPU, sm_120, about 8e-4 relative: the F16 arithmetic of its MMA kernels and matrix products; on a
+// Pascal GPU 1e-7 to 4e-5 with the fixture's weights), the same with and without the tail, so the tail's effect is
+// checked only where it stands out of that floor (w > 4 max(x, y)); below it (q8_0, whose rows are nearly exact anyway)
+// it is reported, not checked. The per-op agreement is pinned by the test-backend-ops tail cases.
 static void run_model_gpu(const std::string & dir, const model_case & mc) {
     printf("%s, GPU against CPU\n", mc.name);
 
@@ -763,14 +767,22 @@ static void run_model_gpu(const std::string & dir, const model_case & mc) {
             const double d_xb    = max_rel_diff(b, a); // GPU against CPU, both with the tail
             const double d_xb_pl = max_rel_diff(c, d); // GPU against CPU, both without it: the backends' own difference
             const double d_tail  = max_rel_diff(b, c); // what the tail changes on the GPU
-            printf("  %s/%s tail 16: GPU vs CPU %.2e (without the tail %.2e), GPU with vs without the tail %.2e\n",
-                    ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_xb_pl, d_tail);
-            // the tail path must agree across the backends as well as the plain cache does, and the tail must
-            // visibly act on the GPU (ignored there, the GPU would be about d_tail away from the CPU)
+            const double d_none  = max_rel_diff(c, a); // a GPU that ignored the tail, against the CPU with it
+            // the tail's effect is resolvable only above the noise floor the backends have without it as well
+            const bool resolvable = d_none > 4*std::max(d_xb, d_xb_pl);
+            printf("  %s/%s tail 16: GPU vs CPU %.2e (without the tail %.2e), GPU without vs CPU with the tail %.2e, "
+                    "GPU with vs without the tail %.2e: %s\n", ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb,
+                    d_xb_pl, d_none, d_tail, resolvable ? "resolvable" : "tail effect below the device noise floor, not checked");
+            // the tail path must agree across the backends as well as the plain cache does
             CHECK(d_xb <= 2*d_xb_pl + 1e-5, "--gpu: %s/%s with the tail GPU and CPU differ by %.3e, without it by %.3e",
                     ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_xb_pl);
-            CHECK(d_xb*2 <= d_tail, "--gpu: %s/%s GPU against CPU (%.3e) is not below the effect of the tail (%.3e)",
-                    ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_tail);
+            // and where the tail's effect stands out of that floor, the GPU result lies closer to the CPU result
+            // with the tail than to a result without it
+            if (resolvable) {
+                CHECK(d_xb <= d_xb_pl + 0.5*(d_none - d_xb_pl), "--gpu: %s/%s the GPU result (%.3e from the CPU) is not "
+                        "closer to the CPU with the tail than a result without the tail (%.3e)",
+                        ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_none);
+            }
         }
         llama_free(c_cpu);
         llama_free(c_gpu);
