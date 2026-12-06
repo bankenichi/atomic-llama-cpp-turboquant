@@ -710,6 +710,8 @@ llama_context::llama_context(
         }
 
         if (cparams.kv_tail > 0) {
+            // not reached through llama_init_from_model today: a tail needs a quantized V cache, which turns flash
+            // attention on without the automatic check; kept for callers that construct the context with FA on auto
             if (!cparams.flash_attn) {
                 if (!fa_tail_off_reason.empty()) {
                     throw std::runtime_error("--kv-tail needs flash attention, which the automatic check turned off: " +
@@ -721,10 +723,12 @@ llama_context::llama_context(
             // a FlashAttention op with a tail that the device holding the cache does not take (for example a head size
             // the CUDA tail passes have no combine kernel for) would be scheduled on the CPU and read the cache across
             // the bus at every step: refused instead of running that way silently. Whether a backend takes the op can
-            // depend on the number of queries (its kernel choice), so besides the reserved prompt graph the graphs of
-            // a few smaller batches are split (not allocated) and checked: decode, speculative verification widths
-            std::string err = tail_fa_on_cpu();
-            if (err.empty()) {
+            // depend on the number of queries (its kernel choice), so the graphs of a prompt ubatch and of a few smaller
+            // batches (decode, speculative verification widths) are split, without allocating, and checked: the
+            // scheduler's assignments are read right after the split (ggml_backend_sched_reserve resets them, so the
+            // graphs reserved above cannot be inspected any more)
+            std::string err;
+            {
                 llama_memory_context_ptr mctx = memory->init_full();
                 if (!mctx) {
                     throw std::runtime_error("failed to initialize memory module");
@@ -732,8 +736,8 @@ llama_context::llama_context(
                 const uint32_t n_ub = std::min(cparams.n_ctx, cparams.n_ubatch);
                 // one sequence and all of them; with a stream per sequence, a graph always spans every stream
                 for (const uint32_t n_seqs : { cparams.kv_unified ? 1u : cparams.n_seq_max, cparams.n_seq_max }) {
-                    for (const uint32_t n_per_seq : { 1u, 2u, 3u, 8u, 16u, 64u }) {
-                        if (!err.empty() || n_per_seq*n_seqs > n_ub) {
+                    for (const uint32_t n_per_seq : { 1u, 2u, 3u, 8u, 16u, 64u, n_ub/n_seqs }) {
+                        if (!err.empty() || n_per_seq == 0 || n_per_seq*n_seqs > n_ub) {
                             continue;
                         }
                         if (!graph_reserve(n_per_seq*n_seqs, n_seqs, n_seqs, mctx.get(), true)) {
@@ -798,16 +802,19 @@ llama_context::~llama_context() {
 }
 
 std::string llama_context::tail_fa_on_cpu() const {
+    const llama_kv_cache * kv = memory ? memory->get_kv_tail_cache() : nullptr;
     for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
         if (node.op != LLM_FUSED_OP_FLASH_ATTN || node.tensor->src[6] == nullptr) {
             continue;
         }
         ggml_backend_t     be  = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
         ggml_backend_dev_t dev = be ? ggml_backend_get_device(be) : nullptr;
+        // the split replaces the sources a backend has to copy in (here the cache views) by copies of its own, so where
+        // the cache lives is read from the cache
         const ggml_tensor * q  = node.tensor->src[0];
         const ggml_tensor * k  = node.tensor->src[1];
         const ggml_tensor * v  = node.tensor->src[2];
-        ggml_backend_buffer_t kbuf = k->view_src ? k->view_src->buffer : k->buffer;
+        ggml_backend_buffer_t kbuf = kv ? kv->layer_k_buffer(node.il) : nullptr;
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && kbuf && !ggml_backend_buffer_is_host(kbuf)) {
             return format("%s: FlashAttention with the exact tail is not available there for layer %d (K %s with head "
                     "size %" PRId64 ", V %s with head size %" PRId64 ", %" PRId64 " queries per sequence) and would run on "

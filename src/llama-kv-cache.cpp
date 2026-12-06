@@ -2755,6 +2755,15 @@ uint32_t llama_kv_cache::tail_used_slots(uint32_t strm) const {
     return n;
 }
 
+ggml_backend_buffer_t llama_kv_cache::layer_k_buffer(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    const ggml_tensor * k = layers[it->second].k;
+    return k->view_src ? k->view_src->buffer : k->buffer;
+}
+
 void llama_kv_cache::tail_reset(uint32_t strm) {
     auto & ts = tail_streams[strm];
     const uint32_t kv_size = get_size();

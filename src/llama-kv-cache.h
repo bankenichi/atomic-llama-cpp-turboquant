@@ -283,6 +283,9 @@ public:
     // rows of one stream that hold an exact copy, for tests and diagnostics
     uint32_t tail_used_slots(uint32_t strm) const;
 
+    // the buffer holding model layer il's K cache, or nullptr if this cache has no such layer
+    ggml_backend_buffer_t layer_k_buffer(int32_t il) const;
+
     // F16 views [n_embd_head', n_head_kv, S, ns] of the tail of the streams of sinfo (cf. get_k / get_v)
     ggml_tensor * get_tail_k(ggml_context * ctx, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * get_tail_v(ggml_context * ctx, int32_t il, const slot_info & sinfo) const;
