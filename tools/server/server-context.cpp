@@ -666,7 +666,9 @@ struct server_slot {
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - prompt.tokens.pos_next() - 2;
+        // the cache holds one cell per token: with M-RoPE an image takes fewer positions than tokens, so pos_next()
+        // alone let a verify batch overflow a nearly full context (no free slot, the request failed)
+        int n_draft_max = n_ctx - std::max<int>(prompt.n_tokens(), prompt.tokens.pos_next()) - 2;
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
