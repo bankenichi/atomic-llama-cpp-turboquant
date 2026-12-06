@@ -789,10 +789,16 @@ llama_context::~llama_context() {
     ggml_opt_free(opt_ctx);
 }
 
+// a FLASH_ATTN_EXT with the exact KV tail: ggml_flash_attn_ext_add_tail stores the tail in src[8] and src[9]
+// (src[6] and src[7] are upstream's indexed bias)
+static bool llama_fa_has_tail(const ggml_tensor * fa) {
+    return fa->op == GGML_OP_FLASH_ATTN_EXT && fa->src[8] != nullptr;
+}
+
 std::string llama_context::tail_fa_on_cpu() const {
     const llama_kv_cache * kv = memory ? memory->get_kv_tail_cache() : nullptr;
     for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
-        if (node.op != LLM_FUSED_OP_FLASH_ATTN || node.tensor->src[6] == nullptr) {
+        if (node.op != LLM_FUSED_OP_FLASH_ATTN || !llama_fa_has_tail(node.tensor)) {
             continue;
         }
         ggml_backend_t     be  = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
@@ -849,7 +855,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                         device_layer ? ggml_backend_dev_name(device_layer) : "none",
                         probe.name,
                         device_fused ? ggml_backend_dev_name(device_fused) : "none");
-                if (probe.op == LLM_FUSED_OP_FLASH_ATTN && node.tensor->src[6] != nullptr) {
+                if (probe.op == LLM_FUSED_OP_FLASH_ATTN && llama_fa_has_tail(node.tensor)) {
                     fa_tail_off_reason = format("layer %d's FlashAttention with the exact tail (head size %" PRId64 ", V %s) "
                             "is not available on %s and was assigned to %s", node.il, node.tensor->src[2]->ne[0],
                             ggml_type_name(node.tensor->src[2]->type),
