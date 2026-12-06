@@ -949,11 +949,13 @@ struct server_slot {
     }
 };
 
-// encode the mtmd chunk at idx, batched with as many of the next chunks as possible
+// encode the mtmd chunk at idx of input_tokens, batched with as many of the next chunks as possible
 // returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+// mtmd_batch_get_output_embd() finds a chunk by its address, so the chunks encoded here must be the ones of the token
+// list the caller decodes: a context-shift reprefill replays a clone of the prompt (other chunk objects, other
+// indices after the erased window), not the task's tokens
+static int encode_mtmd_chunk(const server_slot & slot, const server_tokens & input_tokens, mtmd::batch_ptr & mbatch, size_t idx) {
     const auto & mctx = slot.mctx;
-    const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
     mbatch.reset(mtmd_batch_init(mctx));
@@ -1075,7 +1077,7 @@ static int process_mtmd_chunk(
 
     // otherwise, the batch is either uninitialized or is used up
     // we need to create & encode a new batch
-    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+    if (encode_mtmd_chunk(slot, input_tokens, mbatch, idx) != 0) {
         return -1;
     }
 
@@ -4050,6 +4052,8 @@ private:
                         }
                     }
                     batch.clear();
+                    // the media batch holds the chunks of `retained`, which ends with this block
+                    slot.mbatch.reset();
 
                     if (!reprefill_ok) {
                         rollback.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -4904,7 +4908,7 @@ private:
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    res = encode_mtmd_chunk(slot, input_tokens, slot.mbatch, cur_token_idx);
                 });
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }
