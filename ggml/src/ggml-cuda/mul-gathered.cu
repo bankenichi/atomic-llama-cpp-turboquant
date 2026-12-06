@@ -37,6 +37,10 @@ static std::atomic<int64_t> g_total_unfused{0};
 static std::atomic<int64_t> g_total_graphs{0};
 static thread_local int64_t t_graph_fused   = 0;
 static thread_local int64_t t_graph_unfused = 0;
+// set by the first gather that belongs to a binary-factor bank (bank_gather): the stderr lines and the exit handler
+// exist only in a process that runs such banks, so another model's gather that happens to be reshaped (an F16
+// embedding table, for example) prints nothing. The counters above count every candidate, for the operator tests.
+static std::atomic<bool>    g_bank_seen{false};
 
 static void print_totals() {
     const int64_t f = g_total_fused.load(), u = g_total_unfused.load(), g = g_total_graphs.load();
@@ -57,6 +61,9 @@ void ggml_cuda_mul_gathered_graph_end() {
     }
     g_graphs++;
     g_total_graphs++;
+    if (!g_bank_seen.load(std::memory_order_relaxed)) {
+        return;   // no binary-factor bank seen in this process: silent
+    }
     // one line per distinct (fused, unfused) pattern, so every job shows what its graphs did without one line per token
     static std::mutex mtx;
     static std::set<std::pair<int64_t, int64_t>> seen;
@@ -127,6 +134,24 @@ static const ggml_tensor * mul_operand(const ggml_tensor * mul, const ggml_tenso
     return a;
 }
 
+// a gather of a binary-factor bank's scales (llama-factored.h): the table is a [n, 1, n_expert] scale tensor reshaped
+// to [n, n_expert], or the gathered rows multiply the output of an S1_32 MUL_MAT_ID (s_post). Either alone identifies
+// the bank; both are checked because a scheduler copy of the table (an input from another backend) loses the reshape.
+static bool bank_gather(const ggml_tensor * gr, const ggml_tensor * mul, const ggml_tensor * rs) {
+    const ggml_tensor * table = gr->src[0];
+    const ggml_tensor * src   = table != nullptr && table->op == GGML_OP_RESHAPE ? table->src[0] : nullptr;
+    if (src != nullptr && ggml_n_dims(src) == 3 && src->ne[0] == table->ne[0] && src->ne[1] == 1 &&
+            src->ne[2] == table->ne[1]) {
+        return true;
+    }
+    if (mul != nullptr) {
+        const ggml_tensor * other = mul->src[0] == rs ? mul->src[1] : mul->src[0];
+        return other != nullptr && other->op == GGML_OP_MUL_MAT_ID && other->src[0] != nullptr &&
+            other->src[0]->type == GGML_TYPE_S1_32;
+    }
+    return false;
+}
+
 static bool is_view_or_noop(const ggml_tensor * t) {
     return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_VIEW ||
         t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
@@ -178,12 +203,16 @@ int ggml_cuda_try_fuse_mul_gathered(ggml_backend_cuda_context & ctx, const ggml_
         return 0;   // not a scale gather (token embeddings, output rows)
     }
     const int mul_i = use_i >= 0 && cgraph->nodes[use_i]->op == GGML_OP_MUL ? use_i : -1;
+    const ggml_tensor * rs = cgraph->nodes[rs_i];
+    if (!g_bank_seen.load(std::memory_order_relaxed) &&
+            bank_gather(node, mul_i >= 0 ? cgraph->nodes[mul_i] : nullptr, rs)) {
+        g_bank_seen.store(true, std::memory_order_relaxed);
+    }
     if (mul_i < 0) {
         count(false);
         return 0;
     }
-    const ggml_tensor * rs  = cgraph->nodes[rs_i];
-    ggml_tensor       * mul = cgraph->nodes[mul_i];
+    ggml_tensor * mul = cgraph->nodes[mul_i];
 
     bool ok = fusion_allowed && !off && gather_ok(node) && ggml_node_has_n_uses(cgraph, i, 1) &&
         // the RESHAPE is a view of the gather: ggml_node_has_n_uses refuses every view, so check its count directly

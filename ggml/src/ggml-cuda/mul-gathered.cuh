@@ -9,10 +9,11 @@
 // GET_ROWS and the MUL is a view or no-op (the graph builder, llama-factored.h, places each gather there); anything
 // else is computed unfused, never deferred, so no node is ever skipped without its result being written.
 // Returns the number of nodes after i that were computed with it (the MUL's distance from i), or 0.
-// Counted for every GET_ROWS that feeds a MUL through a RESHAPE: fused or left unfused (wrong types, other nodes in
-// between, fusion switched off). Per graph evaluation the counts are logged to stderr whenever they change, and the
-// process totals at exit; ggml_backend_cuda_mul_gathered_stats / _reset (proc addresses of the CUDA registry) expose
-// them to tests.
+// Counted for every GET_ROWS whose result is reshaped: fused or left unfused (wrong types, other nodes in between, a
+// consumer other than a MUL, fusion switched off); ggml_backend_cuda_mul_gathered_stats / _reset (proc addresses of the
+// CUDA registry) expose the counts to tests. Once a gather of a binary-factor bank has been seen in the process (its
+// table a reshaped [n, 1, n_expert] scale, or its MUL's other operand an S1_32 MUL_MAT_ID), the per-graph counts are
+// logged to stderr whenever they change and the process totals at exit; other models print nothing.
 int ggml_cuda_try_fuse_mul_gathered(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, bool fusion_allowed);
 
 void ggml_cuda_mul_gathered_graph_begin();
