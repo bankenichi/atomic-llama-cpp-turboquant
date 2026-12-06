@@ -126,6 +126,8 @@ changes, require:
 - `docs/development/performance-features.md` — runtime performance switches.
 - `docs/development/ternary-performance-tuning.md` — validated 32K/64K/128K
   Bonsai profiles, quality gates, rejected settings, and confirmation medians.
+- `docs/development/packed-factor-experts.md` — binary-factor experts (`S1_32`):
+  file format, the type id and its collision rule, kernels, switches, tools, tests.
 - `NOTICE.md` — lineage and attribution.
 
 ## Conventions

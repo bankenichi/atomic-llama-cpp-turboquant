@@ -46,7 +46,7 @@ upstream/Prism merges.
   KV formats never written to model files. `test-gguf` checks raw 43/45/46 and the
   rejection of 44. AGENTS.md requirement 7 was updated to say this.
 - Prism IDs: `PQ2_0` 142 (the fork's former Q2_0_G128, same layout), `PTQ1_0` 143,
-  `PQ2_0M` 145 (KV only). Fork IDs 240-244 unchanged. `GGML_TYPE_COUNT` = 245.
+  `PQ2_0M` 145 (KV only). Fork IDs 240-244 unchanged. `GGML_TYPE_COUNT` = 245. (Later: Prism's `PQ1_0` 144 with the 2026-11-29 Prism merge, and the fork's `S1_32` 245 for binary-factor experts, `GGML_TYPE_COUNT` = 246; see `packed-factor-experts.md`.)
 - `llama_ftype`: Prism PQ2_0 141, PQ2_0_LEGACY 142 (the fork's old value, still
   loads), PTQ1_0 143; fork TQ 240/241. gguf-py follows `llama.h` (Prism's python
   128/129 disagree with its own C side).
