@@ -85,3 +85,6 @@ Details, decisions and validation: [`upstream-convergence-2026-12.md`](upstream-
 | MTP from a separate qwen4exp head | Upstream MTP graph for qwen4exp | Draft context keeps the target's `n_rs_seq`; unallocated replay inputs skipped (`baffa141e`) | Qwen4-35B-A3B + MTP GGUF: 143/152 drafts |
 | Speculative driver | Inkling 2 DSpark Markov context (own subclass) | Fork driver kept; not adopted | CTest speculative tests |
 | Qwen4 (`qwen4` pre-tokenizer, template) | #33626 | Adopted | Qwen4-35B-A3B loads and answers (main cannot) |
+| Vision context shift, reprefill with a retained image | `mtmd_batch` finds encoded chunks by address | Broken before this merge (also on `main`): the reprefill encoded the task's chunk, not the replayed clone's. Fixed in `fc338e841` | Bonsai + DSpark, Gemma Turbo + assistant, Qwen 3.6 Turbo + NextN at context 1024 with an image (review round) |
+| L8V GDN verify kernel (`GGML_CUDA_GDN_L8`) | Replay keeps one state (`K = 1`) | Unreachable from the graphs (needs `K > 1` snapshot slots); marked in code and docs, kept for `test-backend-ops` | `GATED_DELTA_NET` 132/132 (RTX 5080, GTX 1080) |
+| SYCL delta-net replay | Upstream replay op, no SYCL kernel | SYCL refuses it (CPU fallback, logged once); doc updated; not built here | none (no SYCL device) |

@@ -1,7 +1,8 @@
 # Upstream convergence, 2026-12
 
-Status: **for owner review**. Merged, built (CPU, CUDA `sm_120a` and `sm_61`), tested; see [Validation](#validation)
-and [Not verified](#not-verified). Branch `integration/upstream-2026-12`; `main` was not moved.
+Status: **for owner review**. Merged, built (CPU, CUDA `sm_120a` and `sm_61`), tested; the review's items are answered
+in [Review round](#review-round). See [Validation](#validation) and [Not verified](#not-verified). Branch
+`integration/upstream-2026-12`; `main` was not moved.
 
 Written by an AI agent (Claude Opus 5.5). Method and format follow
 [`upstream-convergence-2026-11.md`](upstream-convergence-2026-11.md); the capability rows are in
@@ -19,6 +20,7 @@ Written by an AI agent (Claude Opus 5.5). Method and format follow
 | Distance | 380 upstream commits, 784 fork commits |
 | Merge commit | `eb83ed72a` (95 conflicted files: 27 modify/delete, 68 content) |
 | Fixes after the merge | `6d01b79c3` (server media markers), `baffa141e` (replay inputs of MTP graphs), `660a862d5` (KV tail check), see [Fixes found by the tests](#fixes-found-by-the-tests) |
+| Review round | `fc338e841` and `a3b82772c` (vision context shift, both broken on `main` too), `61f4196c3` (review answers), see [Review round](#review-round) |
 
 One real merge commit; upstream history and authorship arrive intact. Build fixes that the merge itself needed
 (scale arguments, renamed fields, MSVC) are part of the merge commit, since the merge does not compile without them.
@@ -137,9 +139,10 @@ KV 240-242, TQ3/TQ4 weights 243/244, `S1_32` 245). The fork's `GGML_TYPE_COUNT` 
 - **kv-tail fixtures.** With the merged generator the synthetic models of `test-llama-archs` are about ten times more
   KV-sensitive (a turbo3 cache moves the logits by 0.1-0.2 instead of about 1e-2), and the all-exact tail missed the
   absolute 1e-4 bound of check (a) on every seed. Shown on both sides: the merged `test-kv-tail` on main's fixture
-  gives main's numbers, main's binary fails on the new fixture. The fixtures now use generator weights 0.03 (seed 22,
-  every separation at least 20x its requirement) and 0.12 for the K-sensitive set (seed 1; at the old 0.4 four seeds
-  of six failed the (c) separation).
+  gives main's numbers, main's binary fails on the new fixture. The fixtures now use generator weights 0.03 (seed 22;
+  the separations at least 13x their 5x rule, check (a) 1.7x below its 1e-4 ceiling) and 0.12 for the K-sensitive set
+  (seed 1; at the old 0.4 four seeds of six failed the (c) separation). The margins of both sets, before and after, are
+  recorded in the header of `test-kv-tail.cpp`.
 
 ## Fixes found by the tests
 
@@ -148,11 +151,22 @@ KV 240-242, TQ3/TQ4 weights 243/244, `S1_32` 245). The fork's `GGML_TYPE_COUNT` 
 | `6d01b79c3` | Qwen 3.6 MTP regression stack, image request: HTTP 400 "number of media markers in the prompt (0) does not match number of media files (1)" | Since the merge the server takes media markers only from prompt parts the template renderer marked as media. This model's template rewrites user text with `content.replace(...)`, which returns the marker without its mark | When the marked parts do not hold one marker per file, search all parts for the marker text (a random string of the process); used only when that finds exactly one per file. Logs a warning |
 | `baffa141e` | Qwen4-35B-A3B with its MTP GGUF: abort in `ggml_backend_buffer_get_type` on the first request | The draft context of a separate qwen4exp MTP head has `rs_replay` (it keeps the target's `n_rs_seq`), so its recurrent input creates `rep_n`/`rep_cols`; the MTP graph has no delta-net layer, the tensors are never allocated, and `set_input_rep` wrote into them | `set_input_rep` returns when neither tensor has a buffer |
 | `660a862d5` | `test-kv-tail --gpu`: "head size 96 with the tail and -fa on was accepted" | The start-up checks in `llama-context.cpp` still looked for the tail in `src[6]` | Look in `src[8]` |
+| `fc338e841` (review round) | The vision context-shift run the review asked for: Bonsai + DSpark + mmproj at context 1024, HTTP 500 "context shift reprefill failed; the original context was restored", **on `main` too** (also on the CPU with a small Qwen2.5-VL model, both builds) | A reprefill (Turbo K, M-RoPE, hybrid memory) replays a clone of the prompt; `encode_mtmd_chunk` took the image chunk from the task's tokens, and `mtmd_batch_get_output_embd` finds a chunk by its address, so the clone's image was never found. Not a merge regression: every reprefill shift with a retained image failed on `main` | `encode_mtmd_chunk` encodes from the token list being decoded; the media batch is reset after a reprefill (it held the clone's chunks) |
+| `a3b82772c` (review round) | The same run after `fc338e841`: the first reprefill succeeded, then "failed to find a memory slot for batch of size 5" and HTTP 500 "speculative batch index 2 is not inside the current sub-batch"; DSpark was disabled for the server. Latent on `main` (its first reprefill already failed) | The draft limit was `n_ctx - pos_next()`; with M-RoPE an image takes fewer positions than tokens, so near the end of the context the verify batch was larger than the free cells | The limit takes the larger of the token count and the next position |
 
 ## Capabilities not preserved or changed
 
 - Prism's ARC-LAB GDN replay is no longer used by the graphs (upstream's replay replaces it); the SYCL kernels for it
-  remain but SYCL runs upstream's replay ops on the CPU.
+  remain but SYCL runs upstream's replay ops on the CPU. What SYCL users lose: with a drafter (MTP, DSpark) on a
+  delta-net model, every delta-net layer's state update of the speculative context runs on the CPU (the SYCL backend
+  logs it once); plain decoding keeps the SYCL kernels. Not measured (no SYCL device); `docs/backend/SYCL-bonsai.md`
+  says so and no longer documents the removed `LLAMA_GDN_REPLAY` switch.
+- The L8V GDN verify kernel (`cuda-gdn-verify.md`, opt-in `GGML_CUDA_GDN_L8=1`, off by default) needs more than one
+  snapshot slot, and no graph builds a GDN op with snapshot slots any more (the replay keeps one state, `K = 1`), so it
+  and the other `K > 1` CUDA variants are reached only by `test-backend-ops`. Marked unreachable in the code, in
+  `ggml.h` and in `cuda-gdn-verify.md` rather than ported to the replay: it was off by default, its measured
+  model-level effect was 0.99-1.02x, and the replay path runs verify batches of up to 13 tokens as fast as `main`'s
+  snapshot path (see [Review round](#review-round)).
 - GDN rows mode (`src[6]` state rows) is no longer emitted by the graphs; upstream reads states in place. The op
   option stays for the CPU backend and is refused elsewhere.
 - The fork's single-slot direct state gather in `build_rs` is gone (upstream's in-place reads cover the case).
@@ -182,21 +196,43 @@ Blackwell card with 16 GB (`sm_120a`). "main" below is `37e4b8d8e`, built from t
 | Qwen4-35B-A3B Heretic (qwen4exp, 41 GB) + its MTP GGUF as `draft-mtp` drafter + mmproj, `--n-cpu-moe 28` | pass with `baffa141e` (main cannot load it: pre-tokenizer `qwen4` unknown): `42` 2/2; counting 143/152 drafts accepted at 83 tokens/s; image "Men Walk on Moon" 1/6; follow-up after the image 96/106; 9.5 GB on the card |
 | Qwen3.8-Flash-Next IQ3_XXS (qwen4exp, 76 GB), experts of layers 0-39 on the CPU (`-ot`), context 4096, Q8_0 KV | loads and generates with both builds: `42`, the same counting text; 26.3 tokens/s (main 26.2), prompt 35 tokens/s (main 27) |
 | Flash-Next perplexity, 4 WikiText-2 chunks of 2048, F16 KV, same `-ot` | merged 2.0395 vs main 2.0413; KL divergence merged vs main 0.0117 (same top token 97.4 %). Controls with main's build against its own logits: a repeat 0.000000 (100 %), ubatch 256 instead of 512 0.0119 (97.4 %). The drift is the size of a change of summation order alone (MoE routing flips), not a loss |
-| `windows-cuda.yml` (Windows, CUDA 12.8, `sm_61` + `sm_120`) | green at `660a862d5`, the last code commit |
+| `windows-cuda.yml` (Windows, CUDA 12.8, `sm_61` + `sm_120`) | green at `660a862d5`, the last code commit of the first round; the review round's run is in [Review round](#review-round) |
 
-Not repeated at the fix commits: the operator suites (the fixes touch only `src/` and the server). The exact-model rows
-are from `baffa141e` (Gemma, Qwen 3.6, Qwen4) and the merge commit (Flash-Next); `660a862d5` changes only the tail
-start-up check.
+The rows above are from the first round: the exact-model rows from `baffa141e` (Gemma, Qwen 3.6, Qwen4) and the merge
+commit (Flash-Next). The operator suites, the Pascal card, the Bonsai stack and the speed measurements of the review
+round follow below.
+
+## Review round
+
+Review: [`reviews/2026-12-upstream-convergence--claude-sonnet-5.5.md`](reviews/2026-12-upstream-convergence--claude-sonnet-5.5.md)
+(no Critical finding). Answered by an AI agent (Claude Opus 5.5). "main" is `37e4b8d8e` built the same way; the GPU
+runs are on the RTX 5080 class card. The Bonsai stack is the "Recommended launch" of
+[`bonsai-dspark-turboquant.md`](bonsai-dspark-turboquant.md) with the owner target (LowDeg Q2_0), the Q4_1 DSpark
+sidecar at depth 4, the Q8_0 mmproj, Turbo3/Turbo3 target KV, Q8_0 draft KV, context 32768. Requests at temperature 0;
+speeds are decode tokens/s, the median of three 400-token answers in one server.
+
+| Item | Outcome |
+|---|---|
+| Important 1: Bonsai + DSpark + mmproj vs `main` | Same answers and draft counts: `42` (0/8 drafts accepted both), counting to 60 (134/144 both), the image headline "MEN WALK ON MOON / ASTRONAUTS LAND ON PLAIN; ..." (9/64 both), the follow-up after the image (87/92 both). A 400-token explanation diverges at character 479 of about 1,700 (drafts 248/601 vs 244/614): a near tie, the same place where `main`'s own text with and without the drafter diverges (485) and the branch's with raw gates on and off (485). Speed with DSpark 139.2 / 137.8 / 139.5 tokens/s at `660a862d5` / `61f4196c3` / `a3b82772c` against `main`'s 136.1 (+1 to +2.5 %). Without a drafter 89.8 / 89.7 / 89.6 against 91.1 / 90.9 / 90.8 in three interleaved server pairs: **1.3 % slower**, cause not isolated (raw gates are on in both) |
+| Important 2: Pascal (`sm_61`) | Run on the GTX 1080 (package built at `660a862d5`; later commits change CUDA sources only in comments): `S1_32` 405/405, `MUL_GATHERED_ROWS` 49/49, FA tail 302/302, `GATED_DELTA_NET` 132/132, `test-kv-tail --gpu` OK on both fixture sets, factored/packed/model tests pass, whole `test-backend-ops` suite 25,983/25,983 |
+| Important 3: L8V verify kernel | Marked unreachable, not ported (see [Capabilities not preserved](#capabilities-not-preserved-or-changed)). Verify batches of 8-16 tokens: DSpark clamps to its trained block of 4, so n-gram drafting (`ngram-simple`, up to 12 drafts, verify batches up to 13 tokens) on the Bonsai target: the same output and drafts (797/989) on both builds, 278.8 tokens/s against `main`'s 279.3 (`main` writes 13 snapshot slots, the branch replays) |
+| Important 4: raw gates off under `rs_replay` | Accepted knowingly. Bonsai without a drafter: raw gates on 89.8, off 89.2 tokens/s (0.7 %, an upper bound for what speculative decoding loses); with DSpark the branch is faster than `main` anyway. Qwen 3.6 NextN: spec 78.0 vs `main` 78.2, no drafter 65.3 vs 66.6, raw off 66.0 (CPU-bound MoE, run-to-run spread about 3 tokens/s). Qwen4-35B-A3B Heretic: its merged `ssm_beta_alpha` tensor never takes raw gates; MTP 79.1 vs no drafter 56.2 tokens/s; `main` cannot load it |
+| Important 5: SYCL | Doc fixed (no `LLAMA_GDN_REPLAY`; with a drafter the delta-net updates run on the CPU; not measured); the SYCL backend logs once when it refuses a replay op. SYCL not built here |
+| Important 6: vision context shift, DSpark past 4096 | Context 1024 with the image in the prompt, counting to 400. **Failed on `main` and on the merge** (HTTP 500 at the first reprefill); fixed by `fc338e841` and `a3b82772c`. At `a3b82772c`: Bonsai + DSpark three reprefill shifts with the image kept, counting to 377 without a gap, 1,118/1,121 drafts accepted; a kept prefix ending inside the image snapped past it (`n_keep` 8 -> 304); then `42` and the headline in the same server. Gemma 4 Turbo + assistant: two reprefill shifts, counting to 302, 932/932 drafts. Qwen 3.6 Turbo + NextN: three shifts, counting to 302, 850/1,093 drafts. Gemma 4 with a q8_0 cache (in-place shift, no drafter): as `main` (the same counting to 302 across two shifts, `n_keep` snapped 9 -> 135; after the snapped shift has evicted the instruction both builds slip once, at different numbers). DSpark past 4096: a 6,006-token prompt, 30/30 records repeated exactly, 321/340 drafts accepted at positions 6,006-6,413, identical to `main`; a 3,848-token prompt crossing 4096 while drafting, identical output (712/744 vs 710/752 drafts) |
+| Minor 1, 3, 4, 7 | Comments at the MMA `type_K == type_V` assert and the replay-input guard; `segs` restored before the throw; ARC-LAB replay and rows mode marked unreachable in `ggml.h` (`61f4196c3`) |
+| Minor 2 | A tail on an attention with a bias is refused at context creation (exception in the graph build at reserve) instead of aborting |
+| Minor 5 | Old and new margins of both `test-kv-tail` fixture sets recorded in its header; the tightest is check (a) on the base set, 1.7x below its ceiling (was 5.1x) |
+| Minor 6 | At `61f4196c3` on the RTX 5080: `S1_32` 405/405, gathered 49/49, no-fuse 353/353, FA tail 302/302, mask scan 34/34, sparse 29/29, GDN 132/132, `test-kv-tail --gpu` 6/6, factored/packed/model tests pass, whole suite 26,151/26,151. CPU: CTest 83/83 at `a3b82772c`, `test-backend-ops -b CPU` 30,710/30,710 (`a3b82772c` changes only the server) |
+| Required regressions at `a3b82772c` | Gemma 4 + assistant + mmproj: 2/2, 146/146, 4/4, 100/100; Qwen 3.6 NextN + mmproj: 2/2, 138/162, 4/4, 94/110 (the same as at `baffa141e` and on `main`) |
 
 ## Not verified
 
 - Metal, SYCL, Vulkan, HIP and MUSA were not built. Their GDN changes (Metal: upstream's kernel; SYCL: refusals) and
   the FA instance filters of HIP/MUSA are untested.
-- Pascal (`sm_61`): the build is complete and packaged, but the Pascal test machine was offline during this round, so
-  the operator suite, the `S1_32`/tail cases and the model tests did not run there. The Pascal-specific merges (DP4A
-  mmvq table, the fork's PQ2_0 ordered mat-vec, Pascal FA rules) are covered only by the `sm_120a` runs and the build.
-- Speed: only the request timings above; no benchmark of the GDN replay split against upstream's single kernel, and
-  no measurement of what the raw gates cost when they are off under `rs_replay`.
+- Pascal (`sm_61`): run in the review round (see there) with the package built at `660a862d5`; the later commits change
+  CUDA sources only in comments. No exact model was run on the Pascal card.
+- Speed: no isolated benchmark of the GDN replay split against upstream's single kernel. Bonsai without a drafter
+  decodes 1.3 % slower than `main` (review round); the cause is not isolated.
 - Flash-Next's MTP draft head is not in the tested file; MTP was checked with Qwen 3.6 (embedded) and Qwen4 (separate
   file).
-- The DFlash/DSpark/EAGLE stacks (Bonsai, Gemma EAGLE3) were not rerun; their unit tests in CTest pass.
+- The Gemma EAGLE3 stack was not rerun; its unit tests in CTest pass. DFlash (as opposed to DSpark) was not run.
