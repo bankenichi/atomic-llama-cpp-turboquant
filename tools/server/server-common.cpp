@@ -1253,26 +1253,43 @@ server_tokens process_mtmd_chat_prompt(
             segs.push_back({ false, text });
         }
     };
-    for (const auto & part : prompt.parts) {
-        if (!part.is_media()) {
-            add_text(part.text);
-            continue;
-        }
-        size_t start = 0;
-        size_t pos;
-        while ((pos = part.text.find(marker, start)) != std::string::npos) {
-            if (pos > start) {
-                add_text(part.text.substr(start, pos - start));
+    // search_all: also look for the marker in unmarked parts (fork fallback, see below)
+    auto split_parts = [&](bool search_all) {
+        segs.clear();
+        for (const auto & part : prompt.parts) {
+            if (!part.is_media() && !search_all) {
+                add_text(part.text);
+                continue;
             }
-            segs.push_back({ true, "" });
-            start = pos + marker.size();
+            size_t start = 0;
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    add_text(part.text.substr(start, pos - start));
+                }
+                segs.push_back({ true, "" });
+                start = pos + marker.size();
+            }
+            if (start < part.text.size()) {
+                add_text(part.text.substr(start));
+            }
         }
-        if (start < part.text.size()) {
-            add_text(part.text.substr(start));
+        return (size_t) std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    };
+
+    size_t n_media = split_parts(false);
+    if (n_media != files.size() && !marker.empty()) {
+        // fork: a template that rewrites the user text with string methods (e.g. content.replace(...) in some Qwen 3.6
+        // fine-tune templates) returns the marker without its media mark. The marker is a random string of this
+        // process, so a text search finds exactly the inserted markers (the behavior before the marks); used only
+        // when it finds one marker per file.
+        const size_t n_text = split_parts(true);
+        if (n_text == files.size()) {
+            LOG_WRN("%s: the chat template dropped the media mark of %zu of %zu media markers; found them by text search\n",
+                    __func__, files.size() - n_media, files.size());
+            n_media = n_text;
         }
     }
-
-    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
     if (n_media != files.size()) {
         throw std::runtime_error(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
     }
