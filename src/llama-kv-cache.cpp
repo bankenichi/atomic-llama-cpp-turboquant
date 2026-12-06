@@ -2786,9 +2786,10 @@ void llama_kv_cache::tail_reset(uint32_t strm) {
 }
 
 void llama_kv_cache::tail_mark_may_miss(llama_seq_id seq_id) {
+    // called before the callers' range asserts: an invalid id is left to them (bitset::set would throw)
     if (seq_id < 0) {
         tail_may_miss.set();
-    } else {
+    } else if ((size_t) seq_id < tail_may_miss.size()) {
         tail_may_miss.set((size_t) seq_id);
     }
 }
