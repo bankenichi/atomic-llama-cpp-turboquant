@@ -7248,6 +7248,137 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// MUL_MAT with large activations (the dense factored feed-forward of Qwen3.5-9B multiplies 2-D S1_32 weights): values of
+// about `act` and one massive channel per row, as test_mul_mat_id_large below
+struct test_mul_mat_large : public test_mul_mat {
+    const float act;
+    test_mul_mat_large(ggml_type type_a, int64_t m, int64_t n, int64_t k, float act)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }), act(act) {}
+    std::string vars() override { return test_mul_mat::vars() + ",act=" + std::to_string((int) act); }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        ggml_tensor * b = ggml_get_tensor(ctx, "b");
+        GGML_ASSERT(b && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b));
+        std::mt19937 rng(4322);
+        std::normal_distribution<float> nd(0.0f, act);
+        std::vector<float> row(b->ne[0]);
+        for (int64_t r = 0; r < ggml_nrows(b); ++r) {
+            for (float & v : row) { v = nd(rng); }
+            row[std::min<int64_t>(3, b->ne[0] - 1)] = (r % 2 ? -50.0f : 50.0f)*act;
+            ggml_backend_tensor_set(b, row.data(), r*b->nb[1], b->ne[0]*sizeof(float));
+        }
+    }
+};
+
+// MUL_MAT_ID with large activations, as real models produce them: values of about `act` and one massive channel
+// (element 3 of every row, 50*act, the sign alternating by row). For sign weights (S1_32) the sums then carry the
+// activations' full magnitude: with act = 2000 they reach about 1e5 and beyond, far past F16's 65504, so a route that
+// accumulates or stores in half precision shows up as inf/NaN instead of hiding behind small random inputs.
+struct test_mul_mat_id_large : public test_mul_mat_id {
+    const float act;
+    test_mul_mat_id_large(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k, float act)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, false, m, n, k), act(act) {}
+    std::string vars() override { return test_mul_mat_id::vars() + ",act=" + std::to_string((int) act); }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        ggml_tensor * b = ggml_get_tensor(ctx, "b");
+        GGML_ASSERT(b && b->type == GGML_TYPE_F32);
+        std::mt19937 rng(4321);
+        std::normal_distribution<float> nd(0.0f, act);
+        const int64_t nrows = ggml_nrows(b);
+        std::vector<float> row(b->ne[0]);
+        for (int64_t r = 0; r < nrows; ++r) {
+            for (float & v : row) { v = nd(rng); }
+            row[std::min<int64_t>(3, b->ne[0] - 1)] = (r % 2 ? -50.0f : 50.0f)*act;
+            ggml_backend_tensor_set(b, row.data(), r*b->nb[1], b->ne[0]*sizeof(float));
+        }
+    }
+};
+
+// binary-factor scale: an F16 table [n, E] gathered by flat expert ids [U*T], reshaped to [n, U, T] and multiplied
+// with activations [n, U or 1, T]. CUDA fuses the three into one kernel when only views lie between the gather and the
+// MUL; the result must equal the unfused ops' exactly (one F16-to-F32 conversion and one F32 multiply per element, so
+// the tolerance is 0), and on CUDA the fusion counters must show that the case fused, or fell back, as expected.
+struct test_mul_gathered_rows : public test_case {
+    enum mode_t { ADJACENT = 0, VIEWS_BETWEEN = 1, NODE_BETWEEN = 2, F32_TABLE = 3, CONT_BEFORE_MUL = 4 };
+    const int64_t n, E, U, T;
+    const bool bcast;   // activations broadcast over the slots ([n, 1, T])
+    const bool swap;    // gathered rows as the MUL's first operand (required with bcast: ggml_mul broadcasts its second operand only)
+    const mode_t mode;
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_GATHERED_ROWS"; }
+    std::string vars() override { return VARS_TO_STR6(n, E, U, T, bcast, swap) + ",mode=" + std::to_string((int) mode); }
+    bool run_whole_graph() override { return true; }
+    bool expect_fused() const { return mode == ADJACENT || mode == VIEWS_BETWEEN; }
+    test_mul_gathered_rows(int64_t n, int64_t E, int64_t U, int64_t T, bool bcast, bool swap, mode_t mode = ADJACENT)
+        : n(n), E(E), U(U), T(T), bcast(bcast), swap(swap), mode(mode) {
+        GGML_ASSERT(swap || !bcast);
+        GGML_ASSERT(swap || (mode != VIEWS_BETWEEN && mode != NODE_BETWEEN)); // the in-between node must follow the gather
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * table = ggml_new_tensor_2d(ctx, mode == F32_TABLE ? GGML_TYPE_F32 : GGML_TYPE_F16, n, E);
+        ggml_set_name(table, "table");
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, U*T);
+        ggml_set_name(ids, "ids");
+        const int64_t ua = bcast ? 1 : U;
+        // VIEWS_BETWEEN: the activations come as a 2-D tensor reshaped after the gather, as the model's normed input does
+        ggml_tensor * a = mode == VIEWS_BETWEEN ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, ua*T)
+                                                : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, ua, T);
+        ggml_set_name(a, "a");
+        ggml_tensor * g = ggml_get_rows(ctx, table, ids);
+        ggml_tensor * r = ggml_reshape_3d(ctx, g, n, U, T);
+        if (mode == VIEWS_BETWEEN) {
+            a = ggml_reshape_3d(ctx, a, n, ua, T);   // built after the gather: a view between the gather and the MUL
+        }
+        if (mode == NODE_BETWEEN) {
+            a = ggml_scale(ctx, a, 0.5f);           // built after the gather: a computed node between them
+        }
+        if (mode == CONT_BEFORE_MUL) {
+            r = ggml_cont(ctx, r);                  // the RESHAPE's consumer is not the MUL
+        }
+        ggml_tensor * out = swap ? ggml_mul(ctx, r, a) : ggml_mul(ctx, a, r);
+        ggml_set_name(out, "out");
+        return out;
+    }
+    static ggml_backend_reg_t cuda_reg() { return ggml_backend_reg_by_name("CUDA"); }
+    void initialize_tensors(ggml_context * ctx) override {
+        if (ggml_backend_reg_t reg = cuda_reg()) {
+            auto reset = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mul_gathered_reset");
+            if (reset) { reset(); }
+        }
+        std::mt19937 rng(77);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> v(ggml_nelements(t));
+                for (auto & x : v) { x = (int32_t) (rng() % E); }
+                ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t, -2000.0f, 2000.0f);
+            }
+        }
+    }
+    // called after the graph ran on the backend under test: exact agreement, and on CUDA the counters as expected
+    double max_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+            return 0.0;
+        }
+        auto stats = (void (*)(int64_t *, int64_t *, int64_t *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mul_gathered_stats");
+        if (!stats) {
+            printf("[MUL_GATHERED_ROWS] no fusion counters in this CUDA build ");
+            return -1.0;
+        }
+        int64_t fused = 0, unfused = 0, graphs = 0;
+        stats(&fused, &unfused, &graphs);
+        const bool ok = expect_fused() ? (fused >= 1 && unfused == 0) : (fused == 0 && unfused >= 1);
+        if (!ok) {
+            printf("[MUL_GATHERED_ROWS] expected %s, counters fused %lld unfused %lld ", expect_fused() ? "fused" : "unfused",
+                (long long) fused, (long long) unfused);
+            return -1.0;
+        }
+        return 0.0;
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -13735,6 +13866,125 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // sides of that boundary, including an odd row count above it for the row-pair tail.
     for (int64_t m : {6271, 6272, 6273}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 2, 1024, { 1, 1 }, { 1, 1 }));
+    }
+
+    // binary-factor experts (S1_32 sign factors). K is a rank or a width: always a multiple of 32, often not of
+    // 128 or 256 (320, 416, 480, 640), so the row tails of every kernel are exercised; 1-8 columns (decode) and 512.
+    for (int64_t k : { 32, 320, 416, 480, 512, 640, 1024, 2048 }) {
+        for (int n : { 1, 3, 8, 512 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_S1_32, GGML_TYPE_F32, 96, n, k, { 1, 1 }, { 1, 1 }));
+        }
+    }
+    // MUL_MAT_ID at the real bank shapes, sign(V)^T step (m = rank, k = width) then sign(U) step (m = width, k = rank),
+    // input per slot (b = false) as both steps have it:
+    //   Granite-1B at 0.974 bpw (32 experts, 8 used): in-bank 1024 x 1024 at rank 480, out-bank 1024 x 512 at rank 320
+    //   Granite-3B at 1.0 bpw (40 experts, 8 used): in-bank 1024 x 1536 at rank 576, out-bank 1536 x 512 at rank 352
+    //   OLMoE-1B-7B at 1.0 bpw (64 experts, 8 used): in-bank 2048 x 2048 at rank 992, out-bank 2048 x 1024 at rank 640
+    //   Qwen3.6-35B-A3B at the 0.67 target (256 experts, 8 used): in-bank 1024 x 2048 at rank 416, out-bank 2048 x 512 at 256
+    // K = 320, 352, 416, 480, 576, 992 are multiples of 32 but not of MMQ's 256-value step: their row tails are read past
+    // the row against zero-padded activations. Token counts: 1 and 8 (mat-vec, its MoE limit is 8), 9 and up the tiled
+    // kernel on Turing and later (S1_32 has no few-row MMQ), 512 (MMQ tiles, experts with no tokens).
+    {
+        struct factor_step { int n_mats; int n_used; int64_t m; int64_t k; };
+        const factor_step steps[] = {
+            {  32, 8,  480, 1024 }, {  32, 8, 1024,  480 }, {  32, 8,  320,  512 }, {  32, 8, 1024,  320 },
+            {  40, 8,  576, 1536 }, {  40, 8, 1024,  576 }, {  40, 8,  352,  512 }, {  40, 8, 1536,  352 },
+            {  64, 8,  992, 2048 }, {  64, 8, 2048,  992 }, {  64, 8,  640, 1024 }, {  64, 8, 2048,  640 },
+            { 256, 8,  416, 2048 }, { 256, 8, 1024,  416 }, { 256, 8,  256,  512 }, { 256, 8, 2048,  256 },
+        };
+        for (const factor_step & s : steps) {
+            for (int n : { 1, 4, 8, 9, 24, 32, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_S1_32, GGML_TYPE_F32, s.n_mats, s.n_used, false, s.m, n, s.k));
+            }
+        }
+        // input broadcast to the slots (b = true), and ids that do not start the ids tensor (ids_offset)
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_S1_32, GGML_TYPE_F32, 32, 8, true, 480, 16, 1024));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_S1_32, GGML_TYPE_F32, 32, 8, false, 480, 9, 1024, 0, true));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_S1_32, GGML_TYPE_F32, 256, 8, false, 1024, 512, 416, 0, true));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_S1_32, 480, 64, 8, 1, 1, false));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_S1_32, 992, 64, 8, 1, 1, false));
+        // the scales' fused gather-multiply (CUDA) at the bank widths, broadcast and per-slot activations, both orders
+        // the model's three placements: s_pre of the in-bank (broadcast input reshaped after the gather: views between),
+        // s_pre of the out-bank (per-slot input first: adjacent), s_post (adjacent), and the gathered rows first
+        using mg = test_mul_gathered_rows;
+        for (int64_t T : { 1, 8, 9, 64, 512 }) {
+            test_cases.emplace_back(new mg(1024, 32, 8, T, true,  true,  mg::VIEWS_BETWEEN));
+            test_cases.emplace_back(new mg( 512, 32, 8, T, false, false, mg::ADJACENT));
+            test_cases.emplace_back(new mg(1024, 32, 8, T, false, true,  mg::ADJACENT));
+            test_cases.emplace_back(new mg(1024, 32, 8, T, true,  true,  mg::ADJACENT));
+        }
+        test_cases.emplace_back(new mg(2048, 256, 8, 64, true, true, mg::VIEWS_BETWEEN));
+        // shapes it must not fuse: computed unfused, exactly, and counted as such
+        for (int64_t T : { 1, 9, 512 }) {
+            test_cases.emplace_back(new mg(1024, 32, 8, T, true,  true,  mg::NODE_BETWEEN));
+            test_cases.emplace_back(new mg( 512, 32, 8, T, false, true,  mg::NODE_BETWEEN));
+            test_cases.emplace_back(new mg( 512, 32, 8, T, false, false, mg::F32_TABLE));
+            test_cases.emplace_back(new mg(1024, 32, 8, T, true,  true,  mg::CONT_BEFORE_MUL));
+        }
+        // 2-D MUL_MAT at the dense Qwen3.5-9B bank widths and ranks (K = 4096, 3488, 12288, 3040; 3488 and 3040 are
+        // not multiples of the tiled kernel's 256-value step), large activations, both sides of every boundary
+        for (int64_t k : { 4096, 3488, 12288, 3040 }) {
+            for (int n : { 1, 8, 9, 64, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_large(GGML_TYPE_S1_32, 96, n, k, 2000.0f));
+            }
+        }
+        // and every other odd K of the four models' banks: 320, 352, 416, 576, 992
+        const factor_step large_odd_k[] = {
+            { 32, 8, 1024, 320 }, { 40, 8, 1536, 352 }, { 256, 8, 1024, 416 }, { 40, 8, 1024, 576 }, { 64, 8, 2048, 992 },
+        };
+        for (const factor_step & s : large_odd_k) {
+            for (int n : { 1, 8, 9, 24, 32, 64, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_id_large(GGML_TYPE_S1_32, s.n_mats, s.n_used, s.m, n, s.k, 2000.0f));
+            }
+        }
+        // large activations at every dispatch boundary: mat-vec up to 8 tokens, the tiled kernel from 9, its column
+        // tiles (16..128) and the next tile (129), 512; both products of Granite-1B's in-bank and Qwen3.6's out-bank
+        // (an F16 GEMM that overflowed on such inputs passed every small-input case above)
+        const factor_step large_steps[] = { { 32, 8, 480, 1024 }, { 32, 8, 1024, 480 }, { 256, 8, 2048, 256 } };
+        for (const factor_step & s : large_steps) {
+            for (int n : { 1, 8, 9, 16, 32, 64, 128, 129, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_id_large(GGML_TYPE_S1_32, s.n_mats, s.n_used, s.m, n, s.k, 2000.0f));
+            }
+        }
+        // K = 2048 in-banks with large activations (Qwen3.6 rank 416 over 256 experts, OLMoE-sized 64 experts), and ten
+        // times the activation scale on Granite's in-bank
+        const factor_step large_k2048[] = { { 256, 8, 416, 2048 }, { 64, 8, 1024, 2048 } };
+        for (const factor_step & s : large_k2048) {
+            for (int n : { 1, 8, 9, 64, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_id_large(GGML_TYPE_S1_32, s.n_mats, s.n_used, s.m, n, s.k, 2000.0f));
+            }
+        }
+        for (int n : { 1, 8, 9, 64, 512 }) {
+            test_cases.emplace_back(new test_mul_mat_id_large(GGML_TYPE_S1_32, 32, 8, 480, n, 1024, 20000.0f));
+        }
+        // the MTP draft heads: Flash-Next's (qwen4exp: 512 experts, 10 used, hidden 2560, expert width 640) at
+        // the 0.67 and 1.0 bpw ranks (in-bank 544 and 832, out-bank 320 and 480), and Qwen3.6-35B-A3B's at its 1-bpw ranks
+        // (640 and 384; its head's experts have its trunk's shapes). Both steps of both banks, the head's token counts:
+        // 1-3 drafted tokens and 8 (mat-vec), 9-512 (the catch-up batches of committed tokens); small and large inputs
+        const factor_step head_steps[] = {
+            { 512, 10,  544, 2560 }, { 512, 10, 1280,  544 }, { 512, 10,  320,  640 }, { 512, 10, 2560,  320 },
+            { 512, 10,  832, 2560 }, { 512, 10, 1280,  832 }, { 512, 10,  480,  640 }, { 512, 10, 2560,  480 },
+            { 256,  8,  640, 2048 }, { 256,  8, 1024,  640 }, { 256,  8,  384,  512 }, { 256,  8, 2048,  384 },
+        };
+        for (const factor_step & s : head_steps) {
+            for (int n : { 1, 2, 3, 8, 9, 24, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_S1_32, GGML_TYPE_F32, s.n_mats, s.n_used, false, s.m, n, s.k));
+            }
+            for (int n : { 1, 3, 8, 9, 64, 512 }) {
+                test_cases.emplace_back(new test_mul_mat_id_large(GGML_TYPE_S1_32, s.n_mats, s.n_used, s.m, n, s.k, 2000.0f));
+            }
+        }
+        // the in-bank's first step with its input broadcast to the 10 slots, and the scales' fused gather at the head's
+        // widths: s_pre of the in-bank (2560, views between), s_pre of the out-bank (640), s_post of both (1280, 2560)
+        for (int n : { 1, 3, 9 }) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_S1_32, GGML_TYPE_F32, 512, 10, true, 544, n, 2560));
+        }
+        for (int64_t T : { 1, 3, 9, 64 }) {
+            test_cases.emplace_back(new mg(2560, 512, 10, T, true,  true,  mg::VIEWS_BETWEEN));
+            test_cases.emplace_back(new mg( 640, 512, 10, T, false, false, mg::ADJACENT));
+            test_cases.emplace_back(new mg(1280, 512, 10, T, false, true,  mg::ADJACENT));
+            test_cases.emplace_back(new mg(2560, 512, 10, T, false, true,  mg::ADJACENT));
+        }
     }
 
     // ARC-LAB: ternary int8 coopmat GEMM path (Vulkan, GGML_VK_TERN_I8_MIN_N): rows % 128 == 0, several N incl. partial tiles
