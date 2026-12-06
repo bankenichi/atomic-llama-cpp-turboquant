@@ -65,10 +65,10 @@ A dense feed-forward (Qwen3.5) uses `blk.N.ffn_gate_up_{v,u}` and `blk.N.ffn_dow
 roles and no expert axis (scales `[n]`).
 
 The loader (`create_tensor_factored_exps`, `create_tensor_factored_ffn` in `llama-model.cpp`) reads the
-ranks from the file and checks every other dimension. It refuses a layer that has one bank only, a sign
-tensor that is not `S1_32`, a scale that is neither F16 nor F32, and a rank that is not a multiple of 32:
-a tensor of another type under these names would otherwise load and compute a matrix product with another
-meaning.
+ranks from the file and checks every other dimension. It refuses a layer that has one bank only, a bank
+with some of its four tensors missing, a sign tensor that is not `S1_32`, a scale that is neither F16 nor
+F32, and a rank that is not a multiple of 32: a tensor of another type under these names would otherwise
+load and compute a matrix product with another meaning.
 
 `llama-quantize` copies `S1_32` tensors and their scales unchanged and writes file type 245 when the input
 has them, so a packed file can be requantized for its other tensors.
@@ -109,6 +109,9 @@ checks the graph the model runs.
   bank), `q8` (default). Read in `ggml_cpu_init`. Tests and tools switch it between graph computations
   through the CPU backend's proc address `ggml_backend_cpu_set_s1_32_dot_mode` (0 Q8_0, 1 F32, 2 first
   product only, 3 second only); it is deliberately not in a public header.
+- `f32_v` and `f32_u` (modes 2 and 3) select the product by tensor name (`*_exps_v*`, `*_exps_u*`), so they
+  act on expert banks only: the dense banks (`ffn_gate_up_v`, `ffn_down_u`, ...) stay on the Q8_0 path under
+  them. They are measurement switches; `f32` covers every bank.
 
 ## CUDA
 
@@ -123,15 +126,21 @@ checks the graph the model runs.
   overflows.
 - Expert products in the tiled kernel use plain tiling instead of Stream-K, so a token's result does not
   depend on its batch (Stream-K split the K range at points of the MoE tile list that depend on how many
-  tokens the other experts got).
+  tokens the other experts got). This is the only batch invariance there is: the dense S1_32 MUL_MAT
+  (Qwen3.5's dense feed-forward) keeps Stream-K in the tiled kernel, so its K split depends on the batch, and
+  the switch from mat-vec (up to 8 columns) to the tiled kernel (9 and more) changes the float summation order
+  of every token. A micro-batch of up to 8 tokens and a larger one therefore differ in the last bits (in the
+  validation below, GPU dense against GPU packed differs in the third digit between micro-batch 8 and 512).
 - Fused scale gathers (`mul-gathered.cu`): GET_ROWS of an F16 scale table -> RESHAPE -> MUL in one kernel,
   bit-identical to the unfused ops. It fires only when every node between the gather and its MUL is a view
-  or a no-op; anything else is computed unfused, never deferred. Each new per-graph pattern prints
+  or a no-op; anything else is computed unfused, never deferred. Every GET_ROWS whose result is reshaped is
+  counted (fused or left unfused); tests read the counters through the CUDA registry proc addresses
+  `ggml_backend_cuda_mul_gathered_stats` and `ggml_backend_cuda_mul_gathered_reset`. Once the process has
+  met a gather of a binary-factor bank (its table a reshaped `[n, 1, n_expert]` scale, or its MUL's other
+  operand an S1_32 MUL_MAT_ID), each new per-graph pattern prints
   `ggml_cuda: S1_32 scale gathers in a graph: F fused, U left unfused` to stderr and the totals print at
-  exit; tests read the counters through the CUDA registry proc addresses
-  `ggml_backend_cuda_mul_gathered_stats` and `ggml_backend_cuda_mul_gathered_reset`.
-- HIP and MUSA: not supported (`supports_op` is false; the tiled kernel and its instance are compiled out).
-  Metal, Vulkan and SYCL have no S1_32 kernels; the scheduler runs those ops on the CPU.
+  exit; a model without such banks prints nothing (an F16 embedding gather that is reshaped is counted, not
+  printed).
 
 Switches (each prints one line when set; all off by default):
 
@@ -140,6 +149,23 @@ Switches (each prints one line when set; all off by default):
 | `GGML_CUDA_S1_32_MMQ=0` | batched S1_32 products through the cuBLAS F32 route instead of the tiled kernel |
 | `GGML_CUDA_S1_32_STREAM_K=1` | Stream-K for S1_32 expert products (faster on some shapes, not batch-invariant) |
 | `GGML_CUDA_MUL_GATHERED=0` | no fused scale gathers (also off with `GGML_CUDA_DISABLE_FUSION=1`) |
+
+## Other backends
+
+S1_32 has kernels on the CPU and CUDA only. Every other backend refuses its ops in `supports_op`; the model
+loader asks the same question when it places a weight (a MUL_MAT_ID or MUL_MAT probe), so the S1_32 weights
+stay in host memory and the scheduler runs their products on the CPU. Checked by reading the code; none of
+these backends was built or run for this work.
+
+| backend | where S1_32 is refused |
+|---|---|
+| Metal | explicit check at the top of `ggml_metal_device_supports_op` (its GET_ROWS and mat-mul checks exclude types by list and would otherwise claim S1_32) |
+| Vulkan | explicit check at the top of `ggml_backend_vk_device_supports_op` (its type lists already leave S1_32 out, except a same-type copy) |
+| SYCL | explicit check at the top of `do_ggml_backend_sycl_device_supports_op` (its SET_ROWS check excludes types by list) |
+| HIP, MUSA | the S1_32 cases of the CUDA `supports_op` (MUL_MAT, MUL_MAT_ID, GET_ROWS) and of the tiled kernel are compiled out |
+| OpenCL, CANN, WebGPU, zDNN, ZenDNN, OpenVINO, Hexagon, ET | their checks for GET_ROWS, MUL_MAT and MUL_MAT_ID (where they have these ops) list the accepted types; S1_32 is not among them |
+| BLAS | accepts a MUL_MAT of 32 or more tokens for any type with a float conversion: a dense S1_32 bank is then computed as +-1 floats times F32 activations (the float reference path's arithmetic); no MUL_MAT_ID |
+| RPC | `supports_op` is true for every op (as upstream), so the server's backend decides: it must be the CPU or CUDA for a packed model |
 
 ## Tools
 
@@ -159,8 +185,8 @@ Switches (each prints one line when set; all off by default):
 | `test-quantize-fns` | skips S1_32 (its error bounds for real values do not apply to a sign-only type) |
 | `test-backend-ops` | S1_32 MUL_MAT, MUL_MAT_ID (bank shapes of every family, 1-512 tokens, both sides of each dispatch boundary, large activations), GET_ROWS; `MUL_GATHERED_ROWS` with tolerance 0 and, on CUDA, the fusion counters |
 | `test-factored-experts` (and `-f32`) | the op sequence of `llama-factored.h` against a double reference and against F32 MUL_MAT_ID over the dense matrices, CPU Q8_0 and float paths, then every GPU of the build |
-| `test-packed-experts` | a small Granite-MoE model dense and packed through llama: equal logits on the float path, activation-quantization noise on the Q8_0 path, the fully offloaded GPU run against the CPU, the loader's refusals |
-| `test-factored-model` | test-llama-archs' random qwen35, qwen35moe, olmoe and qwen4exp models packed and dense, first layer and all layers, the MTP draft heads in an MTP context, the loader's refusals (CPU) |
+| `test-packed-experts` | a small Granite-MoE model dense and packed through llama: equal logits on the float path, activation-quantization noise on the Q8_0 path, the fully offloaded GPU run against the CPU, the loader's refusals (each must be the loader's message for its defect) |
+| `test-factored-model` | test-llama-archs' random qwen35, qwen35moe, olmoe and qwen4exp models packed and dense, first layer and all layers, the MTP draft heads in an MTP context, the loader's refusals with their messages (CPU) |
 
 ## Validation
 
@@ -191,9 +217,32 @@ On `feat/packed-factor-experts-main`, 2026-12-06:
   scale, the CPU float path against the CPU Q8_0 path gives 0.00805 and 0.00921. The log shows every scale
   gather fused (96 per graph).
 
+After the review of the branch (the changes listed in "Other backends", the scale-gather lines, the bank
+completeness check, the refusal tests, the KLD tool's non-finite values), 2026-12-06:
+
+- The Windows CUDA workflow (sm_61 and sm_120 build, CPU ctest 80 of 80) passed on the reviewed head.
+  Locally on the new head: CPU `ctest` 80 of 80 (`test-kv-tail` on a second run: it fails about one run in
+  five on `main` too), `test-backend-ops -b CPU` 28,702 of 28,702.
+- Compute capability 12.0: S1_32 cases 405 of 405, with the fusion off 353 of 353, `MUL_GATHERED_ROWS`
+  49 of 49 and the negative control 12 of 49 as required; `test-factored-experts`, `test-packed-experts`,
+  `test-factored-model` pass; the KLD check gives the same per-window values as above in all seven pairs and
+  still reports every scale gather fused.
+- The fork's required regressions, each run with this branch and with `main`: Gemma 4 26B-A4B with its
+  historical `gemma4_assistant` draft and mmproj, and Qwen 3.6 35B-A3B with its embedded NextN head and
+  mmproj (CPU MoE, Turbo KV, flash attention, context 8192). Four requests at temperature 0: 19 + 23, a
+  count to 60, the headline of `tools/mtmd/test-1.jpeg`, and text after the image in the same conversation.
+  Both builds give the same answers (42, the count, "MEN WALK ON MOON") and the same accepted drafts
+  (Gemma 146 of 146 and 100 of 100 in the two long answers, Qwen 138 of 162 and 94 of 110), at the same
+  generation speed within run-to-run spread; neither server prints an S1_32 line.
+- aarch64: the ggml and llama libraries and the S1_32 tests compile for Windows on ARM (clang), and the
+  S1_32 dot products resolve to the generic code there; nothing was linked or run on that architecture.
+
 ## Not verified
 
-- Compute capability 7.5-9.0 (the tiled kernel's Ampere configuration) and every non-NVIDIA backend.
+- Compute capability 7.5-9.0 (the tiled kernel's Ampere configuration) and every non-NVIDIA backend (none of
+  them was built here: the Metal, Vulkan and SYCL checks above were read, not compiled).
+- Non-x86 CPUs: aarch64 compiles (see Validation); powerpc, loongarch, riscv, s390x and wasm were not
+  compiled (their `arch-fallback.h` blocks carry the same two names as aarch64's).
 - Expert offload to the host (`--n-cpu-moe`, `GGML_SCHED_PREFETCH_EXPERTS`) with packed layers.
 - Speed: measured during development against Q4_K and IQ1_S experts on cc 12.0 (prompt processing below
   Q4_K, generation above it), not repeated on this branch.
