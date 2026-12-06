@@ -104,8 +104,53 @@ static inline bool ggml_impl_is_view(const struct ggml_tensor * t) {
     return t->view_src != NULL;
 }
 
+// scale of src[i] set by ggml_mul_mat_ext / ggml_mul_mat_id_ext
+static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_tensor * op, int i) {
+    GGML_ASSERT(i == 0 || i == 1);
+    switch (op->op) {
+        case GGML_OP_MUL_MAT:    return op->src[2 + i];
+        case GGML_OP_MUL_MAT_ID: return op->src[3 + i];
+        default:                 return NULL;
+    }
+}
+
+static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+
+    return a->src[6] != NULL;
+}
+
+static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
+    if (!ggml_flash_attn_ext_has_bias(a)) {
+        return false;
+    }
+
+    return a->src[7] != NULL;
+}
+
+// Personal fork: the exact KV tail of a FLASH_ATTN_EXT op (ggml_flash_attn_ext_add_tail), F16 K and V rows that are
+// attended after the n_kv rows of k/v in the same softmax. Upstream owns src[6] and src[7] (the bias above), so the
+// tail sits in src[8] and src[9]. Read it only through these helpers: a backend that tested src[6] for the tail
+// would take every biased op for a tailed one.
+#define GGML_FLASH_ATTN_EXT_SRC_K_TAIL 8
+#define GGML_FLASH_ATTN_EXT_SRC_V_TAIL 9
+
+static inline bool ggml_flash_attn_ext_has_tail(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[GGML_FLASH_ATTN_EXT_SRC_K_TAIL] != NULL;
+}
+
+static inline const struct ggml_tensor * ggml_flash_attn_ext_k_tail(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT ? a->src[GGML_FLASH_ATTN_EXT_SRC_K_TAIL] : NULL;
+}
+
+static inline const struct ggml_tensor * ggml_flash_attn_ext_v_tail(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT ? a->src[GGML_FLASH_ATTN_EXT_SRC_V_TAIL] : NULL;
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
-    return (input > 20.0f) ? input : logf(1 + expf(input));
+    return (input > 20.0f) ? input : log1pf(expf(input));
 }
 
 // compute correction dims for YaRN RoPE scaling
@@ -189,6 +234,25 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
     ((float *)(tensor->op_params))[i] = value;
 }
 
+// Personal fork: extensions of GATED_DELTA_NET next to upstream's replay. Upstream's replay (ggml_gated_delta_net_ext)
+// owns src[6..9] and op params 1 (n_pend) and 2 (keep). The fork's rows mode (ggml_gated_delta_net_rows, src[6] =
+// row list) and raw gates (ggml_gated_delta_net_set_raw_gates, src[7] = dt_bias, src[8] = a) are flagged in their own
+// op params, so that no backend mistakes them for a replay; neither can be combined with one.
+#define GGML_GDN_OP_PARAM_RAW_GATES 3
+#define GGML_GDN_OP_PARAM_ROWS      4
+
+static inline bool ggml_gated_delta_net_is_rows(const struct ggml_tensor * a) {
+    return ggml_get_op_params_i32(a, GGML_GDN_OP_PARAM_ROWS) != 0;
+}
+
+static inline bool ggml_gated_delta_net_has_raw_gates(const struct ggml_tensor * a) {
+    return ggml_get_op_params_i32(a, GGML_GDN_OP_PARAM_RAW_GATES) != 0;
+}
+
+static inline bool ggml_gated_delta_net_has_replay(const struct ggml_tensor * a) {
+    return !ggml_gated_delta_net_is_rows(a) && a->src[6] != NULL;
+}
+
 struct ggml_map_custom1_op_params {
     ggml_custom1_op_t  fun;
     int                n_tasks;
@@ -212,6 +276,16 @@ struct ggml_custom_op_params {
     int              n_tasks;
     void           * userdata;
 };
+
+// the id of an internal op (see ggml_custom_4d), NULL for any other node
+static inline const char * ggml_internal_op_id(const struct ggml_tensor * tensor) {
+    if (tensor->op != GGML_OP_CUSTOM) {
+        return NULL;
+    }
+    struct ggml_custom_op_params p;
+    memcpy(&p, tensor->op_params, sizeof(p));
+    return p.fun == NULL ? (const char *) p.userdata : NULL;
+}
 
 // bitset
 

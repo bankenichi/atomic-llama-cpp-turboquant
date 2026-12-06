@@ -271,9 +271,15 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
     llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend"
         ARGS --models "${FP8_MODEL_DIR}")
+    set(FP8_KV_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8-kv")
+    file(MAKE_DIRECTORY "${FP8_KV_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-kv-models LABEL "main behavior backend"
+        ARGS -a "^(llama|gemma3)$" -s 1 -o "${FP8_KV_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-kv-models PROPERTIES FIXTURES_SETUP fp8-kv-models)
     llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
-        ARGS --models "${FP8_MODEL_DIR}" --kv)
-    set_tests_properties(test-fp8-requantize test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-models)
+        ARGS --models "${FP8_KV_MODEL_DIR}" --kv)
+    set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
+    set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
@@ -293,20 +299,24 @@ set_tests_properties(test-generate-models PROPERTIES
 # fixture with a fixed seed: the shared one draws new weights on every run, and on about one draw in five the QSA
 # model's logits hardly depend on its KV cache (a turbo3 cache moves them by 1e-6 instead of 1e-4..2e-3), so the
 # separation checks (a window one position longer must move the logits 5x more than the tail differs from its
-# reference) fall into the F32 rounding of the logits. Seed 22: every separation at least 4x its requirement.
+# reference) fall into the F32 rounding of the logits. Since the 2026-12 upstream merge the generator's models with the
+# default stdev (0.1) let a turbo3 cache move the logits about 10x more than before (0.1-0.2 instead of 1e-2), and the
+# all-exact tail then misses the absolute 1e-4 bound of check (a) on every seed; stdev 0.03 restores the earlier band.
+# Seed 22 at stdev 0.03: every separation at least 20x its requirement.
 set(KV_TAIL_BASE_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-kv-tail-base")
 file(MAKE_DIRECTORY "${KV_TAIL_BASE_MODEL_DIR}")
 llama_test(test-llama-archs NAME test-generate-kv-tail-base-models LABEL "main behavior"
-    ARGS -a "^(llama|qwen35|qwen4exp)$" -s 22 -o "${KV_TAIL_BASE_MODEL_DIR}")
+    ARGS -a "^(llama|qwen35|qwen4exp)$" -d 0.03 -s 22 -o "${KV_TAIL_BASE_MODEL_DIR}")
 set_tests_properties(test-generate-kv-tail-base-models PROPERTIES FIXTURES_SETUP kv-tail-base-models)
 llama_build_and_test(test-kv-tail.cpp LABEL "main behavior" ARGS --models "${KV_TAIL_BASE_MODEL_DIR}")
 set_tests_properties(test-kv-tail PROPERTIES FIXTURES_REQUIRED kv-tail-base-models)
 
-# the same models with larger weights, so that K changes the attention (see the --k-sensitive mode)
+# the same models with larger weights, so that K changes the attention (see the --k-sensitive mode); stdev 0.12 since
+# the 2026-12 merge (about what 0.4 gave before; at 0.4 four seeds of six now fail the (c) separation)
 set(KV_TAIL_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-kv-tail")
 file(MAKE_DIRECTORY "${KV_TAIL_MODEL_DIR}")
 llama_test(test-llama-archs NAME test-generate-kv-tail-models LABEL "main behavior"
-    ARGS -a "^(llama|qwen35|qwen4exp)$" -d 0.4 -s 1 -o "${KV_TAIL_MODEL_DIR}")
+    ARGS -a "^(llama|qwen35|qwen4exp)$" -d 0.12 -s 1 -o "${KV_TAIL_MODEL_DIR}")
 set_tests_properties(test-generate-kv-tail-models PROPERTIES FIXTURES_SETUP kv-tail-models)
 llama_test(test-kv-tail NAME test-kv-tail-k LABEL "main behavior" ARGS --models "${KV_TAIL_MODEL_DIR}" --k-sensitive)
 set_tests_properties(test-kv-tail-k PROPERTIES FIXTURES_REQUIRED kv-tail-models)
@@ -487,6 +497,7 @@ llama_build_and_test(test-server-spec-state.cpp  LABEL behavior)
 target_include_directories(test-server-spec-state PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 # server-context links cpp-httplib privately; server-common.cpp needs it at link time
 target_link_libraries(test-server-spec-state PRIVATE server-context cpp-httplib)
+llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)
 llama_build_and_test(test-ngram-cache-short.cpp LABEL behavior)
@@ -563,6 +574,8 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)

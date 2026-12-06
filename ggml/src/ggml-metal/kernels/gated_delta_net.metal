@@ -3,9 +3,7 @@
 constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET + 0)]];
 constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 1)]];
 constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
-constant bool  FC_gated_delta_net_rows       [[function_constant(FC_GATED_DELTA_NET + 3)]];
-constant bool  FC_gated_delta_net_write_rows [[function_constant(FC_GATED_DELTA_NET_WRITE_ROWS)]];
-constant bool  FC_gated_delta_net_raw_gates  [[function_constant(FC_GATED_DELTA_NET_RAW_GATES)]];
+constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
 
 #if 1
 template<short NSG>
@@ -17,52 +15,40 @@ kernel void kernel_gated_delta_net_impl(
         device const char * g,
         device const char * b,
         device const char * s,
-        device const char * rows,
-        device const char * write_rows,
-        device       char * state_dst,
         device       char * dst,
-        device const char * raw_dt_bias,
-        device const char * raw_a,
         device       char * dst_fuse,
+        device const char * pk,
+        device const char * pv,
+        device const char * pgb,
+        device const char * n_rep,
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]])  {
-#define S_v        FC_gated_delta_net_ne20
-#define G          FC_gated_delta_net_ne30
-#define K          FC_gated_delta_net_K
-#define HAS_ROWS   FC_gated_delta_net_rows
-#define WRITE_ROWS FC_gated_delta_net_write_rows
-#define RAW_GATES  FC_gated_delta_net_raw_gates
+#define S_v FC_gated_delta_net_ne20
+#define G   FC_gated_delta_net_ne30
+#define K   FC_gated_delta_net_K
 
     const uint tx = tpitg.x;
     const uint ty = tpitg.y;
 
     const uint i23 = tgpig.z; // B (n_seqs)
     const uint i21 = tgpig.y; // H (head)
-    constexpr short LANES_PER_ROW = 8;
-    constexpr short SEG = NSG*(32/LANES_PER_ROW);
-    const uint lane = tx % LANES_PER_ROW;
-    const uint i20 = (tgpig.x*NSG + ty)*(32/LANES_PER_ROW) + tx/LANES_PER_ROW;
+    const uint i20 = tgpig.x*NSG + ty; // row within S_v
 
     const uint i01 = i21 % args.ne01;
     const uint i11 = i21 % args.ne11;
 
     const float scale = 1.0f / sqrt((float)S_v);
 
-    // input state read base. scratch mode: layout [S_v, S_v, H, n_seqs] (s0
-    // only), per-seq stride H*D. rows mode: s is a 2D cache view with D-wide
-    // contiguous rows; seq i23's live state is at cache row rows[i23].
+    // input state layout [S_v, S_v, H, n_seqs] (s0 only): per-seq stride is H*D.
     // state is stored transposed: M[i20][is] = S[is][i20], so row i20 is contiguous
-    const uint state_seq_base = HAS_ROWS
-        ? ((uint)((device const int *) rows)[i23])*(uint)(args.ne21*S_v*S_v)
-        : (i23*args.ne21)*S_v*S_v;
-    const uint state_in_base = state_seq_base + i21*S_v*S_v + i20*S_v;
+    const uint state_in_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
     device const float * s_ptr = (device const float *) (s) + state_in_base;
 
-    float ls[SEG];
+    float ls[NSG];
 
-    FOR_UNROLL (short j = 0; j < SEG; j++) {
-        const short is = lane*SEG + j;
+    FOR_UNROLL (short j = 0; j < NSG; j++) {
+        const short is = tx*NSG + j;
         ls[j] = s_ptr[is];
     }
 
@@ -74,11 +60,6 @@ kernel void kernel_gated_delta_net_impl(
 
     device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
     device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
-
-    // raw gates: beta -> sigmoid(beta), g -> a[h] * softplus(g + dt_bias[h]); same formulas
-    // as the unary kernels the graph used to run separately
-    const float rg_bias = RAW_GATES ? ((device const float *) raw_dt_bias)[i21] : 0.0f;
-    const float rg_a    = RAW_GATES ? ((device const float *) raw_a)[i21]       : 0.0f;
 
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K, only slots 0..n_tokens-1 are written; older slots are caller-owned.
@@ -96,58 +77,100 @@ kernel void kernel_gated_delta_net_impl(
     const device float * state_out = fused ? (device float *)dst_fuse : (device float *)dst + attn_size;
     const uint slot_stride = fused ? (uint)args.nb_out : state_size_per_snap;
 
+    // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+    if (FC_gated_delta_net_rep) {
+        const int n_r = ((device const int32_t *) n_rep)[i23];
+
+        device const char * pk_ptr  = pk  + i23*args.nb63 + i11*args.nb61;
+        device const char * pv_ptr  = pv  + i23*args.nb73 + i21*args.nb71;
+        device const char * pgb_ptr = pgb + i23*args.nb83 + i21*args.nb81;
+
+        for (int t = 0; t < n_r; t++) {
+            device const float * k_t = (device const float *) (pk_ptr  + t*args.nb62);
+            device const float * g_t = (device const float *) (pgb_ptr + t*args.nb82);
+
+            const float v_t    = ((device const float *) (pv_ptr + t*args.nb72))[i20];
+            const float beta_t = *(device const float *) (pgb_ptr + (args.n_pend + t)*args.nb82);
+
+            // same update as below, without the attention output
+            float s_k = 0.0f;
+
+            if (G == 1) {
+                const float g_exp = exp(g_t[0]);
+
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    ls[j] *= g_exp;
+
+                    s_k += ls[j]*k_t[is];
+                }
+            } else {
+                // KDA
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    ls[j] *= exp(g_t[is]);
+
+                    s_k += ls[j]*k_t[is];
+                }
+            }
+
+            s_k = simd_sum(s_k);
+
+            const float d = (v_t - s_k)*beta_t;
+
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
+                ls[j] += k_t[is]*d;
+            }
+        }
+
+        if (args.keep) {
+            device float * dst_state = (device float *)state_out + state_out_base;
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
+                dst_state[is] = ls[j];
+            }
+        }
+    }
+
     for (short t = 0; t < args.ne22; t++) {
         float s_k = 0.0f;
 
         if (G == 1) {
-            float g0 = g_ptr[0];
-            if (RAW_GATES) {
-                const float x = g0 + rg_bias;
-                g0 = rg_a * ((x > 20.0f) ? x : log(1.0f + exp(x)));
-            }
-            const float g_exp = exp(g0);
+            const float g_exp = exp(g_ptr[0]);
 
-            FOR_UNROLL (short j = 0; j < SEG; j++) {
-                const short is = lane*SEG + j;
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
                 ls[j] *= g_exp;
 
                 s_k += ls[j]*k_ptr[is];
             }
         } else {
             // KDA
-            FOR_UNROLL (short j = 0; j < SEG; j++) {
-                const short is = lane*SEG + j;
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
                 ls[j] *= exp(g_ptr[is]);
 
                 s_k += ls[j]*k_ptr[is];
             }
         }
 
-        for (short offset = 1; offset < LANES_PER_ROW; offset <<= 1) {
-            s_k += simd_shuffle_xor(s_k, offset);
-        }
+        s_k = simd_sum(s_k);
 
-        float bt = b_ptr[0];
-        if (RAW_GATES) {
-            bt = 1.0f / (1.0f + exp(-bt));
-        }
-
-        const float d = (v_ptr[i20] - s_k)*bt;
+        const float d = (v_ptr[i20] - s_k)*b_ptr[0];
 
         float y = 0.0f;
 
-        FOR_UNROLL (short j = 0; j < SEG; j++) {
-            const short is = lane*SEG + j;
+        FOR_UNROLL (short j = 0; j < NSG; j++) {
+            const short is = tx*NSG + j;
             ls[j] += k_ptr[is]*d;
 
             y += ls[j]*q_ptr[is];
         }
 
-        for (short offset = 1; offset < LANES_PER_ROW; offset <<= 1) {
-            y += simd_shuffle_xor(y, offset);
-        }
+        y = simd_sum(y);
 
-        if (lane == 0) {
+        if (tx == 0) {
             dst_attn[t*args.ne21*S_v] = y*scale;
         }
 
@@ -161,57 +184,27 @@ kernel void kernel_gated_delta_net_impl(
         if (K > 1) {
             const int target_slot = (int)args.ne22 - 1 - (int)t;
             if (target_slot >= 0 && target_slot < (int)K) {
-                // the WRITE_ROWS fold still populates the op's own snapshot output
-                // (state_out == dst + attn_size unless the cache cpy is fused in)
                 device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_out_base;
-                FOR_UNROLL (short j = 0; j < SEG; j++) {
-                    const short is = lane*SEG + j;
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
                     dst_state[is] = ls[j];
-                }
-
-                if (WRITE_ROWS) {
-                    // additionally scatter into the state cache in place of
-                    // the folded SET_ROWS. The written slots are the leading
-                    // min(T, K) ones (slot 0 = final state), so target_slot
-                    // indexes the compact row-index input directly.
-                    const uint64_t row = ((device const int64_t *) write_rows)[(uint)target_slot * args.ne23 + i23];
-                    device float * dst_rows = (device float *) state_dst + row * (uint64_t)(S_v * S_v * args.ne21)
-                        + (uint) i21 * S_v * S_v + i20 * S_v;
-                    FOR_UNROLL (short j = 0; j < SEG; j++) {
-                        const short is = lane*SEG + j;
-                        dst_rows[is] = ls[j];
-                    }
                 }
             }
         }
     }
 
-    if (K == 1) {
+    // replay with keep: the state output is the state after the replay
+    if (K == 1 && !(FC_gated_delta_net_rep && args.keep)) {
         device float * dst_state = (device float *)state_out + state_out_base;
-        FOR_UNROLL (short j = 0; j < SEG; j++) {
-            const short is = lane*SEG + j;
+        FOR_UNROLL (short j = 0; j < NSG; j++) {
+            const short is = tx*NSG + j;
             dst_state[is] = ls[j];
-        }
-
-        if (WRITE_ROWS) {
-            // single snapshot slot: scatter it to the cache row in place of
-            // the folded SET_ROWS, same as the K > 1 branch above
-            const uint64_t row = ((device const int64_t *) write_rows)[i23];
-            device float * dst_rows = (device float *) state_dst + row * (uint64_t)(S_v * S_v * args.ne21)
-                + (uint) i21 * S_v * S_v + i20 * S_v;
-            FOR_UNROLL (short j = 0; j < SEG; j++) {
-                const short is = lane*SEG + j;
-                dst_rows[is] = ls[j];
-            }
         }
     }
 
 #undef S_v
 #undef G
 #undef K
-#undef HAS_ROWS
-#undef WRITE_ROWS
-#undef RAW_GATES
 }
 
 typedef decltype(kernel_gated_delta_net_impl<4>) kernel_gated_delta_net_t;

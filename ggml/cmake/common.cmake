@@ -56,8 +56,8 @@ function(ggml_get_system_arch)
     endif()
 endfunction()
 
-# Determines which FlashAttention vector kernel template instances to compile, returns them in OUT_SRCS.
-function(ggml_cuda_fattn_vec_instances DIR OUT_SRCS)
+# Determines which FlashAttention kernel template instances to compile, returns them in OUT_SRCS.
+function(ggml_cuda_fattn_instances DIR OUT_SRCS)
     set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 bf16 f16 f8_e4m3 pq2_0m)
 
     string(TOLOWER "${GGML_CUDA_FA_QUANTS}" FA_QUANTS)
@@ -126,6 +126,12 @@ function(ggml_cuda_fattn_vec_instances DIR OUT_SRCS)
             message(FATAL_ERROR "FlashAttention template instance \"${SRC}\" does not exist")
         endif()
         list(APPEND SRCS "${SRC}")
+
+        file(GLOB TILE_SRCS "${DIR}/template-instances/fattn-tile-instance-${COMBINATION}-*.cu")
+        list(APPEND SRCS ${TILE_SRCS})
+
+        file(GLOB MMA_SRCS "${DIR}/template-instances/fattn-mma-f16-instance-${COMBINATION}-*.cu")
+        list(APPEND SRCS ${MMA_SRCS})
     endforeach()
 
     # Personal fork: TurboQuant KV pairs are always compiled. They are not part of
@@ -142,6 +148,16 @@ function(ggml_cuda_fattn_vec_instances DIR OUT_SRCS)
         endif()
         list(APPEND SRCS "${SRC}")
     endforeach()
+
+    # Personal fork: Prism's in-place quantized K/V variants of the MMA kernel (q4_0 / q8_0 cache read without an
+    # F16 copy, fattn-mma-f16-instance-<type>-ncols1_*-ncols2_*.cu, one type for K and V) and TurboQuant's padded
+    # 640x512 tile kernel are always compiled: fattn.cu dispatches them by run-time checks, not through
+    # GGML_CUDA_FA_QUANTS, and the per-combination globs above do not match their file names.
+    file(GLOB PRISM_MMA_KV_SRCS "${DIR}/template-instances/fattn-mma-f16-instance-q4_0-ncols1_*.cu"
+                                "${DIR}/template-instances/fattn-mma-f16-instance-q8_0-ncols1_*.cu")
+    list(APPEND SRCS ${PRISM_MMA_KV_SRCS})
+    list(APPEND SRCS "${DIR}/template-instances/fattn-tile-instance-f16-f16-dkq640-dv512.cu")
+    list(REMOVE_DUPLICATES SRCS)
 
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)
 endfunction()

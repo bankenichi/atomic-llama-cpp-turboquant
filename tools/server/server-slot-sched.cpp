@@ -263,7 +263,7 @@ server_prompt_cache_load_result server_prompt_cache::load(
         // restored successfully. Target succeeds before draft; consuming target
         // bytes early would leave a failed entry present but impossible to retry.
         {
-            auto & data = it_best->data.main;
+            const auto & data = it_best->data.main;
 
             if (!data.empty()) {
                 const size_t size = data.size();
@@ -278,7 +278,7 @@ server_prompt_cache_load_result server_prompt_cache::load(
         }
 
         {
-            auto & data = it_best->data.drft;
+            const auto & data = it_best->data.drft;
 
             if (!data.empty()) {
                 GGML_ASSERT(ctx_dft);

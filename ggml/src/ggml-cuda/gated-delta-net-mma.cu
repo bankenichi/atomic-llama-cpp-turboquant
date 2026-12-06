@@ -499,6 +499,10 @@ bool ggml_cuda_gdn_mma_device_supported(int device) {
 #endif // GGML_USE_HIP
 }
 
+bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & a) {
+    return a.state_out && select_gdn_mma_path(device, a) != gdn_path::ar;
+}
+
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cudaStream_t stream) {
     if (!a.state_out) {
         return false;

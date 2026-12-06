@@ -8,10 +8,6 @@
 #include <set>
 #include <vector>
 
-//
-// llama_memory_recurrent
-//
-
 inline bool llama_recurrent_has_nonconsecutive_scalar_positions(
         uint32_t n_pos,
         llama_pos previous,
@@ -23,6 +19,10 @@ inline bool llama_recurrent_has_nonconsecutive_scalar_positions(
     return n_pos == 1 && previous >= 0 &&
         current != previous + (llama_pos) n_seq_tokens;
 }
+
+//
+// llama_memory_recurrent
+//
 
 // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
 //       see the implementation of llama_kv_cache_context_i for an example how to do it
@@ -37,6 +37,7 @@ public:
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
+                         bool   rs_replay,
         const layer_filter_cb & filter);
 
     ~llama_memory_recurrent() = default;
@@ -84,26 +85,15 @@ public:
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
 
     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
-    // (ARC-LAB: with rpl on, S has 2 groups only - base and record banks; r keeps 1 + n_rs_seq)
     uint32_t n_rs_seq = 0;
 
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
+    bool rs_replay = false;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
-
-    // ARC-LAB: rollback by replay for the gated delta net state (LLAMA_GDN_REPLAY, default on where it applies;
-    // independent implementation of the technique described by llamADALL). The S rows of plane 0 hold the base
-    // state; plane 1 of each cell holds two banks of per-token update records (ggml_gated_delta_net_replay). S is
-    // allocated with these 2 planes only (the snapshot path allocates 1 + n_rs_seq).
-    // Rolling back r tokens drops the last r pending records instead of selecting a snapshot plane. The conv
-    // state (r_l) keeps its snapshot planes and rs_idx.
-    bool     rpl   = false;
-    uint32_t rpl_R = 0;              // floats per record: n_v_heads * (2 * head_dim + 1)
-    std::vector<uint32_t> rpl_n;     // per seq: records still to be re-applied onto the base state
-    std::vector<uint8_t>  rpl_bank;  // per seq: bank holding them
-
-    void rpl_reset(llama_seq_id seq_id); // seq_id < 0: all
 
     // computed before each graph build
     uint32_t n = 0;
@@ -119,8 +109,12 @@ public:
         int32_t   tail = -1;
 
         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
-        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
+        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
         uint32_t rs_max = 0;
+
+        // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+        uint32_t rs_pend = 0;
+        uint32_t rs_rep  = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -144,6 +138,10 @@ public:
     std::vector<ggml_tensor *> s_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
+    // rs_replay pending gdn inputs: k, v, and the gates then the betas
+    std::vector<ggml_tensor *> spk_l;
+    std::vector<ggml_tensor *> spv_l;
+    std::vector<ggml_tensor *> spgb_l;
 
 private:
     //const llama_model & model;
@@ -164,8 +162,7 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
-            const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s, uint32_t rpl_pending, uint32_t rpl_bank_cur) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
@@ -207,19 +204,20 @@ public:
     uint32_t get_head() const;
     int32_t  get_rs_z() const;
     uint32_t get_size() const;
+    bool     get_rs_in_place() const; // every state of the ubatch is read from its own cell
 
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
+    ggml_tensor * get_spk_l (int32_t il) const;
+    ggml_tensor * get_spv_l (int32_t il) const;
+    ggml_tensor * get_spgb_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
 
-    // ARC-LAB GDN replay (see llama_memory_recurrent::rpl)
-    bool    get_rpl() const;
-    int32_t rpl_row(int i) const; // plane-0 S row the state of rs i is read from
-    // records to re-apply for seq set i of the ubatch and their bank; also books this ubatch's records (call once
-    // per ubatch, when setting the inputs - like s_copy() consumes rs_idx)
-    void    rpl_take(int i, uint32_t n_seq_tokens, int32_t & n_rec, int32_t & bank) const;
+    bool     get_rs_replay() const;
+    bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
+    uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
 private:
     const llama_memory_status status;
