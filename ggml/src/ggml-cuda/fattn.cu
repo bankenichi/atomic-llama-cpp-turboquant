@@ -149,7 +149,8 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
-    // a pass of the exact-KV-tail op (ggml_cuda_fattn_parts) needs at least two KV blocks per tile
+    // a pass of the exact-KV-tail op (ggml_cuda_fattn_parts) needs at least two KV blocks per tile: the gathered
+    // length (at least n_kv_max) must exceed nbatch_fa, which is at most 256 in every MMA configuration
     if (ggml_cuda_fattn_parts_request != nullptr && n_kv_max <= 256) {
         return false;
     }
@@ -1228,6 +1229,18 @@ static size_t ggml_cuda_fattn_tail_fixup_size(const int device, const ggml_tenso
     return std::max(cols_two, cols_fill) * size_t(2 + DV/2);
 }
 
+// the largest KV block of the MMA configurations a pass with this head size may use (nbatch_fa)
+static int ggml_cuda_fattn_tail_mma_nbatch_fa_max(const int device, const ggml_tensor * op) {
+    const int cc  = ggml_cuda_info().devices[device].cc;
+    const int DKQ = (int) op->src[0]->ne[0];
+    const int DV  = (int) op->src[2]->ne[0];
+    int nbatch_fa = 0;
+    for (int ncols = 8; ncols <= 64; ncols *= 2) {
+        nbatch_fa = std::max(nbatch_fa, ggml_cuda_fattn_mma_get_config(DKQ, DV, ncols, cc).nbatch_fa);
+    }
+    return nbatch_fa;
+}
+
 // where the passes leave their partial results, as byte offsets from dst->data
 struct ggml_cuda_fattn_tail_layout {
     int    blocks_a; // entries per row of the body pass
@@ -1360,8 +1373,18 @@ static bool ggml_cuda_flash_attn_ext_tail_supported(const int device, const ggml
     ggml_tensor mask_tail;
     const ggml_tensor body = ggml_cuda_fattn_tail_body_op(dst, mask_body);
     const ggml_tensor tail = ggml_cuda_fattn_tail_tail_op(dst, mask_tail);
-    return ggml_cuda_get_best_fattn_kernel(device, &body) != BEST_FATTN_KERNEL_NONE &&
-           ggml_cuda_get_best_fattn_kernel(device, &tail) != BEST_FATTN_KERNEL_NONE;
+    for (const ggml_tensor * pass : { &body, &tail }) {
+        const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, pass);
+        if (kernel == BEST_FATTN_KERNEL_NONE) {
+            return false;
+        }
+        // an MMA pass leaves partial results through stream-k with at least two blocks per output tile, so its KV
+        // length must span at least two KV blocks (launch_fattn); refused here rather than failing there
+        if (kernel == BEST_FATTN_KERNEL_MMA_F16 && pass->src[1]->ne[1] <= ggml_cuda_fattn_tail_mma_nbatch_fa_max(device, pass)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

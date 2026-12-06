@@ -1620,7 +1620,7 @@ void launch_fattn(
     float2 * parts_fixup = nullptr; // stream-k scratch of a pass with partial results
     if (stream_k && parts) {
         // every CUDA block leaves a partial result only if no block covers a whole output tile: P >= 2 blocks per
-        // tile (the tail's KV lengths are multiples of FATTN_KQ_STRIDE, nbatch_fa <= 128 for the head sizes it takes)
+        // tile. ggml_cuda_flash_attn_ext_tail_supported refuses a pass whose KV length does not exceed nbatch_fa.
         GGML_ASSERT(ntiles_KV >= 2);
         GGML_ASSERT(parts->max_blocks >= 1);
         const int max_blocks = max_blocks_per_sm*nsm;
