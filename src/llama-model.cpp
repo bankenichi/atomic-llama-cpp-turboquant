@@ -4345,9 +4345,16 @@ ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std:
 }
 
 // binary-factor banks: the signs must be S1_32 and the scales F16 or F32; a tensor of another type under one of
-// these names would otherwise load and compute an ordinary matrix product with another meaning. A tensor that was
-// not created (a skipped layer) is not checked.
-static void check_factor_bank_types(const llama_factor_bank & bank, int bid) {
+// these names would otherwise load and compute an ordinary matrix product with another meaning. A bank has all four
+// tensors or none (a skipped layer: nothing is created): with TENSOR_NOT_REQUIRED in the flags a missing tensor would
+// otherwise leave a partial bank, which the graph would reject only by an assertion.
+static void check_factor_bank_types(const llama_factor_bank & bank, int bid, const char * label) {
+    const int n_created = (bank.v != nullptr) + (bank.u != nullptr) + (bank.s_pre != nullptr) + (bank.s_post != nullptr);
+    if (n_created != 0 && n_created != 4) {
+        auto state = [](const ggml_tensor * t) { return t != nullptr ? "present" : "missing"; };
+        throw std::runtime_error(format("layer %d: binary-factor bank %s is incomplete (v %s, u %s, v scale %s, u scale %s)",
+                bid, label, state(bank.v), state(bank.u), state(bank.s_pre), state(bank.s_post)));
+    }
     auto check = [bid](const ggml_tensor * t, bool sign) {
         if (t == nullptr) {
             return;
@@ -4399,8 +4406,8 @@ bool llama_model_base::create_tensor_factored_exps(llama_layer & layer, int bid,
     dn.s_pre  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_V, "scale",  bid), { n_ff_,    1,        n_expert_ }, flags);
     dn.s_post = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_U, "scale",  bid), { n_embd_,  1,        n_expert_ }, flags);
 
-    check_factor_bank_types(gu, bid);
-    check_factor_bank_types(dn, bid);
+    check_factor_bank_types(gu, bid, "ffn_gate_up_exps");
+    check_factor_bank_types(dn, bid, "ffn_down_exps");
 
     return true;
 }
@@ -4436,8 +4443,8 @@ bool llama_model_base::create_tensor_factored_ffn(llama_layer & layer, int bid, 
     dn.s_pre  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_V_SCALE,    "scale",  bid), { n_ff_            }, flags);
     dn.s_post = create_tensor(tn(LLM_TENSOR_FFN_DOWN_U_SCALE,    "scale",  bid), { n_embd_          }, flags);
 
-    check_factor_bank_types(gu, bid);
-    check_factor_bank_types(dn, bid);
+    check_factor_bank_types(gu, bid, "ffn_gate_up");
+    check_factor_bank_types(dn, bid, "ffn_down");
 
     return true;
 }

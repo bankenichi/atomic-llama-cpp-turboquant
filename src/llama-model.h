@@ -292,7 +292,8 @@ struct llama_factor_bank {
     struct ggml_tensor * s_pre  = nullptr;
     struct ggml_tensor * s_post = nullptr;
 
-    bool present() const { return v != nullptr; }
+    // all four tensors: the loader refuses a partial bank (check_factor_bank_types), and a skipped layer has none
+    bool present() const { return v != nullptr && u != nullptr && s_pre != nullptr && s_post != nullptr; }
 };
 
 struct llama_layer {
