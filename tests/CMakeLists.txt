@@ -302,7 +302,8 @@ set_tests_properties(test-generate-models PROPERTIES
 # reference) fall into the F32 rounding of the logits. Since the 2026-12 upstream merge the generator's models with the
 # default stdev (0.1) let a turbo3 cache move the logits about 10x more than before (0.1-0.2 instead of 1e-2), and the
 # all-exact tail then misses the absolute 1e-4 bound of check (a) on every seed; stdev 0.03 restores the earlier band.
-# Seed 22 at stdev 0.03: every separation at least 20x its requirement.
+# Seed 22 at stdev 0.03: the separations at least 13x their 5x rule, (a) 1.7x below its ceiling; the margins of both
+# fixture sets, before and after, are in the header of test-kv-tail.cpp.
 set(KV_TAIL_BASE_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-kv-tail-base")
 file(MAKE_DIRECTORY "${KV_TAIL_BASE_MODEL_DIR}")
 llama_test(test-llama-archs NAME test-generate-kv-tail-base-models LABEL "main behavior"

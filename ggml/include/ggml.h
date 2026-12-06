@@ -2542,6 +2542,10 @@ extern "C" {
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
     // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
+    // fork note: since the 2026-12 upstream convergence no llama graph builds this op with K > 1 (delta-net rollback
+    // uses the replay of ggml_gated_delta_net_ext, K = 1), so the snapshot-slot kernels (CUDA keep_rs_t variants and
+    // the L8V verify kernel, docs/development/cuda-gdn-verify.md) are reached only by test-backend-ops. Do not build
+    // new features on the snapshot slots.
     GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_gated_delta_net(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2559,6 +2563,8 @@ extern "C" {
     // n_seqs entries). Removes the per-layer get_rows gather from recurrent
     // decode graphs. Output layout is identical to ggml_gated_delta_net with
     // K = n_snap_slots.
+    // fork note: unreachable from the llama graphs since the 2026-12 upstream convergence (upstream reads states in
+    // place); kept for the CPU backend and test-backend-ops, refused by CUDA, Metal, SYCL and Vulkan. Do not build on it.
     GGML_API struct ggml_tensor * ggml_gated_delta_net_rows(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2594,6 +2600,9 @@ extern "C" {
     //   with m = min(n_tokens - 1, K - 1): base = state after token n_tokens-1-m (the oldest state a rollback of up
     //   to m tokens can need), record j = token n_tokens-m+j for j < m; records m..K-2 are left unwritten.
     //   Rolling back r <= m tokens = re-applying m - r records to base on the next call.
+    // fork note: unreachable from the llama graphs since the 2026-12 upstream convergence (upstream's replay in
+    // ggml_gated_delta_net_ext replaced it); the CPU and SYCL kernels are kept for test-backend-ops only. Do not build
+    // on it.
     GGML_API struct ggml_tensor * ggml_gated_delta_net_replay(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,

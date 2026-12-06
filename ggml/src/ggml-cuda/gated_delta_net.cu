@@ -371,6 +371,10 @@ static void launch_gated_delta_net(
 #undef GDN_L8P_LAUNCH
                 }
             }
+            // L8V verify kernel (docs/development/cuda-gdn-verify.md): needs K > 1 snapshot slots. Unreachable from the
+            // llama graphs since the 2026-12 convergence: delta-net rollback replays the kept tokens
+            // (ggml_gated_delta_net_ext, K = 1; a verify batch runs gated_delta_net_rep_cuda with keep), so only
+            // test-backend-ops reaches this branch. Kept for those tests; a replay-aware port is not planned.
             if constexpr (keep_rs_t && !KDA) {
                 if (l8_enabled && GGML_CUDA_CC_IS_NVIDIA(cc) &&
                     ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && warp_size == 32 &&
@@ -1118,6 +1122,8 @@ static void ggml_cuda_op_gated_delta_net_replay_impl(
 
     cudaStream_t stream = ctx.stream();
 
+    // ggml_gated_delta_net_ext always sets K = 1: a replay keeps one state, never snapshot slots (so the K > 1 kernels,
+    // L8V among them, are not used for speculative decoding)
     const int K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K == 1);
 

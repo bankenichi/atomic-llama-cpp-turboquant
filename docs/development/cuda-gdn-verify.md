@@ -1,5 +1,14 @@
 # CUDA GDN verification kernel
 
+**Status since the 2026-12 upstream convergence: unreachable from model graphs.** The kernel needs more than one
+snapshot slot (`K > 1`). Delta-net rollback now replays the kept tokens instead of writing snapshots
+(`ggml_gated_delta_net_ext`, always `K = 1`; see
+[`upstream-convergence-2026-12.md`](upstream-convergence-2026-12.md)), and no architecture builds a GDN op with
+snapshot slots any more, so a speculative verify batch on Bonsai, Qwen 3.5/3.6 or Qwen4 runs upstream's replay kernel
+whatever `GGML_CUDA_GDN_L8` says. Only `test-backend-ops` (the deprecated `ggml_gated_delta_net(..., K)`) still reaches
+it. It was opt-in and off by default before, so default runs lose nothing; a replay-aware port is not planned. The
+text below and the H200 validation describe the snapshot path as it was before that merge.
+
 `GGML_CUDA_GDN_L8=1` enables an alternate gated-delta-net kernel for 8-16 token verification batches with saved recurrent states. The default is off. Unset the variable or use `GGML_CUDA_GDN_L8=0` for the existing kernel. Set the variable before starting the process.
 
 The alternate kernel requires NVIDIA Ampere or later device code, a 32-lane warp, state size 128, scalar gates, and more than one snapshot slot. Other shapes, KDA, HIP and MUSA use the existing implementation. It supports activated and raw gates, strided q/k/v inputs, and indexed state gathering.

@@ -635,7 +635,9 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
 
     // fork: a graph without delta-net layers does not read the replay inputs, so they are not allocated. This is the
     // MTP graph of a separate draft head (qwen4exp, glm5-next), whose context keeps the target's n_rs_seq (see
-    // common/speculative.cpp) and with it rs_replay
+    // common/speculative.cpp) and with it rs_replay. Nothing is lost by skipping: those MTP graphs have no delta-net,
+    // KDA or PLE-conv layer (one attention block and its FFN; they only materialize s_copy), so the draft context reads
+    // no recurrent state that a rollback would have to replay. A graph that does read recurrent state allocates both
     if (rep_n->buffer == nullptr && rep_cols->buffer == nullptr) {
         return;
     }
@@ -3447,6 +3449,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
     GGML_ASSERT((k_tail == nullptr) == (v_tail == nullptr));
+    if (k_tail && bias) {
+        // the bias indices cover the cache columns only, the tail columns have none (ggml_flash_attn_ext_add_tail
+        // asserts it). No architecture passes both today (only the iswa path has a bias, and it has no tail); a
+        // throw here is reached by the graph reserve of llama_context and becomes a start-up refusal, not an abort
+        throw std::runtime_error("--kv-tail is not supported for a model whose attention has a bias");
+    }
     if (k_tail) {
         k_tail = ggml_permute(ctx0, k_tail, 0, 2, 1, 3);
         v_tail = ggml_permute(ctx0, v_tail, 0, 2, 1, 3);

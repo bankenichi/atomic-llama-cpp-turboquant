@@ -2256,6 +2256,9 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     constexpr int ncols = ncols1 * ncols2;
 
     constexpr ggml_type type_KV = type_K; // F16, or the fork's in-place quantized variant with type_K == type_V
+    // Intended, do not widen: a mixed pair never reaches this kernel. Bonsai's separate F16 K / Q8_0 V at 576x512
+    // (AGENTS.md requirement 9) goes through the F16 conversion path, and ggml_cuda_fattn_mma_kv_native_supported
+    // requires K->type == V->type before the in-place instances are chosen.
     static_assert(type_K == type_V, "the MMA kernel is instantiated for one type of K and V");
 
     if constexpr (type_KV != GGML_TYPE_F16) {

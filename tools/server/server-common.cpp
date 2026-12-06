@@ -1288,6 +1288,10 @@ server_tokens process_mtmd_chat_prompt(
             LOG_WRN("%s: the chat template dropped the media mark of %zu of %zu media markers; found them by text search\n",
                     __func__, files.size() - n_media, files.size());
             n_media = n_text;
+        } else {
+            // the text search did not help: back to the marked parts, so segs always matches n_media (the check below
+            // throws)
+            split_parts(false);
         }
     }
     if (n_media != files.size()) {

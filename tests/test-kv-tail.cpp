@@ -54,6 +54,19 @@
 // of the quantized ones) and the first (c) check, with relative criteria only - the CPU reads quantized K against a
 // q8_0 Q, which with larger weights moves the logits by about 1e-3 against the F16 reference. With --gpu: the check
 // on the GPU alone is enforced (on the fixture's weights it is printed only).
+//
+// Fixture margins on the CPU (llama / qwen35 / qwen4exp), measured at the 2026-12 upstream convergence, whose merged
+// test-llama-archs makes about ten times more KV-sensitive models from the same seed and stdev, so the fixtures in
+// tests/CMakeLists.txt changed. A fixture change that moves these much should be a decision, not a side effect.
+//   base set, now -d 0.03 -s 22: (a) the all-exact turbo3 tail differs from F16 by 5.8e-5 / 5.6e-5 / 8.7e-6, that is
+//     1.7x / 1.8x / 11.5x below the 1e-4 ceiling, and the plain turbo3 cache is 810x / 702x / 494x further (rule
+//     100x); the separations of (c), (e) and (h) are at least 78x / 68x / 65x (rule 5x).
+//     Before (default stdev 0.1, -s 22, the old generator): 1.4e-5 / 2.0e-5 / 1.3e-6 (7.2x / 5.1x / 80x below the
+//     ceiling), 1043x / 563x / 523x, separations at least 83x / 85x / 47x. The old stdev with the new generator misses
+//     the 1e-4 ceiling of (a) on every seed.
+//   --k-sensitive set, now -d 0.12 -s 1: (a) plain/tail 529x / 576x / 527x (rule 100x), (c) separation 60x / 158x /
+//     102x (rule 5x). Before (-d 0.4 -s 1, the old generator): 681x / 567x / 827x and 14x / 20x / 18x; -d 0.4 with the
+//     new generator fails the (c) separation on four seeds of six.
 
 #include "llama.h"
 #include "ggml.h"

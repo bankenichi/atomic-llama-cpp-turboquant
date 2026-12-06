@@ -31,7 +31,7 @@ All are environment variables. Defaults depend on the GPU: Xe2 is Arc B-series a
 | `GGML_SYCL_QUANT_W8A8`, `GGML_SYCL_QUANT_S4_GEMM` | `1` | oneDNN int8 GEMM for large prompt batches. |
 | `GGML_SYCL_ENABLE_FUSION` | `1` | Fused norm, rotation and gate kernels. Individual fusions also have their own `*_OFF` switches. |
 | `SYCL_UR_USE_LEVEL_ZERO_V2` | `0` (set by the library) | Set `1` to use the newer Level Zero adapter. |
-| `LLAMA_GDN_REPLAY` | on when one sequence and all recurrent layers are on SYCL | Speculative decoding rolls the delta-net state back by replay instead of snapshots. Needs `-np 1` on llama-server. |
+| (none) | | `LLAMA_GDN_REPLAY` no longer exists (2026-12 upstream convergence). Speculative decoding on a delta-net model always rolls back by upstream's replay (`ggml_gated_delta_net_ext`), which the SYCL backend has no kernel for: with a draft model or MTP head, every delta-net layer's state update runs on the CPU (logged once: "SYCL has no gated delta net replay kernel"). What that costs on an Intel GPU was not measured (no SYCL device was available); compare against plain decoding before using a drafter on SYCL. Plain decoding (no drafter) keeps the SYCL kernels. The fork's own SYCL replay kernels (ARC-LAB) are still in the source but no graph uses them. |
 | `LLAMA_MTP_KV_ONLY`, `LLAMA_SYNC_TRIM` | on with a SYCL device | MTP prompt pass for the draft head writes K/V only; fewer context synchronizations. |
 | `GGML_SYCL_OP_TIMING` | `0` | `1` prints per-op GPU times for MTP draft graphs (small graphs only; a plain run prints nothing). |
 
