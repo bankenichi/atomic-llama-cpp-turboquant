@@ -1392,7 +1392,9 @@ static bool ggml_cuda_flash_attn_ext_tail_supported(const int device, const ggml
             return false;
         }
         // an MMA pass leaves partial results through stream-k with at least two blocks per output tile, so its KV
-        // length must span at least two KV blocks (launch_fattn); refused here rather than failing there
+        // length must span at least two KV blocks (launch_fattn); refused here rather than failing there. Not reached
+        // on NVIDIA today and so not covered by any test (every KV length is a multiple of 256, the largest nbatch_fa
+        // of these widths 128): a guard for MMA configurations with larger KV blocks, to be tested when one is added
         if (kernel == BEST_FATTN_KERNEL_MMA_F16 && pass->src[1]->ne[1] <= ggml_cuda_fattn_tail_mma_nbatch_fa_max(device, pass)) {
             return false;
         }

@@ -710,8 +710,9 @@ llama_context::llama_context(
         }
 
         if (cparams.kv_tail > 0) {
-            // not reached through llama_init_from_model today: a tail needs a quantized V cache, which turns flash
-            // attention on without the automatic check; kept for callers that construct the context with FA on auto
+            // not reached through llama_init_from_model today (and so not covered by any test): a tail needs a
+            // quantized V cache, which turns flash attention on without the automatic check; kept for callers that
+            // construct the context with FA on auto
             if (!cparams.flash_attn) {
                 if (!fa_tail_off_reason.empty()) {
                     throw std::runtime_error("--kv-tail needs flash attention, which the automatic check turned off: " +
