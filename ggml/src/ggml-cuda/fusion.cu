@@ -812,9 +812,12 @@ int ggml_cuda_try_fwht_q8(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
 //   GET_ROWS(conv cache, s_copy) -> RESHAPE -> CONCAT(state, qkv^T)
 //   -> CPY(window -> conv cache row), once, or once per rollback snapshot (1 + n_rs_seq rows, #379 batches them)
 //   -> SSM_CONV + SILU -> L2_NORM(q/k heads of the SILU output)
+// or, when the state is read in place (build_rs from the cache: a context without rollback snapshots), the same chain
+// from VIEW(conv cache row) -> RESHAPE -> CONCAT, with no gather in front.
 // ggml_cuda_ssm_conv_gdn_fused computes all of them in one launch with the same arithmetic per element (bit-identical
 // outputs). The GET_ROWS is skipped where it stands and registered under its CONCAT (the conv cache is read there
-// instead: nothing in between may write the cache or the ids); the CONCAT launches the fused kernel and marks the CPYs,
+// instead: nothing in between may write the cache or the ids); a view is read at the CONCAT in both cases, so it needs
+// no registration. The CONCAT launches the fused kernel and marks the CPYs,
 // SSM_CONV, SILU and L2_NORM done. The CONCAT and SSM_CONV outputs are never materialised, so they must have no other
 // readers, and every node evaluated between the CONCAT and the L2_NORM (after the fused launch instead of before parts
 // of it) must not touch any memory the fused kernel reads or writes. Megakernel-style launch removal in the spirit of
@@ -828,7 +831,7 @@ static bool ggml_cuda_gdn_fusion_enabled() {
 }
 
 struct ggml_cuda_gdn_conv_plan {
-    int                 i_gather = -1;
+    int                 i_gather = -1; // -1 (and gather nullptr): the state is a view of its cache row
     int                 n_cpy    = 0;
     int                 i_cpy[GGML_CUDA_GDN_CONV_MAX_SNAP] = {};
     int                 i_conv   = -1; // the SILU is i_conv + 1
@@ -871,7 +874,8 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
         return false;
     }
 
-    // conv state: RESHAPE(GET_ROWS(cache, ids)) of one cache row, [d_conv - 1, C]
+    // conv state, [d_conv - 1, C]: RESHAPE(GET_ROWS(cache, ids)) of one gathered cache row, or RESHAPE(VIEW(cache)) of
+    // one cache row read in place (build_rs from the cache)
     const ggml_tensor * s0 = cc->src[0];
     const ggml_tensor * gr = s0 ? s0->src[0] : nullptr;
     if (!s0 || s0->op != GGML_OP_RESHAPE || s0->type != GGML_TYPE_F32) {
@@ -883,21 +887,32 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
     if (d_conv < 3 || d_conv > 5 || C > INT_MAX / 8 || n_t < 1 || n_t > GGML_CUDA_GDN_CONV_MAX_TOKENS) {
         return false;
     }
-    if (s0->ne[1] != C || !gr || gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 ||
-            (gr->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(gr) || gr->ne[0] != (d_conv - 1) * C ||
-            ggml_nrows(gr) != 1) {
+    const bool in_place = gr && gr->op == GGML_OP_VIEW;
+    if (s0->ne[1] != C || !gr || (gr->op != GGML_OP_GET_ROWS && !in_place) || gr->type != GGML_TYPE_F32 ||
+            (gr->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(gr) || ggml_nelements(gr) != (d_conv - 1) * C ||
+            (!in_place && gr->ne[0] != (d_conv - 1) * C) || (in_place && gr->view_src != s0->view_src)) {
         return false;
     }
-    const ggml_tensor * cache = gr->src[0];
-    const ggml_tensor * ids   = gr->src[1];
-    if (cache->type != GGML_TYPE_F32 || cache->data == nullptr || cache->nb[0] != sizeof(float) ||
-            cache->ne[0] != gr->ne[0] || cache->nb[1] % sizeof(float) != 0 || cache->ne[2] != 1 || cache->ne[3] != 1 ||
-            ids->type != GGML_TYPE_I32 || ids->data == nullptr || !ggml_is_contiguous(ids) || ggml_nelements(ids) != 1) {
+    // in place: the cache is the view's base, s0 starts at a whole row of it
+    const ggml_tensor * cache = in_place ? s0->view_src : gr->src[0];
+    const ggml_tensor * ids   = in_place ? nullptr      : gr->src[1];
+    if (cache == nullptr || cache->type != GGML_TYPE_F32 || cache->data == nullptr || cache->nb[0] != sizeof(float) ||
+            cache->ne[0] != (d_conv - 1) * C || cache->nb[1] % sizeof(float) != 0 || cache->ne[2] != 1 || cache->ne[3] != 1) {
         return false;
     }
-    const int i_gr = ggml_cuda_find_node(cgraph, gr, 0, ic);
+    if (in_place) {
+        if (s0->data == nullptr || !ggml_is_contiguous(s0) || s0->view_offs % cache->nb[1] != 0 ||
+                s0->view_offs + ggml_nbytes(s0) > ggml_nbytes(cache)) {
+            return false;
+        }
+    } else if (ids->type != GGML_TYPE_I32 || ids->data == nullptr || !ggml_is_contiguous(ids) || ggml_nelements(ids) != 1) {
+        return false;
+    }
+    // the gather (skipped) and the RESHAPE have no other readers; a view is not evaluated, so only its RESHAPE counts
+    const int i_gr = in_place ? -1 : ggml_cuda_find_node(cgraph, gr, 0, ic);
     const int i_s0 = ggml_cuda_find_node(cgraph, s0, i_gr + 1, ic);
-    if (i_gr < 0 || i_s0 < 0 || ggml_node_get_use_count(cgraph, i_gr) != 1 || ggml_node_get_use_count(cgraph, i_s0) != 1) {
+    if ((!in_place && (i_gr < 0 || ggml_node_get_use_count(cgraph, i_gr) != 1)) || i_s0 < 0 ||
+            ggml_node_get_use_count(cgraph, i_s0) != 1) {
         return false;
     }
 
@@ -1014,7 +1029,7 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
     const uintptr_t x_span = (uintptr_t) ((n_t - 1) * x_tok_stride * sizeof(float) + (C - 1) * x->nb[1] + sizeof(float));
     const ggml_cuda_byte_range r_x    = { (uintptr_t) x->data, (uintptr_t) x->data + x_span };
     const ggml_cuda_byte_range r_w    = ggml_cuda_tensor_range(w);
-    const ggml_cuda_byte_range r_ids  = ggml_cuda_tensor_range(ids);
+    const ggml_cuda_byte_range r_ids  = ids ? ggml_cuda_tensor_range(ids) : ggml_cuda_byte_range(); // in place: none
     const ggml_cuda_byte_range r_y    = ggml_cuda_tensor_range(silu);
     const ggml_cuda_byte_range r_l2   = ggml_cuda_tensor_range(l2);
     const bool y_in_place = silu->data == x->data && x_stride == 1 && (n_t == 1 || x_tok_stride == C);
@@ -1031,8 +1046,9 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
         }
     }
 
-    // between the GET_ROWS and the CONCAT nothing may write the cache or the ids (the read moves to the CONCAT)
-    for (int j = i_gr + 1; j < ic; ++j) {
+    // between the GET_ROWS and the CONCAT nothing may write the cache or the ids (the read moves to the CONCAT); a view
+    // is read at the CONCAT, fused or not
+    for (int j = in_place ? ic : i_gr + 1; j < ic; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
         if (ggml_cuda_is_view_or_noop(t)) {
             continue;
@@ -1089,11 +1105,11 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
     p.n_cpy    = n_cpy;
     p.i_conv   = i_conv;
     p.i_l2     = i_l2;
-    p.gather   = gr;
+    p.gather   = in_place ? nullptr : gr;
 
     ggml_cuda_ssm_conv_gdn_fused_args & a = p.args;
-    a.cache        = (const float *) cache->data;
-    a.ids          = (const int32_t *) ids->data;
+    a.cache        = (const float *) (in_place ? s0->data : cache->data); // in place: the row itself, read without ids
+    a.ids          = in_place ? nullptr : (const int32_t *) ids->data;
     a.row_stride   = (int64_t) (cache->nb[1] / sizeof(float));
     a.x            = (const float *) x->data;
     a.x_stride     = x_stride;
@@ -1134,16 +1150,21 @@ bool ggml_cuda_try_gdn_conv_gather_skip(ggml_backend_cuda_context & ctx, const g
     return false;
 }
 
-// at the CONCAT whose GET_ROWS was skipped: one launch for the chain
+// at the CONCAT whose GET_ROWS was skipped, or whose state is a view of its cache row: one launch for the chain
 bool ggml_cuda_try_gdn_conv_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx) {
     auto & reg = ctx.gdn_conv();
     const ggml_tensor * cc = cgraph->nodes[node_idx];
     const auto it = reg.gathers.find(cc);
-    if (it == reg.gathers.end()) {
-        return false;
-    }
     ggml_cuda_gdn_conv_plan p;
-    if (!ggml_cuda_gdn_conv_match(ctx, cgraph, node_idx, p) || p.gather != it->second) {
+    if (it == reg.gathers.end()) {
+        // in place (build_rs from the cache, e.g. a context without a drafter): no gather was skipped
+        const ggml_tensor * s0 = cc->src[0];
+        if (!ggml_cuda_gdn_fusion_enabled() || !GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc) ||
+                s0 == nullptr || s0->op != GGML_OP_RESHAPE || s0->src[0] == nullptr || s0->src[0]->op != GGML_OP_VIEW ||
+                !ggml_cuda_gdn_conv_match(ctx, cgraph, node_idx, p) || p.gather != nullptr) {
+            return false;
+        }
+    } else if (!ggml_cuda_gdn_conv_match(ctx, cgraph, node_idx, p) || p.gather != it->second) {
         // not expected (the match is a pure function of the graph): materialise the skipped gather, run unfused
         ggml_cuda_op_get_rows(ctx, const_cast<ggml_tensor *>(it->second));
         return false;

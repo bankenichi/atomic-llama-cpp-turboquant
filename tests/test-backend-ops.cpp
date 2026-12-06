@@ -5635,7 +5635,8 @@ struct test_ssm_conv_bias_silu : public test_case {
 };
 
 // The conv chain of a gated delta net layer (n_t tokens of one sequence), as the hybrid models build it:
-// GET_ROWS (conv state row) -> CONCAT with the new tokens -> CPY of the last window back into a cache row (n_rs == 0),
+// GET_ROWS (conv state row), or a VIEW of the row when the state is read in place (in_place: build_rs from the cache,
+// a context without rollback snapshots) -> CONCAT with the new tokens -> CPY of the last window back into a cache row (n_rs == 0),
 // or one CPY per rollback snapshot slot (n_rs > 0: 1 + n_rs slots, as llm_build_delta_net_base::build_conv_state writes
 // them), SSM_CONV -> SILU -> L2_NORM of the leading q/k heads of every token. The CUDA backend can run it as one
 // launch (by default; GGML_CUDA_GDN_FUSION=0 disables it); the L2_NORM, the SILU output and the written cache rows are all checked.
@@ -5648,6 +5649,7 @@ struct test_gdn_conv_chain : public test_case {
     const int     dst_row;   // cache row written (n_rs == 0), or the slot-0 row (kv head) of the snapshot planes
     const int64_t n_t;       // tokens
     const int64_t n_rs;      // rollback snapshots (n_rs_seq)
+    const bool    in_place;  // the state row is a view of the cache, not a gather
     std::vector<ggml_tensor *> outs;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -5656,7 +5658,7 @@ struct test_gdn_conv_chain : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR8(d_conv, head_dim, n_qk_rows, n_ch, src_row, dst_row, n_t, n_rs);
+        return VARS_TO_STR9(d_conv, head_dim, n_qk_rows, n_ch, src_row, dst_row, n_t, n_rs, in_place);
     }
 
     bool run_whole_graph() override { return true; }
@@ -5664,9 +5666,9 @@ struct test_gdn_conv_chain : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
 
     test_gdn_conv_chain(int64_t d_conv = 4, int64_t head_dim = 128, int64_t n_qk_rows = 32, int64_t n_ch = 5120,
-            int src_row = 1, int dst_row = 1, int64_t n_t = 1, int64_t n_rs = 0)
+            int src_row = 1, int dst_row = 1, int64_t n_t = 1, int64_t n_rs = 0, bool in_place = false)
         : d_conv(d_conv), head_dim(head_dim), n_qk_rows(n_qk_rows), n_ch(n_ch), src_row(src_row), dst_row(dst_row),
-          n_t(n_t), n_rs(n_rs) {}
+          n_t(n_t), n_rs(n_rs), in_place(in_place) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t mem_size = 3;                                // rows per snapshot plane
@@ -5680,7 +5682,8 @@ struct test_gdn_conv_chain : public test_case {
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n_ch);
         ggml_set_name(w, "w");
 
-        ggml_tensor * state = ggml_get_rows(ctx, cache, ids);
+        ggml_tensor * state = in_place ? ggml_view_2d(ctx, cache, (d_conv - 1) * n_ch, 1, cache->nb[1], src_row * cache->nb[1])
+                                       : ggml_get_rows(ctx, cache, ids);
         state = ggml_reshape_3d(ctx, state, d_conv - 1, n_ch, 1);
         x = ggml_scale(ctx, x, 1.0f); // a computed tensor, as the projection is in the model
         ggml_tensor * xt = ggml_transpose(ctx, ggml_reshape_3d(ctx, x, n_ch, n_t, 1));
@@ -15257,6 +15260,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_chain(4, 256, 8, 4096 + 2048, 2, 0, 4, 3));
     test_cases.emplace_back(new test_gdn_conv_chain(3, 64, 4, 512, 1, 1, 3, 2));
     test_cases.emplace_back(new test_gdn_conv_chain(5, 32, 6, 256, 0, 1, 7, 7));
+    // the state read in place (a view of its cache row): a decode step without a drafter, the row read is the row
+    // written; then other rows, widths and verify sizes
+    for (int64_t n_t : { 1, 2, 4, 16 }) {
+        test_cases.emplace_back(new test_gdn_conv_chain(4, 128, 32, 4096 + 1024, 1, 1, n_t, 0, true));
+    }
+    test_cases.emplace_back(new test_gdn_conv_chain(4, 128, 32, 4096 + 1024, 0, 2, 1, 0, true));
+    test_cases.emplace_back(new test_gdn_conv_chain(4, 256, 8, 4096 + 2048, 2, 0, 1, 0, true));
+    test_cases.emplace_back(new test_gdn_conv_chain(3, 64, 4, 512, 1, 1, 3, 2, true));
+    test_cases.emplace_back(new test_gdn_conv_chain(5, 32, 6, 256, 0, 0, 1, 0, true));
     for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_mul_mat_vec_pair(t, 1024, 8));
         test_cases.emplace_back(new test_mul_mat_vec_pair(t, 3072, 24));

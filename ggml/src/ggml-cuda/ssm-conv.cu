@@ -242,7 +242,7 @@ static __global__ void ssm_conv_gdn_fused_f32(
 
     // every read of this channel's state and tokens comes first: a conv-state row written below may be the row read
     // here, and y may be x itself (element for element); both only at this thread's own channel
-    const float * s = cache + ids[0]*row_stride + (int64_t) c*(d_conv - 1);
+    const float * s = cache + (ids ? ids[0]*row_stride : 0) + (int64_t) c*(d_conv - 1); // no ids: cache is the row
 #pragma unroll
     for (int j = 0; j < d_conv - 1; ++j) {
         win[j*bd + tid] = s[j];
