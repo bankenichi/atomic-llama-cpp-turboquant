@@ -2171,6 +2171,15 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         }
     }
 
+    // sign factors dequantize to +-1 and their scales are applied after the product, so each sum carries the
+    // activations' full magnitude over the whole row (measured on Granite: up to 2.1e5 before s_post): an F16 or BF16
+    // GEMM overflows or loses the sums. Always the F32 compute type (cuBLAS runs it as TF32 on this handle: F32 range,
+    // 10-bit mantissa products), whatever GGML_CUDA_CUBLAS_COMPUTE_TYPE says. Since the tiled kernel (MMQ) this route
+    // serves S1_32 only on GPUs without Turing-class MMA or with GGML_CUDA_S1_32_MMQ=0.
+    if (src0->type == GGML_TYPE_S1_32) {
+        compute_type = GGML_TYPE_F32;
+    }
+
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
 
@@ -8687,6 +8696,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
                     case GGML_TYPE_Q1_0:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                    case GGML_TYPE_S1_32: // sign factors: CUDA only (the HIP/MUSA branches were never run)
+#endif
                     case GGML_TYPE_PQ1_0:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_PQ2_0:
@@ -8730,6 +8742,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_BF16:
                     case GGML_TYPE_I32:
                     case GGML_TYPE_Q1_0:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                    case GGML_TYPE_S1_32: // sign factors: CUDA only (the HIP/MUSA branches were never run)
+#endif
                     case GGML_TYPE_PQ1_0:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_PQ2_0:
