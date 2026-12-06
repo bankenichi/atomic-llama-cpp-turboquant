@@ -1165,18 +1165,27 @@ static ggml_tensor ggml_cuda_fattn_tail_tail_op(const ggml_tensor * dst, ggml_te
     return op;
 }
 
+// bytes of partial results (and their (max, sum)) one pass with parallel blocks (vector and tile kernels) keeps per
+// call: 16 MiB for both passes together
+static constexpr int64_t FATTN_TAIL_PARTS_BUDGET = int64_t(8) << 20;
+
 // partial-result entries per row reserved for one pass: one for the MMA kernel (its blocks are merged per row), else
-// as many parallel blocks as fill the GPU for few rows (decode), within 16 MiB per pass (one block per row for
-// prompt-sized batches); launch_fattn never uses more than this
+// as many parallel blocks as fill the GPU for few rows (decode), within FATTN_TAIL_PARTS_BUDGET (one block per row
+// for prompt-sized batches); launch_fattn never uses more than this
 static int ggml_cuda_fattn_tail_max_blocks(const int device, const ggml_tensor * op) {
     if (ggml_cuda_get_best_fattn_kernel(device, op) == BEST_FATTN_KERNEL_MMA_F16) {
         return 1;
     }
-    const int64_t nrows  = ggml_nrows(op);
+    const ggml_tensor * Q = op->src[0];
+    int64_t nrows = ggml_nrows(op);
+    // batch-invariant mode: the same bound for 1 to 8 queries (the vector kernel's range there), so a query's partial
+    // results are split and merged alike whatever the batch size
+    if (ggml_cuda_batch_invariant() && Q->ne[1] <= 8) {
+        nrows = nrows/Q->ne[1]*8;
+    }
     const int64_t DV     = op->src[2]->ne[0];
     const int64_t n_kv   = op->src[1]->ne[1];
-    const int64_t budget = (int64_t(16) << 20)/int64_t(sizeof(float));
-    const int64_t by_mem = std::max<int64_t>(1, budget/std::max<int64_t>(1, nrows*DV));
+    const int64_t by_mem = std::max<int64_t>(1, FATTN_TAIL_PARTS_BUDGET/std::max<int64_t>(1, nrows*(DV*int64_t(sizeof(float)) + int64_t(sizeof(float2)))));
     const int64_t by_kv  = std::max<int64_t>(1, n_kv/32); // no kernel takes fewer than 32 KV rows per block
     return (int) std::min<int64_t>(std::min<int64_t>(by_mem, by_kv), 1024);
 }
@@ -1281,10 +1290,14 @@ static ggml_cuda_fattn_tail_layout ggml_cuda_fattn_tail_get_layout(const int dev
         off += n;
         return at;
     };
+    const size_t parts_begin = GGML_PAD(off, 128);
     l.parts_a = l.a_in_dst ? 0 : take(nrows*l.blocks_a*DV*sizeof(float));
     l.meta_a  = take(nrows*l.blocks_a*sizeof(float2));
     l.parts_b = take(nrows*l.blocks_b*DV*sizeof(float));
     l.meta_b  = take(nrows*l.blocks_b*sizeof(float2));
+    // for every batch small enough to stay within the budget the same size (decode, 2-8 queries of speculative
+    // verification: whatever the selector picks), so no such graph needs more than the reserved decode graph
+    off = std::max(off, parts_begin + 2*size_t(FATTN_TAIL_PARTS_BUDGET) + 4*128);
     l.fixup_size = std::max(mma_a ? ggml_cuda_fattn_tail_fixup_size(device, &body) : 0,
                             mma_b ? ggml_cuda_fattn_tail_fixup_size(device, &tail) : 0);
     l.fixup   = take(l.fixup_size*sizeof(float2));
