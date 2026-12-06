@@ -68,6 +68,8 @@ The authoritative convergence writeup is
   --spec-draft-n-max 2`.
 - Qwen embedded NextN: no draft path; `--spec-type draft-mtp
   --spec-draft-n-max 2`.
+- Qwen4 (qwen4exp) separate MTP head: `--model-draft mtp-<model>.gguf --spec-type
+  draft-mtp --spec-draft-n-max 2`.
 - Prism DSpark: `--model-draft dspark.gguf --spec-type draft-dspark
   --spec-draft-n-max 4`.
 
@@ -118,6 +120,8 @@ changes, require:
 - `README.md` — current fork overview and executable examples.
 - `MTP.md`, `NEXTN.md`, `docs/speculative.md` — speculative operation and CLI.
 - `docs/development/upstream-prism-convergence.md` — architecture and acceptance.
+- `docs/development/upstream-convergence-2026-12.md` — the 2026-12 upstream merge: tail and
+  bias slots, GDN replay, fusion move, weakened features, validation.
 - `docs/development/context-shift-with-vision.md` — KV/media shift behavior.
 - `docs/development/media-aware-speculative-decoding.md` — image-answer drafting,
   private position domains, failure isolation, validation, and provenance.

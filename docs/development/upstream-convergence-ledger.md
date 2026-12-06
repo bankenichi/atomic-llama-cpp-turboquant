@@ -68,3 +68,20 @@ Details, merge points and validation: [`upstream-convergence-2026-11.md`](upstre
 | Prism fused MoE weighted reduction | — (Prism only) | Kept; aliased inputs fall back to the unfused path | `test-moe-weighted-reduce` 48/48 |
 | Recurrent state zeroing | `build_rs` fills instead of scaling by 0 (#31913) | Same change applied to Prism's rows-path cache view | `test-llama-context` qwen35 rollback/replay |
 | DSpark auto-detection | Upstream reports `draft-dflash` for every DFlash head | Fork still reports `draft-dspark` for Markov heads (requirement 8) | `test-dspark-legacy` |
+
+## 2026-12 convergence (upstream `4f96610ea`)
+
+Details, decisions and validation: [`upstream-convergence-2026-12.md`](upstream-convergence-2026-12.md).
+
+| Capability | Upstream observation at `4f96610ea` | Decision/status | Proof |
+|---|---|---|---|
+| Exact KV tail (`--kv-tail`) | Indexed attention bias takes `FLASH_ATTN_EXT` `src[6]`/`src[7]` (#32740, #33178) | Tail moved to `src[8]`/`src[9]` behind helpers; tail and bias refused together; start-up refusal checks follow (`660a862d5`) | `test-kv-tail` (CPU, `--gpu`), `test-backend-ops` `n_tail=` 302/302 |
+| Prism in-place Q4_0/Q8_0 FA | MMA kernel templated on K/V types, F16 loader moved (#32901) | Kept as a one-byte K/V storage type with Prism's loader; F16 through upstream's | `test-backend-ops -b CUDA0` whole suite |
+| GDN rollback | Replay of the kept tokens (`ggml_gated_delta_net_ext`, #31669) | Upstream's replay is the graph path; Prism's ARC-LAB replay and the rows mode leave the graphs; raw gates (op param 3) only without replay | `GATED_DELTA_NET` 132/132; Qwen 3.6 / Qwen4 MTP acceptance |
+| Fork CUDA GDN kernels | Upstream kernel with replay | Fork kernels kept; replay ops use upstream's kernel or replay into scratch first | as above |
+| CUDA fusions | Moved to `fusion.cu` (#33087) | Fork fusions re-applied there, helpers exported to the evaluator | whole suite; `S1_32` gathered cases 49/49 |
+| Weight scales | `<name>.scale` attached automatically; `*_s` fields removed (#32669, #28898) | Fork graphs ported; binary-factor bank scales excluded (`TENSOR_NO_SCALE`, own buffer rule) | `test-factored-model`, `test-packed-experts` |
+| Media markers | Server finds markers only in parts marked as media | Text-search fallback when a template drops the mark (`6d01b79c3`) | Qwen 3.6 image request |
+| MTP from a separate qwen4exp head | Upstream MTP graph for qwen4exp | Draft context keeps the target's `n_rs_seq`; unallocated replay inputs skipped (`baffa141e`) | Qwen4-35B-A3B + MTP GGUF: 143/152 drafts |
+| Speculative driver | Inkling 2 DSpark Markov context (own subclass) | Fork driver kept; not adopted | CTest speculative tests |
+| Qwen4 (`qwen4` pre-tokenizer, template) | #33626 | Adopted | Qwen4-35B-A3B loads and answers (main cannot) |
