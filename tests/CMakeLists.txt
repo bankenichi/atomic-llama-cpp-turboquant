@@ -289,9 +289,18 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
-# exact KV tail on the generated llama, qwen35 and qwen4exp models (docs/development/kv-exact-tail.md)
-llama_build_and_test(test-kv-tail.cpp LABEL "main behavior" ARGS --models "${MODEL_DIR}")
-set_tests_properties(test-kv-tail PROPERTIES FIXTURES_REQUIRED generate-models)
+# exact KV tail on the generated llama, qwen35 and qwen4exp models (docs/development/kv-exact-tail.md). Their own
+# fixture with a fixed seed: the shared one draws new weights on every run, and on about one draw in five the QSA
+# model's logits hardly depend on its KV cache (a turbo3 cache moves them by 1e-6 instead of 1e-4..2e-3), so the
+# separation checks (a window one position longer must move the logits 5x more than the tail differs from its
+# reference) fall into the F32 rounding of the logits. Seed 22: every separation at least 4x its requirement.
+set(KV_TAIL_BASE_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-kv-tail-base")
+file(MAKE_DIRECTORY "${KV_TAIL_BASE_MODEL_DIR}")
+llama_test(test-llama-archs NAME test-generate-kv-tail-base-models LABEL "main behavior"
+    ARGS -a "^(llama|qwen35|qwen4exp)$" -s 22 -o "${KV_TAIL_BASE_MODEL_DIR}")
+set_tests_properties(test-generate-kv-tail-base-models PROPERTIES FIXTURES_SETUP kv-tail-base-models)
+llama_build_and_test(test-kv-tail.cpp LABEL "main behavior" ARGS --models "${KV_TAIL_BASE_MODEL_DIR}")
+set_tests_properties(test-kv-tail PROPERTIES FIXTURES_REQUIRED kv-tail-base-models)
 
 # the same models with larger weights, so that K changes the attention (see the --k-sensitive mode)
 set(KV_TAIL_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-kv-tail")

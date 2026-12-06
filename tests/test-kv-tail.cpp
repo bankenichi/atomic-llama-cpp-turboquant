@@ -1,7 +1,11 @@
 // Exact KV tail (--kv-tail / --kv-head, docs/development/kv-exact-tail.md) on synthetic models, on the CPU.
 //
-// Models from the generate-models fixture: llama (plain KV cache), qwen35 (hybrid: recurrent + attention) and qwen4exp
-// (hybrid-idx: recurrent + attention + indexer, QSA block-sparse attention).
+// Models from test-llama-archs with a fixed seed (the kv-tail-base-models fixture, tests/CMakeLists.txt): llama (plain KV
+// cache), qwen35 (hybrid: recurrent + attention) and qwen4exp (hybrid-idx: recurrent + attention + indexer, QSA
+// block-sparse attention). The separation checks below need a cache that matters to the logits; with fresh weights on
+// every run (the shared generate-models fixture) about one draw in five leaves the QSA model's logits almost independent
+// of its cache, and those checks fell into the F32 rounding of the logits. The weights are therefore fixed, and a run on
+// weights where a turbo3 cache moves a model's logits by less than 1e-4 fails at once with that reason.
 //
 //   (a) a tail at least as long as the context: every logit bit-identical to an F16 cache
 //   (b) --kv-tail 0: bit-identical to the plain quantized cache
@@ -10,8 +14,9 @@
 //       reference state is built here from the tail context's own state (its quantized rows, its exact rows and, for
 //       the hybrid models, its recurrent state and indexer keys), loaded into an F16 context and the token decoded
 //       there. With q4_0 the CPU reads the quantized rows against Q in q8_0 and the reference reads their F16 values
-//       against Q in F32; on these models that and the order of the sums stay between 2e-7 and 2e-5, while a window
-//       one position longer moves the logits 8 to 130 times further (an off-by-one window: about 1x): required, 5x.
+//       against Q in F32; on these models that and the order of the sums stay between 8e-8 and 1e-5, while a window
+//       one position longer moves the logits at least 8.8 times further where the cache matters to the logits (60
+//       seeds of the fixture; an off-by-one window: about 1x): required, 5x.
 //   (d) state save and restore with the tail round-trips bit for bit; a state written without a tail still loads
 //       into a tail context, and a tail state into a context without one
 //   (e) (c) still holds after a rollback inside the tail, a context shift and the removal of a second sequence
@@ -1115,6 +1120,15 @@ static void run_model(const std::string & dir, const model_case & mc) {
                 const double d_turbo = max_rel_diff(b, a);
                 printf("  (a) tail >= context, %s/%s vs F16 cache: max rel diff %.2e (the plain %s cache: %.2e)\n",
                         ggml_type_name(o_tail.type_k), ggml_type_name(o_tail.type_v), d_tail, ggml_type_name(t), d_turbo);
+                // the separation checks of this test need a cache that matters to the logits: on weights where even
+                // a turbo3 cache hardly moves them, a window one position longer moves them by little more than the
+                // F32 rounding of the logits, and those checks cannot tell an off-by-one window from the right one
+                // (measured over 60 seeds of the fixture: every seed with this above 1e-4 passed, every failing seed
+                // was below it)
+                CHECK(g_k_sensitive || t != GGML_TYPE_TURBO3_0 || d_turbo >= 1e-4,
+                        "(a) a turbo3 cache moves this model's logits by only %.3e: the KV cache hardly matters to them "
+                        "with these weights, so the checks below cannot resolve the tail; generate the models with the "
+                        "fixed seed of tests/CMakeLists.txt (kv-tail-base-models)", d_turbo);
                 CHECK((g_k_sensitive || d_tail <= 1e-4) && d_tail*100 <= d_turbo,
                         "(a) an all-exact %s cache is not close to the F16 cache", ggml_type_name(t));
             }
@@ -1185,9 +1199,9 @@ static void run_model(const std::string & dir, const model_case & mc) {
         llama_context * ref = make_ctx(model, o_ref);
         CHECK(c && ref, "(c) context creation failed");
         if (c && ref) {
-            // the fixture draws new weights on every run: measured 2e-7 to 2e-5 against the reference, while a window
-            // one position longer moves the logits 8 to 130 times further. So: a ceiling well above the noise, and
-            // the separation from an off-by-one window as the real criterion
+            // over the 33 of 60 fixture seeds that pass the check of (a) above: 8e-8 to 1e-5 against the reference,
+            // while a window one position longer moves the logits at least 8.8 times further. So: a ceiling well
+            // above the noise, and the separation from an off-by-one window as the real criterion
             const double tol      = 1e-4;
             const double contrast = 5.0;
             const tail_rule rule = { 0, N, M };
