@@ -194,10 +194,13 @@ visible in its slot column; every other slot column is `-inf`.
   FlashAttention op with a tail is scheduled on the CPU while its cache is in device memory (another
   backend, or on CUDA a head size other than 64/128/256 or K and V of different widths), the context is
   refused at start-up, naming the layer, the types, the head sizes and the batch. Whether a backend takes
-  the op can depend on the number of queries (its kernel choice), so besides the reserved prompt graph the
-  graphs of 1, 2, 3, 8, 16 and 64 queries per sequence (one sequence and all of them) are split at
-  start-up, without allocating, and checked as well. With the cache in host memory (`--no-kv-offload`)
-  the CPU runs it as intended.
+  the op can depend on the number of queries (its kernel choice), so the graphs of a prompt ubatch and of
+  1, 2, 3, 8, 16 and 64 queries per sequence (one sequence and all of them) are split at start-up, without
+  allocating, and the scheduler's assignment of each tail op is read right after the split (a full
+  reserve resets the assignments, and the split replaces the sources a backend copies in, so the cache's
+  device is read from the cache). This holds for `-fa auto` as well: a quantized V cache, which a tail
+  needs, turns flash attention on without the automatic check. With the cache in host memory
+  (`--no-kv-offload`) the CPU runs it as intended.
 - **Validated** GPU architectures: the vector and tile passes on Pascal (sm_61), all three kinds of pass
   (vector, tile, MMA with the stream-k partial results) on Blackwell consumer GPUs (sm_120). Volta,
   Turing, Ampere/Ada and AMD have their own MMA code paths (fragment layouts, meta writes of the stream-k
@@ -320,9 +323,9 @@ the restored rows, so they form one run in a fresh cache.
   (`x <= y + (w - y)/2`), else that is reported as below the floor (an sm_120 GPU differs from the CPU by
   about 8e-4 with the fixture's weights, with and without the tail, which a q8_0 tail's effect does not
   exceed); the state round trip must hold on the GPU, and no batch may grow the compute buffers reserved
-  at start-up. It also checks the start-up refusals on a head size the CUDA tail does not take (96): with
-  `-fa on` ("would run on the CPU") and with automatic flash attention ("the automatic check turned
-  off"), while the same model works without the tail.
+  at start-up. It also checks the start-up refusal on a head size the CUDA tail does not take (96): with
+  `-fa on` and with `-fa auto` the context is refused ("would run on the CPU"), while the same model
+  works without the tail.
 
 ## Expected memory at 64k on the owner's class of model
 

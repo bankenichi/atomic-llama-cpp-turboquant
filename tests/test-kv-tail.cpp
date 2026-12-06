@@ -932,8 +932,9 @@ static void run_model_gpu(const std::string & dir, const model_case & mc) {
 
 // --gpu: the start-up refusals that need a device which does not take the tail op. A llama model with head size 96 (the
 // fixture's metadata, 192-wide embeddings over 2 heads; 96 holds whole q8_0 blocks), every layer on the GPU: the CUDA
-// tail passes have no combine kernel for 96, so with -fa on the op would run on the CPU (refused, llama-context.cpp), and the automatic flash
-// attention check turns flash attention off for it (refused, naming that cause); without the tail the model works.
+// tail passes have no combine kernel for 96, so the op would run on the CPU with its cache on the GPU: refused at start-up
+// (llama-context.cpp), with -fa on and with -fa auto alike (a quantized V cache, which a tail needs, turns flash attention
+// on without the automatic check); without the tail the same model and cache work.
 static std::string g_last_error;
 
 static void log_capture(ggml_log_level level, const char * text, void * ud) {
@@ -1010,7 +1011,7 @@ static void run_refusals_gpu(const std::string & dir) {
     printf("  -fa on: %s", c1 ? "accepted\n" : g_last_error.c_str());
     llama_free(c1);
 
-    // -fa auto: the automatic check turns flash attention off for the tail op, and says why
+    // -fa auto: a quantized V cache turns flash attention on without the automatic check, so the same refusal
     g_last_error.clear();
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 256;
@@ -1023,7 +1024,7 @@ static void run_refusals_gpu(const std::string & dir) {
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     llama_context * c2 = llama_init_from_model(model, cp);
     CHECK(c2 == nullptr, "--gpu: head size 96 with the tail and -fa auto was accepted");
-    CHECK(g_last_error.find("automatic check turned off") != std::string::npos && g_last_error.find("head size 96") != std::string::npos,
+    CHECK(g_last_error.find("would run on the CPU") != std::string::npos && g_last_error.find("head size 96") != std::string::npos,
             "--gpu: unexpected refusal text: %s", g_last_error.c_str());
     printf("  -fa auto: %s", c2 ? "accepted\n" : g_last_error.c_str());
     llama_free(c2);
