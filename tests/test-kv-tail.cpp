@@ -32,9 +32,13 @@
 // context creation, and with turbo caches (stored rotated, so not bit-identical) a tail covering the context stays
 // close to an F16 cache.
 //
-// --gpu: instead of the above, the same contexts with every layer on the first GPU against the CPU (the backend that the
-// checks above verify): with the tail GPU and CPU must agree about as well as they do without it, and where the tail's
-// effect stands out of the device's noise floor, the GPU must be closer to the CPU with the tail than without it.
+// --gpu: instead of the above, the same contexts with every layer (or half of them) on the first GPU against the CPU
+// (the backend that the checks above verify), with and without the tail: a short script (prompt batches, single
+// tokens, batches of 2, 3 and 8, a rollback, a state round trip) and a long one (5135 positions, tail 1024, ubatches
+// of 1024). With the tail GPU and CPU must agree about as well as they do without it, the GPU must be closer to the CPU
+// with the tail than to a result without it wherever the tail's effect stands out of the device's noise floor, the
+// state round trip must hold on the GPU, and no batch may grow the compute buffers reserved at start-up. Plus the
+// start-up refusals that need a device without the tail op (a head size the CUDA tail does not take).
 //
 // --k-sensitive: for models generated with larger weights (the fixture's 0.1 standard deviation gives nearly uniform
 // attention, where K hardly changes the logits): (a), the turbo check (the exact K rows must be in the rotated basis
@@ -44,6 +48,7 @@
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "gguf.h"
 
 #include "../src/llama-ext.h"
 
@@ -698,43 +703,137 @@ static void check_against_reference(llama_context * ctx_tail, llama_context * ct
             "%s: a window one longer (%.3e) is not %.0fx further from the reference than the tail (%.3e)", what, contrast, separation, worst);
 }
 
-// --gpu: the tail context with every layer on the GPU against the same on the CPU; a prompt in ubatches of 16 (the
-// prompt-processing kernels) and single tokens (the vector kernel). GPU and CPU differ by a noise floor of their own (on
-// a Blackwell consumer GPU, sm_120, about 8e-4 relative: the F16 arithmetic of its MMA kernels and matrix products; on a
-// Pascal GPU 1e-7 to 4e-5 with the fixture's weights), the same with and without the tail, so the tail's effect is
-// checked only where it stands out of that floor (w > 4 max(x, y)); below it (q8_0, whose rows are nearly exact anyway)
-// it is reported, not checked. The per-op agreement is pinned by the test-backend-ops tail cases.
+// --gpu: the tail contexts with the layers on the GPU against the same on the CPU (the backend that the checks above
+// verify), with and without the tail. GPU and CPU differ by a noise floor of their own (on a Blackwell consumer GPU,
+// sm_120, about 8e-4 relative: the F16 arithmetic of its MMA kernels and matrix products; on a Pascal GPU 1e-7 to
+// 4e-5 with the fixture's weights), the same with and without the tail. Per type pair, with x = GPU against CPU with the tail, y = the same without it, w = GPU without the
+// tail against CPU with it (what a GPU that ignored the tail would show):
+//   - x <= 2y + 1e-5: the tail path agrees across the backends as well as the plain cache does;
+//   - when the tail's effect is resolvable above that floor (w > 4 max(x, y)): x <= y + (w - y)/2, i.e. the GPU result
+//     lies closer to the CPU result with the tail than to a result without it. Below the floor (q8_0, whose rows are
+//     nearly exact anyway) it is reported, not checked; the per-op agreement is pinned by the test-backend-ops cases.
+
+// the sum of the compute buffers of a context (llama_get_memory_breakdown)
+static size_t compute_bytes(const llama_context * ctx) {
+    size_t n = 0;
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+        n += mb.compute;
+    }
+    return n;
+}
+
+struct gpu_run {
+    std::vector<std::vector<float>> logits;
+    double rt          = 0.0;  // logits after a state round trip against the same tokens before it (same context)
+    size_t compute_pre = 0;    // compute buffers after context creation
+    size_t compute     = 0;    // ... after the run
+};
+
+// the script of the short run, the same on every backend:
+//  1. a prompt of 64 tokens in ubatches of 16 (prompt kernels), 16 single tokens (decode kernels);
+//  2. batches of 2, 3 and 8 tokens (speculative verification widths; none of them may grow the compute buffers);
+//  3. the sequence state saved; 8 single tokens; on models that can roll back, the newest 6 removed and 6 other tokens
+//     decoded there (inside the rollback reserve);
+//  4. the context cleared, the state of 3 restored, the 8 tokens of 3 decoded again (round trip).
+static bool gpu_script(llama_context * ctx, const std::vector<llama_token> & toks, const std::vector<llama_token> & alt,
+        bool can_rollback, gpu_run & r) {
+    r.compute_pre = compute_bytes(ctx);
+    auto & out = r.logits;
+    bool ok = decode(ctx, toks, 0, 64, 0, 0, 16, &out) && decode(ctx, toks, 64, 80, 64, 0, 1, &out);
+    ok = ok && decode(ctx, toks, 80, 82, 80, 0, 2, &out) && decode(ctx, toks, 82, 85, 82, 0, 3, &out) &&
+            decode(ctx, toks, 85, 93, 85, 0, 8, &out);
+    if (!ok) {
+        return false;
+    }
+    const std::vector<uint8_t> st = get_seq_state(ctx, 0);
+    std::vector<std::vector<float>> l1, l3;
+    ok = decode(ctx, toks, 93, 101, 93, 0, 1, &l1);
+    if (ok && can_rollback) {
+        ok = llama_memory_seq_rm(llama_get_memory(ctx), 0, 95, -1) && decode(ctx, alt, 0, 6, 95, 0, 1, &out);
+    }
+    if (ok) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        ok = llama_state_seq_set_data(ctx, st.data(), st.size(), 0) == st.size() && decode(ctx, toks, 93, 101, 93, 0, 1, &l3);
+    }
+    if (!ok) {
+        return false;
+    }
+    r.rt = max_rel_diff(l3, l1);
+    out.insert(out.end(), l1.begin(), l1.end());
+    out.insert(out.end(), l3.begin(), l3.end());
+    r.compute = compute_bytes(ctx);
+    return true;
+}
+
+// the long run: a prompt of 5120 tokens in ubatches of 1024 (the mask scan, many KV blocks per stream-k tile) over a
+// 1024-row tail and 128 head rows, then 4 single tokens and batches of 3 and 8
+static bool gpu_script_long(llama_context * ctx, const std::vector<llama_token> & toks, gpu_run & r) {
+    r.compute_pre = compute_bytes(ctx);
+    auto & out = r.logits;
+    const bool ok = decode(ctx, toks, 0, 5120, 0, 0, 1024, &out) && decode(ctx, toks, 5120, 5124, 5120, 0, 1, &out) &&
+            decode(ctx, toks, 5124, 5127, 5124, 0, 3, &out) && decode(ctx, toks, 5127, 5135, 5127, 0, 8, &out);
+    r.compute = compute_bytes(ctx);
+    return ok;
+}
+
+// the criteria above for one type pair; a = CPU with the tail, b = GPU with it, c = GPU without, d = CPU without
+static void gpu_compare(const char * what, const gpu_run & a, const gpu_run & b, const gpu_run & c, const gpu_run & d) {
+    const double x = max_rel_diff(b.logits, a.logits);
+    const double y = max_rel_diff(c.logits, d.logits);
+    const double w = max_rel_diff(c.logits, a.logits);
+    const double z = max_rel_diff(b.logits, c.logits);
+    const bool resolvable = w > 4*std::max(x, y);
+    printf("  %-40s GPU vs CPU %.2e (without the tail %.2e), GPU without vs CPU with the tail %.2e, tail effect on the "
+            "GPU %.2e: %s\n", what, x, y, w, z,
+            resolvable ? "resolvable" : "tail effect below the device noise floor, not checked");
+    CHECK(x <= 2*y + 1e-5, "--gpu: %s: with the tail GPU and CPU differ by %.3e, without it by %.3e", what, x, y);
+    if (resolvable) {
+        CHECK(x <= y + 0.5*(w - y), "--gpu: %s: the GPU result (%.3e from the CPU) is not closer to the CPU with the "
+                "tail than a result without the tail (%.3e)", what, x, w);
+    }
+    // a context's compute buffers must not grow after its reservation (every batch of 1 to 8 tokens and the
+    // prompt batches fit what was reserved; docs/development/kv-exact-tail.md, memory)
+    CHECK(b.compute == b.compute_pre, "--gpu: %s: the GPU compute buffers grew from %zu to %zu bytes after the "
+            "reservation", what, b.compute_pre, b.compute);
+}
+
+static llama_model * load_model(const std::string & path, ggml_backend_dev_t dev, int32_t n_gpu_layers) {
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { dev, nullptr }; // copied by the loader
+    mp.devices           = devs;
+    mp.n_gpu_layers      = n_gpu_layers;
+    mp.progress_callback = silent_progress;
+    return llama_model_load_from_file(path.c_str(), mp);
+}
+
 static void run_model_gpu(const std::string & dir, const model_case & mc) {
     printf("%s, GPU against CPU\n", mc.name);
 
-    llama_model_params mp_cpu = llama_model_default_params();
-    static ggml_backend_dev_t devs_cpu[2] = { nullptr, nullptr };
-    devs_cpu[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    mp_cpu.devices = devs_cpu;
-    mp_cpu.progress_callback = silent_progress;
-
-    llama_model_params mp_gpu = llama_model_default_params();
-    static ggml_backend_dev_t devs_gpu[2] = { nullptr, nullptr };
-    devs_gpu[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-    if (!devs_gpu[0]) {
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_dev_t dev_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev_gpu) {
         CHECK(false, "--gpu: no GPU device");
         return;
     }
-    mp_gpu.devices = devs_gpu;
-    mp_gpu.n_gpu_layers = 999;
-    mp_gpu.progress_callback = silent_progress;
 
-    llama_model * m_cpu = llama_model_load_from_file((dir + "/" + mc.file).c_str(), mp_cpu);
-    llama_model * m_gpu = llama_model_load_from_file((dir + "/" + mc.file).c_str(), mp_gpu);
-    if (!m_cpu || !m_gpu) {
+    const std::string path = dir + "/" + mc.file;
+    llama_model * m_cpu = load_model(path, dev_cpu, 0);
+    llama_model * m_gpu = load_model(path, dev_gpu, 999);
+    // a layer split: the first layers (and their cache) on the CPU, the last on the GPU
+    const int32_t n_layer = m_cpu ? llama_model_n_layer(m_cpu) : 0;
+    llama_model * m_split = load_model(path, dev_gpu, std::max(1, n_layer/2));
+    if (!m_cpu || !m_gpu || !m_split) {
         CHECK(false, "cannot load %s", mc.file);
         llama_model_free(m_cpu);
         llama_model_free(m_gpu);
+        llama_model_free(m_split);
         return;
     }
 
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(m_cpu));
-    const std::vector<llama_token> toks = make_tokens(120, n_vocab, 7);
+    const std::vector<llama_token> toks      = make_tokens(128, n_vocab, 7);
+    const std::vector<llama_token> alt       = make_tokens(8, n_vocab, 8);
+    const std::vector<llama_token> toks_long = make_tokens(5136, n_vocab, 9);
 
     const std::pair<ggml_type, ggml_type> types[] = {
         { GGML_TYPE_Q8_0,     GGML_TYPE_Q8_0     },
@@ -744,6 +843,8 @@ static void run_model_gpu(const std::string & dir, const model_case & mc) {
         { GGML_TYPE_Q8_0,     GGML_TYPE_TURBO2_0 },
     };
     for (const auto & [tk, tv] : types) {
+        const bool more = tk == GGML_TYPE_Q4_0 || tk == GGML_TYPE_TURBO4_0; // the long run and the layer split
+
         ctx_opts o;
         o.type_k  = tk;
         o.type_v  = tv;
@@ -752,46 +853,193 @@ static void run_model_gpu(const std::string & dir, const model_case & mc) {
         ctx_opts o_plain = o;
         o_plain.kv_tail = 0;
 
-        llama_context * c_cpu       = make_ctx(m_cpu, o);
-        llama_context * c_gpu       = make_ctx(m_gpu, o);
-        llama_context * c_plain     = make_ctx(m_gpu, o_plain);
-        llama_context * c_cpu_plain = make_ctx(m_cpu, o_plain);
-        CHECK(c_cpu && c_gpu && c_plain && c_cpu_plain, "--gpu: context creation failed for %s/%s", ggml_type_name(o.type_k), ggml_type_name(o.type_v));
-        if (c_cpu && c_gpu && c_plain && c_cpu_plain) {
-            std::vector<std::vector<float>> a, b, c, d;
-            bool ok = decode(c_cpu,       toks, 0, 64, 0, 0, 16, &a) && decode(c_cpu,       toks, 64, 80, 64, 0, 1, &a);
-            ok = ok && decode(c_gpu,       toks, 0, 64, 0, 0, 16, &b) && decode(c_gpu,       toks, 64, 80, 64, 0, 1, &b);
-            ok = ok && decode(c_plain,     toks, 0, 64, 0, 0, 16, &c) && decode(c_plain,     toks, 64, 80, 64, 0, 1, &c);
-            ok = ok && decode(c_cpu_plain, toks, 0, 64, 0, 0, 16, &d) && decode(c_cpu_plain, toks, 64, 80, 64, 0, 1, &d);
-            CHECK(ok, "--gpu: decode failed");
-            const double d_xb    = max_rel_diff(b, a); // GPU against CPU, both with the tail
-            const double d_xb_pl = max_rel_diff(c, d); // GPU against CPU, both without it: the backends' own difference
-            const double d_tail  = max_rel_diff(b, c); // what the tail changes on the GPU
-            const double d_none  = max_rel_diff(c, a); // a GPU that ignored the tail, against the CPU with it
-            // the tail's effect is resolvable only above the noise floor the backends have without it as well
-            const bool resolvable = d_none > 4*std::max(d_xb, d_xb_pl);
-            printf("  %s/%s tail 16: GPU vs CPU %.2e (without the tail %.2e), GPU without vs CPU with the tail %.2e, "
-                    "GPU with vs without the tail %.2e: %s\n", ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb,
-                    d_xb_pl, d_none, d_tail, resolvable ? "resolvable" : "tail effect below the device noise floor, not checked");
-            // the tail path must agree across the backends as well as the plain cache does
-            CHECK(d_xb <= 2*d_xb_pl + 1e-5, "--gpu: %s/%s with the tail GPU and CPU differ by %.3e, without it by %.3e",
-                    ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_xb_pl);
-            // and where the tail's effect stands out of that floor, the GPU result lies closer to the CPU result
-            // with the tail than to a result without it
-            if (resolvable) {
-                CHECK(d_xb <= d_xb_pl + 0.5*(d_none - d_xb_pl), "--gpu: %s/%s the GPU result (%.3e from the CPU) is not "
-                        "closer to the CPU with the tail than a result without the tail (%.3e)",
-                        ggml_type_name(o.type_k), ggml_type_name(o.type_v), d_xb, d_none);
+        char what[96];
+        snprintf(what, sizeof(what), "%s/%s tail 16", ggml_type_name(tk), ggml_type_name(tv));
+
+        // the short script on CPU and GPU, with and without the tail
+        {
+            gpu_run r[4];
+            llama_model * mods[4] = { m_cpu, m_gpu, m_gpu, m_cpu };
+            const ctx_opts * opts[4] = { &o, &o, &o_plain, &o_plain };
+            bool ok = true;
+            for (int i = 0; i < 4 && ok; ++i) {
+                llama_context * c = make_ctx(mods[i], *opts[i]);
+                ok = c != nullptr && gpu_script(c, toks, alt, mc.can_shift, r[i]);
+                llama_free(c);
+            }
+            CHECK(ok, "--gpu: %s: context creation or decode failed", what);
+            if (ok) {
+                gpu_compare(what, r[0], r[1], r[2], r[3]);
+                printf("  %-40s state round trip: GPU %.2e, CPU %.2e\n", "", r[1].rt, r[0].rt);
+                CHECK(r[1].rt <= 1e-4, "--gpu: %s: the GPU state round trip changed the logits by %.3e", what, r[1].rt);
             }
         }
-        llama_free(c_cpu);
-        llama_free(c_gpu);
-        llama_free(c_plain);
-        llama_free(c_cpu_plain);
+
+        if (!more) {
+            continue;
+        }
+
+        // the layer split: half the layers on the CPU (their cache and attention there too)
+        {
+            gpu_run r[4];
+            llama_model * mods[4] = { m_cpu, m_split, m_split, m_cpu };
+            const ctx_opts * opts[4] = { &o, &o, &o_plain, &o_plain };
+            bool ok = true;
+            for (int i = 0; i < 4 && ok; ++i) {
+                llama_context * c = make_ctx(mods[i], *opts[i]);
+                ok = c != nullptr && gpu_script(c, toks, alt, mc.can_shift, r[i]);
+                llama_free(c);
+            }
+            snprintf(what, sizeof(what), "%s/%s tail 16, layer split", ggml_type_name(tk), ggml_type_name(tv));
+            CHECK(ok, "--gpu: %s: context creation or decode failed", what);
+            if (ok) {
+                gpu_compare(what, r[0], r[1], r[2], r[3]);
+            }
+        }
+
+        // the long run: n_ctx 6144, tail 1024, head 128, ubatches of 1024
+        {
+            ctx_opts ol = o;
+            ol.kv_tail  = 1024;
+            ol.kv_head  = 128;
+            ol.n_ctx    = 6144;
+            ol.n_batch  = 1024;
+            ol.n_ubatch = 1024;
+            ctx_opts ol_plain = ol;
+            ol_plain.kv_tail = 0;
+
+            gpu_run r[4];
+            llama_model * mods[4] = { m_cpu, m_gpu, m_gpu, m_cpu };
+            const ctx_opts * opts[4] = { &ol, &ol, &ol_plain, &ol_plain };
+            bool ok = true;
+            for (int i = 0; i < 4 && ok; ++i) {
+                llama_context * c = make_ctx(mods[i], *opts[i]);
+                ok = c != nullptr && gpu_script_long(c, toks_long, r[i]);
+                llama_free(c);
+            }
+            snprintf(what, sizeof(what), "%s/%s tail 1024, 5135 positions", ggml_type_name(tk), ggml_type_name(tv));
+            CHECK(ok, "--gpu: %s: context creation or decode failed", what);
+            if (ok) {
+                gpu_compare(what, r[0], r[1], r[2], r[3]);
+            }
+        }
     }
 
     llama_model_free(m_cpu);
     llama_model_free(m_gpu);
+    llama_model_free(m_split);
+}
+
+// --gpu: the start-up refusals that need a device which does not take the tail op. A llama model with head size 96 (the
+// fixture's metadata, 192-wide embeddings over 2 heads; 96 holds whole q8_0 blocks), every layer on the GPU: the CUDA
+// tail passes have no combine kernel for 96, so with -fa on the op would run on the CPU (refused, llama-context.cpp), and the automatic flash
+// attention check turns flash attention off for it (refused, naming that cause); without the tail the model works.
+static std::string g_last_error;
+
+static void log_capture(ggml_log_level level, const char * text, void * ud) {
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        g_last_error += text;
+    }
+    log_quiet(level, text, ud);
+}
+
+static void fill_normal_01(struct ggml_tensor * t, void * ud) {
+    std::mt19937 & rng = *(std::mt19937 *) ud;
+    std::normal_distribution<float> nd(0.0f, 0.1f);
+    std::vector<float> v(ggml_nelements(t));
+    for (auto & x : v) {
+        x = nd(rng);
+    }
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+    } else if (t->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            h[i] = ggml_fp32_to_fp16(v[i]);
+        }
+        ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
+    }
+}
+
+static void run_refusals_gpu(const std::string & dir) {
+    printf("llama with head size 96, GPU: start-up refusals\n");
+
+    gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * src = gguf_init_from_file((dir + "/llama-dense.gguf").c_str(), ip);
+    if (!src) {
+        CHECK(false, "cannot read llama-dense.gguf");
+        return;
+    }
+    gguf_context * meta = gguf_init_empty();
+    gguf_set_kv(meta, src);
+    gguf_free(src);
+    gguf_set_val_u32(meta, "llama.embedding_length",       192);
+    gguf_set_val_u32(meta, "llama.attention.head_count",    2);
+    gguf_set_val_u32(meta, "llama.attention.head_count_kv", 2);
+    gguf_set_val_u32(meta, "llama.attention.key_length",   96);
+    gguf_set_val_u32(meta, "llama.attention.value_length", 96);
+    gguf_set_val_u32(meta, "llama.rope.dimension_count",   96);
+
+    llama_model_params mp = llama_model_default_params();
+    static ggml_backend_dev_t devs[2] = { nullptr, nullptr };
+    devs[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    mp.devices           = devs;
+    mp.n_gpu_layers      = 999;
+    mp.progress_callback = silent_progress;
+    std::mt19937 rng(96);
+    llama_model * model = devs[0] ? llama_model_init_from_user(meta, fill_normal_01, &rng, mp) : nullptr;
+    gguf_free(meta);
+    if (!model) {
+        CHECK(false, "--gpu: cannot create the head-size-96 model");
+        return;
+    }
+
+    llama_log_set(log_capture, nullptr);
+
+    ctx_opts o;
+    o.type_k  = GGML_TYPE_Q8_0;
+    o.type_v  = GGML_TYPE_Q8_0;
+    o.kv_tail = 16;
+    o.kv_head = 4;
+
+    // -fa on: the op would be scheduled on the CPU with its cache on the GPU
+    g_last_error.clear();
+    llama_context * c1 = make_ctx(model, o);
+    CHECK(c1 == nullptr, "--gpu: head size 96 with the tail and -fa on was accepted");
+    CHECK(g_last_error.find("would run on the CPU") != std::string::npos, "--gpu: unexpected refusal text: %s", g_last_error.c_str());
+    printf("  -fa on: %s", c1 ? "accepted\n" : g_last_error.c_str());
+    llama_free(c1);
+
+    // -fa auto: the automatic check turns flash attention off for the tail op, and says why
+    g_last_error.clear();
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 256;
+    cp.n_batch         = 256;
+    cp.n_ubatch        = 16;
+    cp.type_k          = GGML_TYPE_Q8_0;
+    cp.type_v          = GGML_TYPE_Q8_0;
+    cp.kv_tail         = 16;
+    cp.kv_head         = 4;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    llama_context * c2 = llama_init_from_model(model, cp);
+    CHECK(c2 == nullptr, "--gpu: head size 96 with the tail and -fa auto was accepted");
+    CHECK(g_last_error.find("automatic check turned off") != std::string::npos && g_last_error.find("head size 96") != std::string::npos,
+            "--gpu: unexpected refusal text: %s", g_last_error.c_str());
+    printf("  -fa auto: %s", c2 ? "accepted\n" : g_last_error.c_str());
+    llama_free(c2);
+
+    // without the tail the same model and cache work
+    o.kv_tail = 0;
+    llama_context * c3 = make_ctx(model, o);
+    CHECK(c3 != nullptr, "--gpu: head size 96 without the tail failed as well");
+    if (c3) {
+        const std::vector<llama_token> t = make_tokens(8, llama_vocab_n_tokens(llama_model_get_vocab(model)), 3);
+        CHECK(decode(c3, t, 0, 8, 0, 0, 8, nullptr), "--gpu: head size 96 without the tail: decode failed");
+    }
+    llama_free(c3);
+
+    llama_log_set(log_quiet, nullptr);
+    llama_model_free(model);
 }
 
 static void run_model(const std::string & dir, const model_case & mc) {
@@ -1424,6 +1672,9 @@ int main(int argc, char ** argv) {
         } else {
             run_model(dir, mc);
         }
+    }
+    if (gpu) {
+        run_refusals_gpu(dir);
     }
 
     llama_backend_free();
