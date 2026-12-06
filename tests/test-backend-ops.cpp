@@ -15472,6 +15472,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // K quantized with V F16 at the op level (the llama context refuses such a cache with a tail)
         test_cases.emplace_back(new test_flash_attn_ext_tail(128, 2, 4, 512, 256,  1, 1, GGML_TYPE_Q8_0, GGML_TYPE_F16, false, 0.0f, 0, true));
         test_cases.emplace_back(new test_flash_attn_ext_tail(128, 2, 4, 512, 256, 35, 1, GGML_TYPE_Q8_0, GGML_TYPE_F16, false, 0.0f, 0, true));
+
+        // shapes outside the grid above: head size 64 on the MMA passes (without GQA, 3-8 queries take 8 columns with
+        // 128-row KV blocks, so a 256-row pass is exactly the two blocks the partial results need), GQA ratios that are
+        // not powers of 2 (padded head columns; GQA 6 with 64 queries takes 2 head columns), several streams with
+        // MMA-sized batches (the stream index of the partial results), and the mask scan with several streams
+        for (const ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0 }) {
+            // turbo rows are rotated in blocks of 128 (llama pads smaller heads to 128)
+            for (int64_t nb : { 1, 3, 8, 64 }) {
+                if (t == GGML_TYPE_TURBO3_0) {
+                    break;
+                }
+                test_cases.emplace_back(new test_flash_attn_ext_tail(64, 2, 1,  256, 256, nb, 1, t, t, false, 0.0f, 0, true));
+                test_cases.emplace_back(new test_flash_attn_ext_tail(64, 2, 8, 1024, 512, nb, 1, t, t, false, 0.0f, 0, true));
+            }
+            for (int64_t nr2 : { 3, 5, 6 }) {
+                for (int64_t nb : { 1, 2, 8, 64 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext_tail(128, 2, nr2, 1024, 512, nb, 1, t, t, false, 0.0f, 0, true));
+                }
+            }
+            for (int64_t nb : { 8, 64 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_tail(128, 2, 4, 1024, 512, nb, 2, t, t, false, 0.0f, 0, true));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext_tail(128, 2, 4, 1024, 512, 64, 2, t, t, false, 0.0f, 4, true));
+            test_cases.emplace_back(new test_flash_attn_ext_tail(256, 2, 8, 1024, 512, 64, 2, t, t, false, 0.0f, 4, true));
+        }
     }
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
