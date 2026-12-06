@@ -633,6 +633,13 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         return;
     }
 
+    // fork: a graph without delta-net layers does not read the replay inputs, so they are not allocated. This is the
+    // MTP graph of a separate draft head (qwen4exp, glm5-next), whose context keeps the target's n_rs_seq (see
+    // common/speculative.cpp) and with it rs_replay
+    if (rep_n->buffer == nullptr && rep_cols->buffer == nullptr) {
+        return;
+    }
+
     const int64_t n_seqs = ubatch->n_seqs;
 
     int32_t * reps = (int32_t *) rep_n->data;
