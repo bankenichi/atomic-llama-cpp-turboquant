@@ -302,6 +302,29 @@ set_tests_properties(test-generate-kv-tail-models PROPERTIES FIXTURES_SETUP kv-t
 llama_test(test-kv-tail NAME test-kv-tail-k LABEL "main behavior" ARGS --models "${KV_TAIL_MODEL_DIR}" --k-sensitive)
 set_tests_properties(test-kv-tail-k PROPERTIES FIXTURES_REQUIRED kv-tail-models)
 
+# binary-factor experts at the model level: test-llama-archs' qwen35 (dense), qwen35moe and olmoe models rewritten
+# into dense and packed (S1_32) files, loaded, logits compared on the CPU, the loader's refusals checked
+set(FACTORED_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-factored")
+file(MAKE_DIRECTORY "${FACTORED_MODEL_DIR}")
+llama_test(
+    test-llama-archs
+    NAME test-generate-factored-models
+    LABEL behavior
+    ARGS -a "^(qwen35|qwen35moe|olmoe|qwen4exp)$" -s 1 -o "${FACTORED_MODEL_DIR}"
+)
+set_tests_properties(test-generate-factored-models PROPERTIES FIXTURES_SETUP factored-models)
+# the same archs' MTP draft heads: qwen35moe (Qwen3.6-35B-A3B) and qwen4exp (Flash-Next) with one MTP block; fixed seeds (the
+# 8-bit path of a draft head checked over seeds 1-8 by hand: see the test)
+llama_test(
+    test-llama-archs
+    NAME test-generate-factored-mtp-models
+    LABEL behavior
+    ARGS -a "^(qwen35moe|qwen4exp)$" --mtp -s 1 -o "${FACTORED_MODEL_DIR}"
+)
+set_tests_properties(test-generate-factored-mtp-models PROPERTIES FIXTURES_SETUP factored-models)
+llama_build_and_test(test-factored-model.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")
+set_tests_properties(test-factored-model PROPERTIES FIXTURES_REQUIRED factored-models)
+
 # Qwen3.5 files with the merged qkv+gate projection (the converter's output since upstream #32102) against the same model
 # with separate tensors, on a batch of several tokens
 set(QWEN35_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-qwen35")
@@ -519,8 +542,12 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-ptq1_0-element-map.cpp LABEL behavior LINK ggml)
     llama_build_and_test(test-ptq1_0-cuda-dot.cpp LABEL behavior LINK ggml)
     llama_build_and_test(test-pq2-row-shapes.cpp LABEL behavior LINK ggml)
-    # binary-factor experts: the S1_32 sign type
+    # binary-factor experts: the S1_32 sign type, and the factored op sequence on the Q8_0 and the float path
     llama_build_and_test(test-s1-32.cpp LABEL behavior LINK ggml)
+    llama_build_and_test(test-factored-experts.cpp LABEL behavior LINK ggml)
+    llama_test(test-factored-experts NAME test-factored-experts-f32 LABEL behavior ARGS f32)
+    # a packed Granite-MoE GGUF through llama: load, graph, logits against the dense file; the loader's refusals
+    llama_build_and_test(test-packed-experts.cpp LABEL behavior)
 endif()
 
 # libmtmd

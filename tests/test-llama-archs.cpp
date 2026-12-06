@@ -24,6 +24,14 @@
 #include <utility>
 #include <vector>
 
+// --mtp (with -o): the archs whose MTP draft head this fork can load packed get one NextN block after
+// the trunk (block_count = trunk + 1, nextn_predict_layers = 1) and are loaded with their MTP layer
+static bool g_with_mtp = false;
+
+static bool mtp_arch(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+}
+
 static bool arch_matches(const std::string & filter, llm_arch arch) {
     if (filter.empty()) {
         return true;
@@ -174,6 +182,7 @@ static void usage(char ** argv) {
     LOG("  -s, --seed <seed>        Set the random seed for tensor initialization and token generation\n");
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
+    LOG("  --mtp                    With -o: qwen35moe and qwen4exp with one MTP block, saved as <arch>-<kind>-mtp.gguf\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
@@ -348,6 +357,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
     n_layer = std::max(n_layer, n_layer_min);
     const uint32_t n_embd_head = n_embd / n_head;
+    const bool with_mtp = g_with_mtp && mtp_arch(arch);
+    if (with_mtp) {
+        n_layer += 1;   // the per-layer arrays below then cover the MTP block too
+    }
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llama_arch_name(arch));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                n_vocab);
@@ -355,6 +368,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
     ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
     ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);
+    if (with_mtp) {
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS,  uint32_t(1));
+    }
     ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT, uint32_t(1));
 
     if (arch == LLM_ARCH_K2_HORIZON) {
@@ -898,6 +914,7 @@ static llama_model_ptr get_model(
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    model_params.load_mtp = g_with_mtp;
 
     tensor_data_params tensor_params = { seed, stdev };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -1299,7 +1316,10 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             }
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
-            const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe.gguf" : "-dense.gguf");
+            if (g_with_mtp && !mtp_arch(arch)) {
+                continue;
+            }
+            const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe" : "-dense") + (g_with_mtp ? "-mtp.gguf" : ".gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
             llama_model_save_to_file(model.get(), path.c_str());
             const std::uintmax_t size = std::filesystem::file_size(path);
@@ -1983,6 +2003,8 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--mtp") == 0) {
+            g_with_mtp = true;
         } else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
