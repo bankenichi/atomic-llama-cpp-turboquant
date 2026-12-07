@@ -9,8 +9,12 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
 #define GGML_CUDA_GDN_CONV_MAX_SNAP   16
 
 struct ggml_cuda_ssm_conv_gdn_fused_args {
-    const float *   cache      = nullptr; // conv-state cache, rows of row_stride floats (without ids: the row to read)
-    const int32_t * ids        = nullptr; // ids[0]: the row to read; nullptr: the state is read in place at cache
+    // the conv state read: either state_src (in place: the state row itself, e.g. a view of the cache row) or row
+    // ids[0] of cache (gathered: the skipped GET_ROWS's source, rows of row_stride floats). Exactly one is used. The
+    // rows written back are addressed from cache_dst, which is the cache's base in both forms.
+    const float *   state_src  = nullptr;
+    const float *   cache      = nullptr;
+    const int32_t * ids        = nullptr;
     int64_t         row_stride = 0;
     const float *   x          = nullptr; // new tokens, channel c of token t at x[t*x_tok_stride + c*x_stride]
     int64_t         x_stride   = 0;

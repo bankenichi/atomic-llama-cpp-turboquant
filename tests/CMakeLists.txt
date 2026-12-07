@@ -532,6 +532,9 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 # FLASH_ATTN_EXT with an exact KV tail on the CPU (docs/development/kv-exact-tail.md)
 llama_build_and_test(test-fa-tail.cpp LABEL "main backend" LINK ggml)
 
+# the CUDA GDN conv chain fusion against the unfused CUDA ops, bit for bit, with its counters (skips without CUDA)
+llama_build_and_test(test-gdn-conv-fusion.cpp LABEL "main backend" LINK ggml)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

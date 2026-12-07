@@ -30,6 +30,7 @@
 #include "turbo-wht.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -822,12 +823,45 @@ int ggml_cuda_try_fwht_q8(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
 // readers, and every node evaluated between the CONCAT and the L2_NORM (after the fused launch instead of before parts
 // of it) must not touch any memory the fused kernel reads or writes. Megakernel-style launch removal in the spirit of
 // Hazy Research's "no bubbles" low-latency decode work, applied as a graph-level fusion rather than a persistent kernel.
+static std::atomic<int> g_gdn_fusion_override{-1}; // tests only: ggml_backend_cuda_gdn_conv_fusion_override
+
 static bool ggml_cuda_gdn_fusion_enabled() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_GDN_FUSION");
         return env == nullptr || atoi(env) != 0;
     }();
-    return enabled;
+    const int ov = g_gdn_fusion_override.load(std::memory_order_relaxed);
+    return ov < 0 ? enabled : ov != 0;
+}
+
+// What the conv chain fusion did, so a test can tell a fused run from a silent fallback (the numbers agree either
+// way; a matcher that stops matching after a graph change only shows as a slower decode). Counted at evaluation: with
+// CUDA graphs, once per capture, not per replay.
+static std::atomic<int64_t> g_gdn_conv_fused_gathered{0};
+static std::atomic<int64_t> g_gdn_conv_fused_in_place{0};
+static std::atomic<int64_t> g_gdn_conv_unfused{0};
+
+void ggml_backend_cuda_gdn_conv_stats(int64_t * fused_gathered, int64_t * fused_in_place, int64_t * unfused) {
+    if (fused_gathered) { *fused_gathered = g_gdn_conv_fused_gathered.load(); }
+    if (fused_in_place) { *fused_in_place = g_gdn_conv_fused_in_place.load(); }
+    if (unfused)        { *unfused        = g_gdn_conv_unfused.load(); }
+}
+
+void ggml_backend_cuda_gdn_conv_reset() {
+    g_gdn_conv_fused_gathered = 0;
+    g_gdn_conv_fused_in_place = 0;
+    g_gdn_conv_unfused        = 0;
+}
+
+void ggml_backend_cuda_gdn_conv_fusion_override(int mode) {
+    g_gdn_fusion_override = mode < 0 ? -1 : mode != 0;
+}
+
+// the chain's state form at a CONCAT: dim-0 F32 CONCAT of a RESHAPE of a GET_ROWS or a VIEW (only these are counted)
+static bool ggml_cuda_gdn_conv_candidate(const ggml_tensor * cc) {
+    const ggml_tensor * s0 = cc->src[0];
+    return cc->op == GGML_OP_CONCAT && ggml_get_op_params_i32(cc, 0) == 0 && cc->type == GGML_TYPE_F32 && s0 &&
+           s0->op == GGML_OP_RESHAPE && s0->src[0] && (s0->src[0]->op == GGML_OP_GET_ROWS || s0->src[0]->op == GGML_OP_VIEW);
 }
 
 struct ggml_cuda_gdn_conv_plan {
@@ -888,9 +922,14 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
         return false;
     }
     const bool in_place = gr && gr->op == GGML_OP_VIEW;
+    // (no check that gr->view_src == s0->view_src: ggml flattens view chains, so a RESHAPE of a VIEW always has the
+    // VIEW's base as its own view_src and the comparison could never fail. What keeps the in-place form safe is below:
+    // the base must have the cache's shape and type, s0 must start at a whole row inside it, and every conv-state CPY
+    // must write whole rows of that same base; a view of another tensor, e.g. the gathered states of the
+    // rollback-snapshot path, fails the CPY destination check and runs unfused.)
     if (s0->ne[1] != C || !gr || (gr->op != GGML_OP_GET_ROWS && !in_place) || gr->type != GGML_TYPE_F32 ||
             (gr->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(gr) || ggml_nelements(gr) != (d_conv - 1) * C ||
-            (!in_place && gr->ne[0] != (d_conv - 1) * C) || (in_place && gr->view_src != s0->view_src)) {
+            (!in_place && gr->ne[0] != (d_conv - 1) * C)) {
         return false;
     }
     // in place: the cache is the view's base, s0 starts at a whole row of it
@@ -1108,7 +1147,8 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
     p.gather   = in_place ? nullptr : gr;
 
     ggml_cuda_ssm_conv_gdn_fused_args & a = p.args;
-    a.cache        = (const float *) (in_place ? s0->data : cache->data); // in place: the row itself, read without ids
+    a.state_src    = in_place ? (const float *) s0->data : nullptr;      // in place: the row itself, read without ids
+    a.cache        = in_place ? nullptr : (const float *) cache->data;
     a.ids          = in_place ? nullptr : (const int32_t *) ids->data;
     a.row_stride   = (int64_t) (cache->nb[1] / sizeof(float));
     a.x            = (const float *) x->data;
@@ -1154,6 +1194,7 @@ bool ggml_cuda_try_gdn_conv_gather_skip(ggml_backend_cuda_context & ctx, const g
 bool ggml_cuda_try_gdn_conv_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx) {
     auto & reg = ctx.gdn_conv();
     const ggml_tensor * cc = cgraph->nodes[node_idx];
+    const bool candidate = ggml_cuda_gdn_conv_candidate(cc);
     const auto it = reg.gathers.find(cc);
     ggml_cuda_gdn_conv_plan p;
     if (it == reg.gathers.end()) {
@@ -1162,13 +1203,16 @@ bool ggml_cuda_try_gdn_conv_fused(ggml_backend_cuda_context & ctx, const ggml_cg
         if (!ggml_cuda_gdn_fusion_enabled() || !GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc) ||
                 s0 == nullptr || s0->op != GGML_OP_RESHAPE || s0->src[0] == nullptr || s0->src[0]->op != GGML_OP_VIEW ||
                 !ggml_cuda_gdn_conv_match(ctx, cgraph, node_idx, p) || p.gather != nullptr) {
+            g_gdn_conv_unfused += candidate;
             return false;
         }
     } else if (!ggml_cuda_gdn_conv_match(ctx, cgraph, node_idx, p) || p.gather != it->second) {
         // not expected (the match is a pure function of the graph): materialise the skipped gather, run unfused
         ggml_cuda_op_get_rows(ctx, const_cast<ggml_tensor *>(it->second));
+        g_gdn_conv_unfused += candidate;
         return false;
     }
+    (p.gather ? g_gdn_conv_fused_gathered : g_gdn_conv_fused_in_place)++;
     ggml_cuda_ssm_conv_gdn_fused(ctx, p.args);
     for (int k = 0; k < p.n_cpy; ++k) {
         reg.done.insert(cgraph->nodes[p.i_cpy[k]]);

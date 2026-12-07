@@ -21,6 +21,12 @@ int  ggml_cuda_try_glu_fwht_mmq(ggml_backend_cuda_context & ctx, const ggml_cgra
 int  ggml_cuda_try_fwht_q8(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
 bool ggml_cuda_try_gdn_conv_gather_skip(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
 bool ggml_cuda_try_gdn_conv_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
+// GDN conv chain fusion counters and switch, for tests (proc addresses of the CUDA registry, ggml-cuda.cu): every
+// CONCAT evaluated with the chain's state form counts once, fused from a skipped gather, fused in place, or unfused.
+// override: -1 = GGML_CUDA_GDN_FUSION decides (the default), 0 = off, 1 = on
+void ggml_backend_cuda_gdn_conv_stats(int64_t * fused_gathered, int64_t * fused_in_place, int64_t * unfused);
+void ggml_backend_cuda_gdn_conv_reset();
+void ggml_backend_cuda_gdn_conv_fusion_override(int mode);
 bool ggml_cuda_try_gdn_gather_skip(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
 ggml_cuda_l2_hint_t ggml_cuda_l2_hint_for_node(const ggml_cgraph * cgraph, int i);
 bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes,

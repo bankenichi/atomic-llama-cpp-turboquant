@@ -5395,6 +5395,16 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_mul_gathered_reset") == 0) {
         return (void *)ggml_backend_cuda_mul_gathered_reset;
     }
+    // GDN conv chain fusion: counters and an on/off override (fusion.cuh), for tests
+    if (strcmp(name, "ggml_backend_cuda_gdn_conv_stats") == 0) {
+        return (void *)ggml_backend_cuda_gdn_conv_stats;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gdn_conv_reset") == 0) {
+        return (void *)ggml_backend_cuda_gdn_conv_reset;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gdn_conv_fusion_override") == 0) {
+        return (void *)ggml_backend_cuda_gdn_conv_fusion_override;
+    }
     return nullptr;
 }
 

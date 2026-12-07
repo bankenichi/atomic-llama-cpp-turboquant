@@ -5640,6 +5640,21 @@ struct test_ssm_conv_bias_silu : public test_case {
 // or one CPY per rollback snapshot slot (n_rs > 0: 1 + n_rs slots, as llm_build_delta_net_base::build_conv_state writes
 // them), SSM_CONV -> SILU -> L2_NORM of the leading q/k heads of every token. The CUDA backend can run it as one
 // launch (by default; GGML_CUDA_GDN_FUSION=0 disables it); the L2_NORM, the SILU output and the written cache rows are all checked.
+// The GDN decode conv chain (conv-state read, CONCAT with the new tokens, conv-state write-back CPYs, SSM_CONV + SILU,
+// L2_NORM of the q/k heads) as the delta-net layers build it; the CUDA backend fuses it into one launch. Besides the
+// values (against the CPU), each case checks on CUDA, through the backend's fusion counters, that the chain took the
+// path it should: the forms the matcher covers fused (unless GGML_CUDA_GDN_FUSION=0), the others unfused, so a silent
+// non-match fails the case. State forms:
+//   gather    RESHAPE(GET_ROWS(cache, ids)): a drafter's verify step (the gather is skipped, the kernel reads the row)
+//   in place  RESHAPE(VIEW(cache row)): build_rs from the cache, a decode step without a drafter (n_rs == 0)
+//   negative forms, which must run unfused and still be right:
+//   snap view RESHAPE(VIEW(GET_ROWS(cache, s_copy))): build_rs's rollback-snapshot path (!from_cache), the state a
+//             view of the gathered states, which are not the cache the CPYs write (the in-place form with snapshots
+//             is never built: snapshots are never in place)
+//   offset    an in-place view that does not start at a whole cache row
+//   2 seqs    two sequences in one ubatch: a 3D state (the fused kernel takes one sequence)
+enum gdn_conv_form { GDN_CONV_GATHER, GDN_CONV_IN_PLACE, GDN_CONV_SNAP_VIEW, GDN_CONV_OFFSET_VIEW, GDN_CONV_TWO_SEQS };
+
 struct test_gdn_conv_chain : public test_case {
     const int64_t d_conv;
     const int64_t head_dim;  // L2 row length
@@ -5650,6 +5665,7 @@ struct test_gdn_conv_chain : public test_case {
     const int64_t n_t;       // tokens
     const int64_t n_rs;      // rollback snapshots (n_rs_seq)
     const bool    in_place;  // the state row is a view of the cache, not a gather
+    const gdn_conv_form form;
     std::vector<ggml_tensor *> outs;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -5658,55 +5674,83 @@ struct test_gdn_conv_chain : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR9(d_conv, head_dim, n_qk_rows, n_ch, src_row, dst_row, n_t, n_rs, in_place);
+        static const char * forms[] = { "gather", "in_place", "snap_view", "offset_view", "two_seqs" };
+        const std::string v = VARS_TO_STR9(d_conv, head_dim, n_qk_rows, n_ch, src_row, dst_row, n_t, n_rs, in_place);
+        return form <= GDN_CONV_IN_PLACE ? v : v + ",form=" + forms[form];
     }
+
+    bool expect_fused() const { return form <= GDN_CONV_IN_PLACE; }
 
     bool run_whole_graph() override { return true; }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
 
     test_gdn_conv_chain(int64_t d_conv = 4, int64_t head_dim = 128, int64_t n_qk_rows = 32, int64_t n_ch = 5120,
-            int src_row = 1, int dst_row = 1, int64_t n_t = 1, int64_t n_rs = 0, bool in_place = false)
+            int src_row = 1, int dst_row = 1, int64_t n_t = 1, int64_t n_rs = 0, bool in_place = false,
+            gdn_conv_form form_ = GDN_CONV_GATHER)
         : d_conv(d_conv), head_dim(head_dim), n_qk_rows(n_qk_rows), n_ch(n_ch), src_row(src_row), dst_row(dst_row),
-          n_t(n_t), n_rs(n_rs), in_place(in_place) {}
+          n_t(n_t), n_rs(n_rs), in_place(in_place),
+          form(form_ == GDN_CONV_GATHER && in_place ? GDN_CONV_IN_PLACE : form_) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_seq    = form == GDN_CONV_TWO_SEQS ? 2 : 1;
         const int64_t mem_size = 3;                                // rows per snapshot plane
         const int64_t n_rows   = n_rs == 0 ? 3 : mem_size * (1 + n_rs);
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (d_conv - 1) * n_ch, n_rows);
+        const int64_t row_n    = (d_conv - 1) * n_ch;              // floats per conv-state row
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_n, n_rows);
         ggml_set_name(cache, "cache");
-        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        // ids: the row(s) read; the snapshot form gathers 1 + n_rs rows (s_copy: the row read, then the planes' rows)
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, form == GDN_CONV_SNAP_VIEW ? 1 + n_rs : n_seq);
         ggml_set_name(ids, "ids");
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_t);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ch, n_t, n_seq);
         ggml_set_name(x, "x");
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n_ch);
         ggml_set_name(w, "w");
 
-        ggml_tensor * state = in_place ? ggml_view_2d(ctx, cache, (d_conv - 1) * n_ch, 1, cache->nb[1], src_row * cache->nb[1])
-                                       : ggml_get_rows(ctx, cache, ids);
-        state = ggml_reshape_3d(ctx, state, d_conv - 1, n_ch, 1);
+        ggml_tensor * state = nullptr;
+        switch (form) {
+            case GDN_CONV_GATHER:
+            case GDN_CONV_TWO_SEQS:
+                state = ggml_get_rows(ctx, cache, ids);
+                break;
+            case GDN_CONV_IN_PLACE:
+                state = ggml_view_2d(ctx, cache, row_n, 1, cache->nb[1], src_row * cache->nb[1]);
+                break;
+            case GDN_CONV_SNAP_VIEW: {
+                ggml_tensor * states_all = ggml_get_rows(ctx, cache, ids);
+                state = ggml_view_2d(ctx, states_all, row_n, 1, states_all->nb[1], 0);
+            } break;
+            case GDN_CONV_OFFSET_VIEW:
+                // 16 floats past the row start: the view spans the end of this row and the start of the next
+                state = ggml_view_2d(ctx, cache, row_n, 1, cache->nb[1], src_row * cache->nb[1] + 16 * sizeof(float));
+                break;
+        }
+        state = ggml_reshape_3d(ctx, state, d_conv - 1, n_ch, n_seq);
         x = ggml_scale(ctx, x, 1.0f); // a computed tensor, as the projection is in the model
-        ggml_tensor * xt = ggml_transpose(ctx, ggml_reshape_3d(ctx, x, n_ch, n_t, 1));
+        ggml_tensor * xt = ggml_transpose(ctx, x);
         ggml_tensor * conv_input = ggml_concat(ctx, state, xt, 0);
 
         const int64_t K = n_rs + 1;
         std::vector<ggml_tensor *> cpys;
-        for (int64_t t = n_rs == 0 ? K : 1; t <= K; ++t) {
-            const int64_t s_idx = n_rs == 0 ? n_t : std::max<int64_t>(0, n_t - K + t);
-            const int64_t row   = n_rs == 0 ? dst_row : (K - t) * mem_size + dst_row;
-            ggml_tensor * last = ggml_view_3d(ctx, conv_input, d_conv - 1, n_ch, 1, conv_input->nb[1],
-                                              conv_input->nb[2], ggml_row_size(conv_input->type, s_idx));
-            ggml_tensor * upd = ggml_view_2d(ctx, cache, (d_conv - 1) * n_ch, 1, cache->nb[1], row * cache->nb[1]);
-            ggml_tensor * cpy = ggml_cpy(ctx, last, upd);
-            if (gf) {
-                ggml_build_forward_expand(gf, cpy);
+        for (int64_t s = 0; s < n_seq; ++s) {
+            for (int64_t t = n_rs == 0 ? K : 1; t <= K; ++t) {
+                const int64_t s_idx = n_rs == 0 ? n_t : std::max<int64_t>(0, n_t - K + t);
+                // two sequences: each writes its own row (dst_row and the row after it)
+                const int64_t row   = (n_rs == 0 ? dst_row : (K - t) * mem_size + dst_row) + s;
+                ggml_tensor * last = ggml_view_3d(ctx, conv_input, d_conv - 1, n_ch, 1, conv_input->nb[1],
+                                                  conv_input->nb[2], s * conv_input->nb[2] + ggml_row_size(conv_input->type, s_idx));
+                ggml_tensor * upd = ggml_view_2d(ctx, cache, row_n, 1, cache->nb[1], row * cache->nb[1]);
+                ggml_tensor * cpy = ggml_cpy(ctx, last, upd);
+                if (gf) {
+                    ggml_build_forward_expand(gf, cpy);
+                }
+                cpys.push_back(cpy);
             }
-            cpys.push_back(cpy);
         }
 
         ggml_tensor * y  = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_input, w));
-        ggml_tensor * qk = ggml_view_4d(ctx, y, head_dim, n_qk_rows, n_t, 1, ggml_row_size(y->type, head_dim), y->nb[1],
-                                        y->nb[1] * n_t, 0);
+        ggml_tensor * qk = ggml_view_4d(ctx, y, head_dim, n_qk_rows, n_t, n_seq, ggml_row_size(y->type, head_dim), y->nb[1],
+                                        y->nb[2], 0);
         ggml_tensor * out = ggml_l2_norm(ctx, qk, 1e-6f);
         ggml_set_name(out, "out");
 
@@ -5715,18 +5759,62 @@ struct test_gdn_conv_chain : public test_case {
         return out;
     }
 
+    static ggml_backend_reg_t cuda_reg() { return ggml_backend_reg_by_name("CUDA"); }
+
     void initialize_tensors(ggml_context * ctx) override {
+        if (ggml_backend_reg_t reg = cuda_reg()) {
+            auto reset = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gdn_conv_reset");
+            if (reset) { reset(); }
+        }
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
                 if (ggml_is_view_op(t->op)) {
                     continue;
                 }
-                const int32_t row = src_row;
-                ggml_backend_tensor_set(t, &row, 0, sizeof(row));
+                // the row(s) read: src_row (two sequences: and the row after it); the snapshot form gathers src_row and
+                // then the same row of the other snapshot planes (3 rows per plane)
+                const int64_t n_cache_rows = n_rs == 0 ? 3 : 3 * (1 + n_rs);
+                std::vector<int32_t> rows(ggml_nelements(t));
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    rows[i] = (int32_t) ((src_row + (form == GDN_CONV_SNAP_VIEW ? 3 : 1) * (int64_t) i) % n_cache_rows);
+                }
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size() * sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
             }
         }
+    }
+
+    // on CUDA, after the graph ran: the fusion counters must show the path this form takes (the values are checked
+    // against the CPU as for any case). Forms the matcher covers: fused, of their kind, unless GGML_CUDA_GDN_FUSION=0;
+    // the other forms: unfused.
+    double max_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+            return max_nmse_err(backend);
+        }
+        auto stats = (void (*)(int64_t *, int64_t *, int64_t *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gdn_conv_stats");
+        if (!stats) {
+            printf("[GDN_CONV_CHAIN] no fusion counters in this CUDA build ");
+            return -1.0;
+        }
+        const char * env = getenv("GGML_CUDA_GDN_FUSION");
+        const bool fusion_on = env == nullptr || atoi(env) != 0;
+        int64_t gathered = 0, in_place_n = 0, unfused = 0;
+        stats(&gathered, &in_place_n, &unfused);
+        bool ok;
+        if (fusion_on && expect_fused()) {
+            ok = (form == GDN_CONV_GATHER ? gathered >= 1 && in_place_n == 0 : in_place_n >= 1 && gathered == 0) && unfused == 0;
+        } else {
+            ok = gathered == 0 && in_place_n == 0 && unfused >= 1;
+        }
+        if (!ok) {
+            printf("[GDN_CONV_CHAIN] expected %s, counters fused gathered %lld, fused in place %lld, unfused %lld ",
+                fusion_on && expect_fused() ? (form == GDN_CONV_GATHER ? "fused (gathered)" : "fused (in place)") : "unfused",
+                (long long) gathered, (long long) in_place_n, (long long) unfused);
+            return -1.0;
+        }
+        return max_nmse_err(backend);
     }
 };
 
@@ -15267,8 +15355,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_gdn_conv_chain(4, 128, 32, 4096 + 1024, 0, 2, 1, 0, true));
     test_cases.emplace_back(new test_gdn_conv_chain(4, 256, 8, 4096 + 2048, 2, 0, 1, 0, true));
-    test_cases.emplace_back(new test_gdn_conv_chain(3, 64, 4, 512, 1, 1, 3, 2, true));
     test_cases.emplace_back(new test_gdn_conv_chain(5, 32, 6, 256, 0, 0, 1, 0, true));
+    // negative forms (must run unfused and give the CPU's values; the counters check that they did not fuse):
+    // the rollback-snapshot state as build_rs builds it (a view of the gathered states, not of the cache the CPYs
+    // write: replaces the in-place-with-snapshots case of the first version, a graph the model never builds)
+    test_cases.emplace_back(new test_gdn_conv_chain(3, 64, 4, 512, 1, 1, 3, 2, false, GDN_CONV_SNAP_VIEW));
+    test_cases.emplace_back(new test_gdn_conv_chain(4, 128, 32, 4096 + 1024, 1, 1, 4, 3, false, GDN_CONV_SNAP_VIEW));
+    // an in-place view that does not start at a whole row
+    test_cases.emplace_back(new test_gdn_conv_chain(4, 128, 32, 4096 + 1024, 0, 2, 1, 0, false, GDN_CONV_OFFSET_VIEW));
+    test_cases.emplace_back(new test_gdn_conv_chain(3, 64, 4, 512, 1, 0, 2, 0, false, GDN_CONV_OFFSET_VIEW));
+    // two sequences in one ubatch (3D state)
+    for (int64_t n_t : { 1, 4 }) {
+        test_cases.emplace_back(new test_gdn_conv_chain(4, 128, 32, 4096 + 1024, 0, 1, n_t, 0, false, GDN_CONV_TWO_SEQS));
+    }
     for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_mul_mat_vec_pair(t, 1024, 8));
         test_cases.emplace_back(new test_mul_mat_vec_pair(t, 3072, 24));

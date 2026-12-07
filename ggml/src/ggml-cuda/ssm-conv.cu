@@ -220,7 +220,7 @@ struct ggml_cuda_gdn_conv_snaps {
 
 template <int d_conv>
 static __global__ void ssm_conv_gdn_fused_f32(
-        const float * cache, const int32_t * __restrict__ ids, const int64_t row_stride,
+        const float * state_src, const float * cache, const int32_t * __restrict__ ids, const int64_t row_stride,
         const float * x, const int64_t x_stride, const int64_t x_tok_stride,
         const float * __restrict__ w, const int w_stride,
         float * cache_dst, const ggml_cuda_gdn_conv_snaps snaps, const int n_snap,
@@ -242,7 +242,7 @@ static __global__ void ssm_conv_gdn_fused_f32(
 
     // every read of this channel's state and tokens comes first: a conv-state row written below may be the row read
     // here, and y may be x itself (element for element); both only at this thread's own channel
-    const float * s = cache + (ids ? ids[0]*row_stride : 0) + (int64_t) c*(d_conv - 1); // no ids: cache is the row
+    const float * s = (state_src ? state_src : cache + ids[0]*row_stride) + (int64_t) c*(d_conv - 1);
 #pragma unroll
     for (int j = 0; j < d_conv - 1; ++j) {
         win[j*bd + tid] = s[j];
@@ -307,6 +307,7 @@ void ggml_cuda_ssm_conv_gdn_fused(ggml_backend_cuda_context & ctx, const ggml_cu
     GGML_ASSERT(a.row_len % WARP_SIZE == 0 && a.row_len < 1024 && a.n_channels % a.row_len == 0 && a.n_l2 % a.row_len == 0);
     GGML_ASSERT(a.n_t >= 1 && a.n_t <= GGML_CUDA_GDN_CONV_MAX_TOKENS);
     GGML_ASSERT(a.n_snap >= 1 && a.n_snap <= GGML_CUDA_GDN_CONV_MAX_SNAP);
+    GGML_ASSERT((a.state_src != nullptr) != (a.cache != nullptr && a.ids != nullptr) && a.cache_dst != nullptr);
     const dim3 blocks(a.n_channels / a.row_len, 1, 1);
     const dim3 threads(a.row_len, 1, 1);
     const size_t smem = ((size_t) (a.d_conv - 1 + 2*a.n_t)*a.row_len + a.n_t) * sizeof(float);
@@ -321,7 +322,7 @@ void ggml_cuda_ssm_conv_gdn_fused(ggml_backend_cuda_context & ctx, const ggml_cu
 
     auto launch = [&](auto NC) {
         constexpr int kNC = decltype(NC)::value;
-        ggml_cuda_kernel_launch(ssm_conv_gdn_fused_f32<kNC>, launch_params, a.cache, a.ids, a.row_stride, a.x, a.x_stride,
+        ggml_cuda_kernel_launch(ssm_conv_gdn_fused_f32<kNC>, launch_params, a.state_src, a.cache, a.ids, a.row_stride, a.x, a.x_stride,
                                 a.x_tok_stride, a.w, a.w_stride, a.cache_dst, snaps, a.n_snap, a.y, a.l2, a.n_l2,
                                 a.n_channels, a.n_t, a.eps);
     };
