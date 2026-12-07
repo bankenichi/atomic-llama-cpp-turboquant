@@ -344,6 +344,9 @@ llama_test(
 set_tests_properties(test-generate-factored-mtp-models PROPERTIES FIXTURES_SETUP factored-models)
 llama_build_and_test(test-factored-model.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")
 set_tests_properties(test-factored-model PROPERTIES FIXTURES_REQUIRED factored-models)
+# the MTP heads' next-step state under masked extraction (the draft-mtp context's): the output rows, not the first rows
+llama_build_and_test(test-mtp-nextn-rows.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")
+set_tests_properties(test-mtp-nextn-rows PROPERTIES FIXTURES_REQUIRED factored-models)
 
 # Qwen3.5 files with the merged qkv+gate projection (the converter's output since upstream #32102) against the same model
 # with separate tensors, on a batch of several tokens
