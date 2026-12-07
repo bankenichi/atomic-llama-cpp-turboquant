@@ -200,8 +200,64 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
+// Fork: on Windows (WDDM) the driver may place a device allocation that exceeds the process's video memory budget in
+// shared system memory instead of failing it (the "sysmem fallback"). Nothing reports it, and every kernel that
+// touches such memory then reads it over the bus: a draft model's buffers or a CUDA pool chunk allocated last, when
+// the card is nearly full, made each MTP draft step ~10x slower in some launches and not in others (whether the
+// allocation still fitted depended on a few MiB of desktop memory). The device's free memory must drop by about the
+// size of a device allocation; when it drops by less than half of it, the allocation (or most of it) went to system
+// memory, and this says so once per allocation, with what to do about it. Allocations under 4 MiB are not checked.
+struct ggml_cuda_placement_probe {
+    size_t size = 0;
+    size_t free_before = 0;
+    bool   armed = false;
+
+    ggml_cuda_placement_probe(size_t size) : size(size) {
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        size_t total = 0;
+        armed = size >= (4u << 20) && !ggml_cuda_unified_memory_enabled() &&
+                cudaMemGetInfo(&free_before, &total) == cudaSuccess;
+        if (!armed) {
+            (void) cudaGetLastError();
+        }
+#endif
+    }
+
+    void check(const char * what, int device) const {
+        if (!armed) {
+            return;
+        }
+        size_t free_after = 0, total = 0;
+        if (cudaMemGetInfo(&free_after, &total) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        const size_t dropped = free_before > free_after ? free_before - free_after : 0;
+        if (dropped < size / 2) {
+            GGML_LOG_WARN("%s: %s of %.1f MiB on CUDA%d: the device's free memory dropped by only %.1f MiB (%.1f MiB "
+                          "left): the driver placed it in shared system memory, and every kernel using it reads it "
+                          "over the bus (slow). Leave more device memory free (context, ubatch, layers or experts on "
+                          "the host), or set the NVIDIA driver's CUDA sysmem fallback policy to prefer no fallback so "
+                          "that such an allocation fails instead\n", __func__, what, size / 1048576.0, device,
+                          dropped / 1048576.0, free_after / 1048576.0);
+        }
+    }
+};
+
+static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int device);
+
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
+    const ggml_cuda_placement_probe probe(size);
+    cudaError_t err = ggml_cuda_device_malloc_impl(ptr, size, device);
+    if (err == cudaSuccess) {
+        probe.check("device allocation", device);
+    }
+    return err;
+}
+
+static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int device) {
+    GGML_UNUSED(device); // HIP's coarse-grain hint only
     cudaError_t err;
     if (ggml_cuda_unified_memory_enabled()) {
         err = cudaMallocManaged(ptr, size);
@@ -736,7 +792,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.id = physical_device;
             CUmemGenericAllocationHandle handle;
+            const ggml_cuda_placement_probe probe(reserve_size);
             CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
+            probe.check("CUDA pool growth", device);
 
             // map at the end of the pool
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
