@@ -134,11 +134,28 @@ int32_t common_cpu_get_num_physical_cores() {
         return default_threads;
     }
 
+    // Fork: count only the cores the process may run on. A process restricted by an affinity mask (start /affinity,
+    // a job object, a scheduler that pins jobs to the performance cores) used to get one thread per physical core of
+    // the machine anyway, e.g. 24 threads on the 16 logical CPUs of 8 P-cores: every CPU split of the graph then ends
+    // in a barrier that waits for threads with no CPU to run on, a whole scheduler quantum (~16 ms) at a time, which
+    // made MTP draft steps of a GPU-resident model 10x slower in some launches. Single-group systems only (the
+    // process affinity mask describes the primary group); otherwise every core is counted, as before.
+    DWORD_PTR process_mask = 0, system_mask = 0;
+    const bool restricted = GetActiveProcessorGroupCount() == 1 &&
+                            GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) &&
+                            process_mask != 0 && process_mask != system_mask;
+
     int32_t num_physical_cores = 0;
     PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
     while (buffer_size > 0) {
         if (info->Relationship == RelationProcessorCore) {
-            num_physical_cores += info->Processor.GroupCount;
+            if (!restricted) {
+                num_physical_cores += info->Processor.GroupCount;
+            } else {
+                for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
+                    num_physical_cores += (info->Processor.GroupMask[g].Mask & process_mask) != 0;
+                }
+            }
         }
         buffer_size -= info->Size;
         info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(reinterpret_cast<char*>(info) + info->Size);

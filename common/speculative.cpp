@@ -4862,10 +4862,14 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
         }
 
-        if (params_spec.cpuparams.n_threads > 0) {
-            result.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
-            result.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
-        }
+    }
+
+    // the draft context's CPU threads (-td / -tbd; the target's when not given, postprocess_cpu_params), also for a
+    // draft context on the target model (an embedded MTP head, no -md), which used to keep the target's thread count
+    // whatever -td said
+    if (params_spec.cpuparams.n_threads > 0) {
+        result.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
+        result.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
     }
 
     result.cache_type_k  = params_spec.cache_type_k;
