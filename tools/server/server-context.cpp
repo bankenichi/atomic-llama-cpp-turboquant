@@ -4027,6 +4027,10 @@ private:
                             }
                             const auto & chunk = retained.find_chunk(idx);
                             slot.prompt.tokens.push_back(chunk.get());
+                            // one line per kept media chunk re-encoded (tests count them: an image that a shift kept
+                            // must come back into the rebuilt context)
+                            SLT_INF(slot, "context shift reprefill: media chunk re-encoded at token %zu (%zu tokens)\n",
+                                    idx, n_tokens_out);
                             idx += n_tokens_out;
                             continue;
                         }

@@ -1,7 +1,10 @@
 import pytest
 from utils import *
 import base64
+import os
+import re
 import requests
+import tempfile
 
 # A context with an image in it, filled to the end: the context shift that keeps the image, and the draft size near
 # the end of the context. small-test is a Qwen3.5 based VLM with an MTP head: its memory is hybrid (recurrent + KV), so
@@ -30,6 +33,16 @@ def create_server():
     server.stop()
 
 
+SHIFT = re.compile(r"slot context shift, n_keep = (-?\d+), n_left = (\d+), n_discard = (\d+), mode = (\w+)")
+MEDIA_REENCODED = re.compile(r"context shift reprefill: media chunk re-encoded at token (\d+) \((\d+) tokens\)")
+
+
+def server_log() -> str:
+    # read after server.stop(): the server's output to a file is only complete once it has exited
+    with open(server.log_path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
 def image_request(n_predict: int, n_keep: int) -> dict:
     return {
         "max_tokens": n_predict,
@@ -47,8 +60,10 @@ def image_request(n_predict: int, n_keep: int) -> dict:
 # a reprefill re-encodes the kept image from the replayed tokens: the media batch finds a chunk by its address, and
 # encoding the task's own chunk instead of the replayed one failed every such shift ("context shift reprefill failed")
 @pytest.mark.parametrize("spec_type", [None, "draft-mtp", "draft-simple"])
-def test_ctx_shift_reprefill_keeps_image(spec_type: str | None):
+def test_ctx_shift_reprefill_keeps_image(spec_type: str | None, monkeypatch):
     global server
+    # info-level log in the server's log file: the reprefill's re-encoded media chunks are counted below
+    monkeypatch.setenv("LLAMA_ARG_LOG_VERBOSITY", "3")
     server.enable_ctx_shift = True
     server.spec_type = spec_type
     if spec_type is not None:
@@ -56,16 +71,30 @@ def test_ctx_shift_reprefill_keeps_image(spec_type: str | None):
     if spec_type == "draft-simple":
         # the model as its own draft model: a private draft context and position domain, rebuilt by the reprefill
         server.model_draft_hf_repo = server.model_hf_repo
+    server.log_path = os.path.join(tempfile.gettempdir(), f"test-ctx-shift-vision-{spec_type or 'none'}-{os.getpid()}.log")
     server.start()
     n_predict = 2 * N_CTX
     res = server.make_request("POST", "/v1/chat/completions", data=image_request(n_predict, -1))
     assert res.status_code == 200, res.body
     timings = res.body["timings"]
-    # the whole prompt (with the image) is kept and generation goes on past the end of the context: at least one shift
+    # the whole prompt (with the image) is kept and generation goes on past the end of the context
     assert timings["predicted_n"] == n_predict
-    assert timings["prompt_n"] + timings["predicted_n"] > N_CTX
     if spec_type is not None:
         assert timings["draft_n"] > 0
+    server.stop()
+    log = server_log()
+    # a shift happened, and every shift rebuilt the context (hybrid memory: no in-place shift) keeping the whole
+    # prompt: n_keep is the prompt's length in tokens, the image's tokens included
+    shifts = SHIFT.findall(log)
+    assert len(shifts) >= 1, "no context shift in the server log"
+    assert all(mode == "reprefill" for _, _, _, mode in shifts), shifts
+    assert all(int(n_keep) == timings["prompt_n"] for n_keep, _, _, _ in shifts), (shifts, timings["prompt_n"])
+    # the image survived each shift: each reprefill re-encoded the kept image chunk into the rebuilt context (one chunk
+    # per shift, inside the kept prompt), so the context holds the image's embeddings, not a hole where its chunk was
+    media = MEDIA_REENCODED.findall(log)
+    assert len(media) == len(shifts), f"{len(media)} media chunks re-encoded in {len(shifts)} shift(s)"
+    assert all(int(at) + int(n) <= timings["prompt_n"] and int(n) > 1 for at, n in media), media
+    os.remove(server.log_path)
 
 
 # near the end of the context the draft must fit the free cache cells: one cell per token, and with M-RoPE the image's
