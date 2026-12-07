@@ -204,9 +204,11 @@ static int ggml_cuda_op_offload_min_batch() {
 // shared system memory instead of failing it (the "sysmem fallback"). Nothing reports it, and every kernel that
 // touches such memory then reads it over the bus: a draft model's buffers or a CUDA pool chunk allocated last, when
 // the card is nearly full, made each MTP draft step ~10x slower in some launches and not in others (whether the
-// allocation still fitted depended on a few MiB of desktop memory). The device's free memory must drop by about the
-// size of a device allocation; when it drops by less than half of it, the allocation (or most of it) went to system
-// memory, and this says so once per allocation, with what to do about it. Allocations under 4 MiB are not checked.
+// allocation still fitted depended on a few MiB of desktop memory). An allocation larger than the device's free memory
+// must still lower the free memory by about its size; when it lowers it by less than half of it, the allocation (or
+// most of it) went to system memory, and this says so once per allocation, with what to do about it. Allocations
+// under 4 MiB are not checked. (The video memory manager can also move memory between the card and system memory
+// later, which no allocation-time check sees; the process's shared GPU memory in Windows' counters shows that.)
 struct ggml_cuda_placement_probe {
     size_t size = 0;
     size_t free_before = 0;
@@ -233,7 +235,10 @@ struct ggml_cuda_placement_probe {
             return;
         }
         const size_t dropped = free_before > free_after ? free_before - free_after : 0;
-        if (dropped < size / 2) {
+        // only an allocation larger than the free memory reported before it can have been placed in system memory:
+        // with room left, a smaller drop is the driver's accounting (VMM pool memory shows in the free memory only
+        // later), not a placement (measured: 4-6 MiB pool growths with 100-220 MiB free reported a drop of 0)
+        if (free_before < size && dropped < size / 2) {
             GGML_LOG_WARN("%s: %s of %.1f MiB on CUDA%d: the device's free memory dropped by only %.1f MiB (%.1f MiB "
                           "left): the driver placed it in shared system memory, and every kernel using it reads it "
                           "over the bus (slow). Leave more device memory free (context, ubatch, layers or experts on "
