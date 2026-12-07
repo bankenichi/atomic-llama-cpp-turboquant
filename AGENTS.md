@@ -70,6 +70,8 @@ The authoritative convergence writeup is
   --spec-draft-n-max 2`.
 - Qwen4 (qwen4exp) separate MTP head: `--model-draft mtp-<model>.gguf --spec-type
   draft-mtp --spec-draft-n-max 2`.
+- qwen4exp with the MTP block inside the model's GGUF (no `--model-draft`): `--spec-type
+  draft-mtp`; the head shares the trunk's LM head and embedding (no second copy on the card).
 - Prism DSpark: `--model-draft dspark.gguf --spec-type draft-dspark
   --spec-draft-n-max 4`.
 
@@ -109,7 +111,10 @@ changes, require:
 ## Runtime constraints
 
 - Keep dedicated VRAM at roughly 15 GB or below; shared-memory spill destroys
-  decode throughput.
+  decode throughput. On Windows the driver places an allocation that does not fit in
+  shared system memory without an error; `ggml-cuda` logs a warning naming it ("the
+  driver placed it in shared system memory"), and Windows' per-process GPU memory
+  counters show memory moved there later (`docs/development/flash-next-runtime-2612.md`).
 - `--n-cpu-moe` is the primary capacity/performance control for MoE models.
 - MTP may be break-even on a CPU-memory-bound target; preserve it for capability
   and GPU-resident configurations, but do not claim universal speedup.
