@@ -76,8 +76,9 @@ static run_out run_case(ggml_backend_t backend, const conv_case & c, bool fused,
     ggml_tensor * qk  = ggml_view_4d(ctx, y, c.head_dim, c.n_qk_rows, c.n_t, 1, ggml_row_size(y->type, c.head_dim), y->nb[1],
                                      y->nb[1] * c.n_t, 0);
     ggml_tensor * out = ggml_l2_norm(ctx, qk, 1e-6f);
-    ggml_set_output(y);
-    ggml_set_output(out);
+    // no output flags: the matcher leaves a chain whose SILU or L2_NORM is a graph output unfused (its result would be
+    // written early); every tensor of this context has its own memory (ggml_backend_alloc_ctx_tensors), so both are
+    // read back after the run all the same
     ggml_build_forward_expand(gf, y);
     ggml_build_forward_expand(gf, out);
 
