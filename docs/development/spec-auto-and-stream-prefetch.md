@@ -296,6 +296,160 @@ committed unedited) approved with should-fix items; outcomes:
 | M11 the replay's warm-up matches SETTLE | Noted: the measured part is the first window; the round reports the sensitivity |
 | M12 FAR drops fast samples too | Noted |
 
+### Round 4: knowing when to quit
+
+Round 3's controller on the GPU with a separate draft model (draft-simple; 12 prompts x 128 tokens, token-weighted):
+
+| setup | no draft | best fixed | auto, two runs |
+|---|---:|---:|---:|
+| Qwen3-4B Q4_K_M + Qwen3-1.7B IQ2_XXS | **232.7** | n4 192.5 | 188.9 / 189.3 (81 % of no draft) |
+| Granite-3 3B-A800M f16 + 1B-A400M Q4_K_M | **306.7** | n2 245.4 | 240.1 / 244.7 (78-80 %) |
+| Qwen3-4B BF16 + Qwen3-1.7B Q4_K_M | 101.2 | **n4 172.1** | 171.3 / 171.7 (99.5-99.8 %) |
+| the same, 18 layers on the card (host-bound) | 12.9 | **n6 41.7** | 41.05 / 41.01 (98.4 %) |
+
+Where drafting wins, the length choice works; where it does not, auto kept drafting. Two causes:
+
+1. **Width 0 cost more than a server without drafting.** The server feeds every target batch to the draft model
+   (`common_speculative_process`: a draft decode per token, so that the next draft starts from the right context),
+   with or without a draft call. With a 1.7B draft model behind a 4B target that is ~1.7 ms on a 4.3 ms token: round 3
+   timed width 0 at 6.1 ms (Qwen Q4) and 4.7 ms (Granite) against 4.3 / 3.3 ms without a draft model, so even a slot at
+   width 0 stayed at ~70 % of the no-draft rate.
+2. **The move to width 0 demanded clear evidence** (16 samples in the request, two standard errors of the whole gain)
+   however large the gap: the Qwen Q4 run's own last line said `0:166.6 1:155.1` tok/s and it stayed at 1.
+
+Changes (after the review below):
+
+- **A draft model left behind while the slot does not draft.** With `--spec-draft-auto`, a window without a draft call
+  (width 0, or one the token budget or the context leaves undrafted) is not fed to a drafter that can catch up from
+  token ids (`common_speculative_can_lag`: draft-simple on a text-only request; the n-gram drafters keep no context;
+  not MTP, EAGLE-3, DFlash or DSpark, which read the target's hidden states), when the batch is the slot's own. The
+  skipped tokens are fed at once, in batches (`common_speculative_catch_up`), before the next draft call (a shadow
+  draft, a burst) and before a context shift (that window then untimed); a slot left behind that shares a batch with
+  other slots catches up to its first row there. At a request's end the draft context stays behind: the next request
+  catches up only the positions it reuses (a continued conversation; a new text reuses none), a prompt saved to the
+  cache records how far its draft state reaches and a restore takes that over, a saved slot catches up first. A failed
+  catch-up drops the draft sequence and stops drafting for the request; `--spec-draft-depth-max` bounds a catch-up.
+  The catch-up's time counts in that window's draft time. A greedy check on CPU (`stories15M` pair, 1,500 tokens per
+  request with context shifts): drafts made after catch-ups were accepted at 75.3 % against 76.8 % for a run fed every
+  window (other widths, so a sanity check, not a measurement of equality; a context out of step drafts near zero).
+- **Width 0 timed on target-only windows:** a width-1 time sample comes only from a window with no draft call in it or
+  in the window before (a shadow draft, a drafter stopped at once, a draft model's upkeep around a draft call).
+- **Shadow drafts at width 0 priced apart:** their extra time (the shadow window and the window after it over width 0's
+  own time, signed samples) is measured, never below the draft call itself, and they get 3 % of the time at width 0 at
+  that price (0.5 % once drafting is off).
+- **The move to width 0:** with a predicted gain of 5 % or more it is judged like any other move (one standard error,
+  half the acceptance's, no minimum sample count); below that, the clear-evidence rule stays. A probe of width 0 (its
+  time not yet measured) needs the optimistic width-0 rate to win by 5 %, and goes home after two timed windows when
+  even their reading leaves width 0 short of the current width by 5 %.
+- **Quitting, where a shadow is dear** (a one-step draft call a quarter of a width-0 window or more: a small target with
+  a separate draft model; with an MTP head or a large target the shadow drafts at width 0 cost at most 3 % and bring
+  drafting back within a few dozen windows, as in round 3): at width 0, when the best drafted width's predicted rate
+  stays more than 5 % below width 0's for 16 windows, drafting is off for the slot. Shadow drafts get 0.5 % of the time
+  (about none), and a burst comes after 256 of the slot's windows, then 512, 1024, ... (at most 8,192). The count runs
+  across requests (restarting it per request kept a slot off for every request shorter than 256 windows); it goes back
+  to 256 when drafting paid again (a burst or a move ended the quit) and on a cost regime change, and a burst during
+  which the text changed is retried after 256. A burst runs at the best drafted width, at least 2, for 8 windows and is
+  judged on its own windows: the acceptance it measured (a weak prior), past its width extrapolated from the last
+  measured position's conditional acceptance, the best drafted width under that against width 0 (the test of a move
+  from 0). A passed burst moves to that width and seeds the request's estimates from its windows. (With a dear drafter
+  width 1 can lose to width 0 on a text that longer widths draft well: a burst judged at its own width would never
+  pass there, and from width 0 the slot otherwise climbs one width at a time.)
+- Fixed on the way: a cost change that arrived during a probe restarted the probed width's time but was not taken as
+  a regime change; when the probe then kept that width, the other widths' stale times inflated the line's misfit and
+  froze every later move (one seed of the host-bound -> flat test settled at 95.4 % of the best). A probe or burst that
+  keeps a width whose time restarted now declares the regime change.
+
+**The replay gets the three setups** (round 4's profiles: per-request acceptance from the fixed runs, 12 requests;
+verify(1) the run without a draft model, verify(w >= 2) fitted to the fixed rates, the draft calls as measured; a
+width-1 window fed to the draft model costs `sync` more, 1.7 / 1.4 / 2.0 ms as round 3 measured; a catch-up costs one
+sync plus a tenth of one per token and the window after a draft call a quarter of one: both assumed, not measured, and
+swept below; GPU-like noise and outliers, a 1 ms rebuild as measured on these models). With clean costs the replay's
+fixed lengths reproduce the measured rates within 1.1 %. 32 seeds, token-weighted tok/s:
+
+| setup | no draft | best fixed | oracle | auto | gate |
+|---|---:|---:|---:|---:|---|
+| Qwen3-4B Q4 + 1.7B IQ2 | **218.65** | n4 174.42 | 220.40 | 210.90 (**96.5 %** of no draft) | 95 % |
+| Granite 3B + 1B | **288.17** | n2 226.17 | 288.01 | 274.52 (**95.3 %**) | 95 % |
+| Qwen3-4B BF16 + 1.7B Q4 | 95.32 | **n4 157.69** | 163.31 | 155.49 (**98.6 %**) | 98 % |
+| the same, requests 10x longer | | | | 98.0 / 97.5 / 101.5 % | 95 / 95 / 98 % |
+| spill 0 or 1 x sync, catch-up 0.1 x sync per token (short / 10x) | | | | Q4 96.3-96.5 / 98.0, Granite 95.2-95.3 / 97.5 % | 94 % |
+| catch-up 0.3 x sync per token (short / 10x) | | | | Q4 95.5 / 96.3, Granite 94.1 / 95.8 % | 94 % |
+| catch-up 1 x sync per token, not batched at all (not gated) | | | | Q4 92.2 / 90.9, Granite 90.3 / 89.8 % | |
+| a server that feeds the draft model at width 0 (not gated) | | | | 76.9 / 76.9 % (Q4 / Granite) | |
+
+The short-request sessions pay about 2.2 bursts per seed (the burst schedule now runs across requests, so a slot that
+quit still tests drafting while serving short requests): 96.5 / 95.3 % against 97.8 / 96.8 % before the review, the
+price of not staying off for good. Where the drafter cannot be left behind (several slots sharing batches, a media
+request, an MTP, EAGLE-3, DFlash or DSpark drafter), width 0 keeps the drafter's upkeep: the "fed" row. The round-3
+setups, against round 3: host-RAM model 99.1 % (99.0), card 98.4 % (98.0), host-RAM -> card 98.2 % (97.7), card ->
+host-RAM 99.1 % (99.3), 10x longer 100.9 / 100.7 % (101.0 / 100.3), clean costs 100.0 / 100.1 % (100.0 / 99.6). The
+gate for this round: where drafting does not pay, 95 % of the no-draft rate; where it pays, 95 % of the best fixed
+length and not below the default length (`--spec-draft-n-max` 3); the round-3 checks stay as regression guards; the
+Qwen BF16 guard at 98 % (round 3's GPU level less the replay's seed and library noise).
+
+**Review.** An independent review of the round (Claude Sonnet 5.5, read-only,
+[`reviews/2026-12-spec-auto-v4--claude-sonnet-5.5.md`](reviews/2026-12-spec-auto-v4--claude-sonnet-5.5.md), committed
+unedited) found the draft-context lag sound on every path it constructed, with one must-fix; outcomes:
+
+| Item | Outcome |
+|---|---|
+| M1 the catch-up at a request's end ran outside the gated rate (93.5-94.7 % with it counted) | Fixed: none at a request's end; the next request catches up only what it reuses, lag-aware prompt-cache entries; a server leak that did the same through the last undrafted windows found and closed (every window without a draft call now lags) |
+| S1 a per-request burst countdown latched a quit slot off for short requests and repeated bursts in long ones | Fixed: the count runs across requests; new test (a slot that quit on a long hopeless text serves short good requests: drafting again in all 8 seeds) |
+| S2 a failed catch-up left a gap | Fixed: the draft sequence is dropped and the slot drafts no more in the request; a bound at or before the lag no longer clears it |
+| S3 the release-time catch-up on error, child and stateless paths, blocking all slots | Gone with M1 (no catch-up at release); a catch-up before a draft after a long lag still runs on the main loop (a limit, below) |
+| S4 the catch-up fed past `--spec-draft-depth-max` | Fixed: bounded by it |
+| S5 stale back-off after a non-burst exit; a shift during a burst doubled it; the shadow price spiral | Fixed: reset when a move ends the quit; retried after 256 after a shift. The spiral is by design where a shadow is dear (bursts are the probe there); quitting now only applies there |
+| S6 assumed constants unswept, no check against the measured fixed rates, thin RNG-dependent margins, the "fed" fallback | Swept (table above; the realistic range gated at 94 %); fixed rates checked (within 1.1 %); the BF16 guard at 98 %; the fallback stated above |
+| S7 the server tests did not show the lag ran | Per-request counters (windows not fed, catch-ups) asserted; a continued prompt, two parallel slots and a context shift after the slot quit (its catch-up logged) added; the coherence check on CPU above |
+| S8 no direct tests of bursts, back-off, the quit across requests; the off-and-back limits loosened | Off-and-back now per kind of drafter: cheap shadows keep round 3's mechanism (no quit; limits 72 / 200, one flat seed at 181), a dear drafter quits and resumes at the first burst (median 82, the slowest at the second: 352); the quit-across-requests test |
+| Minor: the sentinel, the probe-0 comment, the off path not byte-identical, catch-up time at a shift, cumulative counters, the 73.3 % claim | Fixed (a flag; the first step goes home at once; the block only with `--spec-draft-auto`; that window untimed; per-request counters; the claim reworded). The `ZERO_GAP` cliff, the slot vs request quit criteria, the burst pass test's leniency and `cost_regime` wiping draft times at width 0: noted, not changed |
+
+A second review of the fixes and of the DFlash rollover below (Claude Sonnet 5.5, read-only,
+[`reviews/2026-12-spec-auto-v4b--claude-sonnet-5.5.md`](reviews/2026-12-spec-auto-v4b--claude-sonnet-5.5.md), one local
+path removed in this public copy) found no must-fix; the lag's fixes hold on every path it traced, and the rebuilt
+window holds what a shift would have left for the kept positions; outcomes:
+
+| Item | Outcome |
+|---|---|
+| S1 a child slot (`n_cmpl` > 1) kept its own stale lag | Fixed: it takes the parent's with the copied draft sequence |
+| S2 a media request after a lagging text request marked the drafter broken | Fixed: draft-simple rebuilds its context for a media request itself; the lag is dropped there |
+| S3 a later view could mark a draft context with a hole synchronized again | Fixed: not while the request's catch-up has failed |
+| S4 the rebuild branch and the ring are not in the automated tests | Covered by a CPU check with a real DFlash pair (forced rebuild, small window, below), not by CI: a test model download; the plan is unit-tested |
+| S5 the continued-prompt and parallel-slot tests asserted only on tokens | They now check the log: the continued request caught up what it reused, no failed catch-up |
+| m1 a failed catch-up still drafted from an empty draft sequence | Fixed: no draft in that step |
+| m4 the ring allocated for every sequence and copied every row | Fixed: per sequence on first use, only the rows that can survive |
+| m5 a failed re-injection left a gap against the frontier | Fixed: an empty window at the frontier |
+| m2 a burst cut by a request's end is lost; m3 the extrapolated tail can be optimistic; m6 the window knob also caps shiftable windows | m2: the burst is due again at the next request's first decision (requests shorter than a burst never finish one); m3: noted (a passed burst is corrected by the normal decisions); m6: intended (the shift comparison) |
+
+**Auto against fixed lengths with draft-mtp.** Two larger models with experts in host RAM showed auto and fixed runs
+at the same width far apart, in opposite directions: Qwen3.6-35B-A3B (embedded MTP) at width 3 ran 13 % slower per
+window under auto than fixed n3; Gemma-4 26B-A4B with an MTP assistant head ran 51 % faster under auto than fixed n3.
+Per request, at the same width and acceptance, each run's windows took either the same time as the other mode's or
+25-75 % longer, in stretches of many requests (fixed n3 on Gemma: ~32 ms per window in requests 8-13, 50-61 ms in the
+others; auto on Qwen3.6: 31 ms in requests 4-12, 38.5-40 ms from request 13 on), and only with experts in host RAM (a
+DSpark drafter with everything on the card matched to 0.1 ms). Acceptance at the same width was the same: 2.06 accepted
+tokens per window under auto against the 2.03 that the fixed runs predict for its mix of widths. So neither the
+controller nor the fixed path costs this; a time-varying slowdown of the host-side expert work does. A probable cause,
+not yet confirmed: power throttling of a background process on a CPU with performance and efficiency cores (ggml
+lifts it per thread in its own thread pool, not for OpenMP's threads or the process). A server test pins the
+controller to one width under a larger cap and checks that it drafts and verifies exactly as the fixed length.
+
+**DFlash, DFlash2 and DSpark on a draft KV that cannot shift.** Their private draft window rolls over by dropping its
+oldest positions and shifting the rest down, which an M-RoPE draft cache cannot do: the drafter refused to start ("...
+requires a shift-capable draft KV cache"), so a Qwen3.8-27B target with its DFlash2 head never drafted. Such a cache now
+rolls over by a rebuild: the window is cleared and its newest positions (at most 512, at most a quarter of the window)
+are injected again at local position zero from their target features, which the drafter keeps per sequence in a ring
+indexed by target position (n_embd_enc floats per kept position); the verification span is still reserved whole before
+the rebuild, and a rebuild that finds fewer kept features (after a prompt-cache restore) keeps fewer. After a rollover
+the draft attends over fewer positions than a shift would leave it, so its acceptance can dip until the window fills
+again. `LLAMA_SPEC_DRAFT_WINDOW_REBUILD=1` forces it on a shiftable cache, and the lab knob `LAB_SPEC_DRAFT_WINDOW` caps
+the window (tests). On CPU (Qwen3-4B Q4_K_M with its DFlash head, the window capped at 160 positions, a 320-token
+request, two rollovers each way): a rebuilt window drafted on after both rollovers and accepted 18.7 % of its drafts
+against 16.1 % for the shifted one; both gave the same tokens until the first rollover. Neither gave the no-draft run's
+tokens: every DFlash run on this pair, without a rollover too, leaves them at the same token (24 of 320), a near-tie
+that the batched verification decides otherwise on CPU, so the equality check is rebuild against shift. Making the
+M-RoPE draft KV shift natively is the proper fix, a separate item.
+
 ### Logs
 
 At the end of a request: `spec auto: windows by draft length: 0:3 1:120 2:5; now 1` (info). Every 10 s of use, and at
@@ -303,7 +457,9 @@ the end of a request, the estimates (`-lv 4`): width, windows, switches, the mea
 acceptance shifts, probe probability, the acceptance per position (blended, then the slot's own, then the request's
 own with its sample count), the drafted share per position, the verify time per width and the draft time per step
 count (the estimate used, then in brackets each width's own settled samples and location where it has any), and the
-predicted tok/s of every length.
+predicted tok/s of every length. Round 4: the end-of-request line adds the draft context's catch-ups (`draft
+catch-ups 3 (412 tokens)`), and the estimates add whether drafting is off (with the next burst and the back-off), the
+quits and bursts, and the shadow drafts' share of the time at width 0 with their measured cost each.
 
 ### Cost
 
@@ -338,11 +494,23 @@ and two switch penalties now and then.
   after a median 30 / 49, at most 69 / 128, against 72 / 160: shadow drafts in 40 % / ~30 % of the windows at width
   0), costs drifting up 20 % (99.5 / 99.8 % of the best),
   lucky first requests under the pooled-line start rule (positions seen 8 times, the time measured or predicted from
-  two settled widths: 0 of 69 bad starts), the shadow estimate at the width a run settled on.
+  two settled widths: 0 of 69 bad starts), the shadow estimate at the width a run settled on. Round 4: the three
+  small-model profiles with a separate draft model (gated, see above), their 10x longer requests, the same without the
+  draft model left behind (not gated), the assumed constants swept, the replayed fixed rates against the measured
+  ones; off-and-back per kind of drafter (cheap shadows: stopping after a median 13 / 30 windows, at most 29 / 37,
+  resuming after a median 30 / 53, at most 82 / 181, no quit; a dear drafter: stopping after a median 5, resuming at
+  the first burst, a median 82, the slowest seed at the second, 352); a slot that quit on a long hopeless text serving
+  short good requests (drafting again in all 8 seeds); a cost change during a probe (the host-bound -> flat seed).
 - Server (`tools/server/tests/unit/test_speculative.py`): with `--spec-draft-auto` (lengths 0 to 6:
   `--spec-draft-auto-max` 6 below n-max 8) the tokens of three prompts, three times each, equal the no-draft run's,
   greedy and seeded sample-and-match; each request logs its windows by length, and more than one length is used;
-  with `--no-spec-draft-auto` no such line appears and drafting goes on.
+  with `--no-spec-draft-auto` no such line appears and drafting goes on. Round 4: with a draft pair that pays little
+  (~15 % acceptance) the slot stops drafting, its first request leaves the draft model behind and a later draft call
+  catches it up within a request (the per-request log counts both), and the tokens equal the no-draft run's over two
+  rounds of requests; a request that continues the last one (reusing its prompt and answer) gives the no-draft run's
+  tokens; two slots generating at once complete; a context shift after the slot quit catches the draft context up
+  first (logged) and gives the no-draft run's tokens; draft-mtp pinned to width 3 under a cap of 6 gives the same
+  tokens and draft statistics as fixed n3, request by request. `test-dspark-legacy`: the rebuild rollover's plan.
 
 ### Limits
 
@@ -350,10 +518,17 @@ and two switch penalties now and then.
   cost, charges it to every move and lengthens its blocks where it is dear; with `--spec-draft-p-min` the verify width
   already varied per window before.
 - Reacting to a jump of acceptance within a request takes ~10 samples of the first position; stopping drafting
-  then needs 16 more in the request (round 3: width 0 on clear evidence only; a median of 27-30 windows in the test);
-  resuming from width 0 takes ~10 shadow samples at 30-40 % of the windows (a median of 30-49 windows, at most
-  ~130). Jumps smaller than ~0.3 are followed by the request's moving average
-  (~48 samples). A block can grow to 32 windows where a rebuild costs as much as a window.
+  then takes a block (with a large predicted gain) or 16 more samples in the request (a small one). Once drafting is
+  off (16 windows later, only where a shadow is dear) it resumes on the next burst (256 of the slot's windows, then
+  twice as long after each failed one, at most 8,192) or sooner when the rare shadow drafts show the text changed: a
+  text that turns draftable can wait for the current back-off. From width 0 the slot climbs one width at a time; with
+  a dear drafter width 1 can lose to width 0 while wider widths win, so only a burst gets there (a cold slot that went
+  to width 0 on such a text waits for its first burst). Jumps smaller than ~0.3 are followed by the request's moving
+  average (~48 samples). A block can grow to 32 windows where a rebuild costs as much as a window.
+- The draft model is left behind only for draft-simple on text-only requests, and only while the slot's batches are
+  its own. A catch-up runs on the server's main loop before the slot's next draft call: after a long time off (a
+  back-off of up to 8,192 windows) it feeds that many tokens at once, a batched draft decode during which no other
+  slot decodes. A request that continues the last one catches up the reused positions before its prompt.
 - With several slots generating at once, a window's time is shared, so time samples come only from steps where the
   slot was alone in the batch; a slot that is never alone moves only among widths it has timed before (a cold one
   keeps its starting length, 1). Acceptance is per slot.
