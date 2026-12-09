@@ -287,7 +287,9 @@ check caught it on the first GPU run |
   file). (Since run: Flash-Next with its compressed head inside the model's GGUF at 128k, see
   [`flash-next-runtime-2612.md`](flash-next-runtime-2612.md).)
 - EAGLE3 with an image in the prompt does not reproduce the target's greedy text (see
-  [Follow-ups](#follow-ups-review-round-2), I3); the same on `main`. Not fixed.
+  [Follow-ups](#follow-ups-review-round-2), I3); the same on `main`. Not fixed. (Later: on the CPU not an EAGLE3
+  defect: with turbo4/turbo2 the target itself miscounts after an image and EAGLE3 differs from it only at a 0.09-nat
+  tie; with F16 KV the two are token-identical. See [`defect-sweep-2026-12.md`](defect-sweep-2026-12.md).)
 - DFlash proper with an image: the only DFlash draft at hand (DFlash2 for Qwen3.8-27B) belongs to an M-RoPE target,
   and the fork refuses DFlash drafts for M-RoPE targets at load ("requires a shift-capable draft KV cache for
   long-context rollover"; the same on `main`). DSpark, which shares the image-feature path, was run.
