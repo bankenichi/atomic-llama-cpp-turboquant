@@ -52,13 +52,15 @@ static constexpr int32_t START_SAMPLES = 8;
 // counts from its second window at the same number of steps
 static constexpr int32_t SETTLE   = 3;
 static constexpr int32_t SETTLE_D = 1;
-// each key's location: median start, then Huber steps (HUBER scales) at rate ALPHA_COST (~66 samples of memory: with
-// 10 % noise its standard error is ~1.2 %); a sample more than FAR away is left out unless FAR_RUN in a row (the same
-// way): then the cost changed and the key restarts from them
+// each key's location: median start (the smaller of two: outliers are slow), then Huber steps (HUBER scales) at rate
+// ALPHA_COST (~66 samples of memory: with 10 % noise its standard error is ~1.2 %); a sample more than FAR away is
+// left out unless FAR_RUN in a row (the same way): then the cost changed and the key restarts from them. FAR_RUN 5:
+// with one window in 20 slowed by other work, 3 in a row happened about once per 8,000 windows and moved the key to
+// the slowed level (5 in a row: about once per 3 million)
 static constexpr double  ALPHA_COST = 0.03;
 static constexpr double  HUBER      = 1.5;
 static constexpr double  FAR        = 0.3;
-static constexpr int32_t FAR_RUN    = 3;
+static constexpr int32_t FAR_RUN    = 5;
 static constexpr double  N_EFF_MAX  = (2.0 - ALPHA_COST) / ALPHA_COST;
 // The times across widths are pooled: verify time = a + b w over the widths >= 2, draft time = c0 + c1 s, b and c1 >=
 // 0, weighted by each key's samples. A width rarely used is then predicted from all the windows, not from a few probes.
@@ -144,7 +146,7 @@ bool common_spec_auto::rkey::add(double y, int64_t now) {
     double tmp[5];
     if (n < 5) {
         buf[n++] = y;
-        m = median_of(buf, n, tmp);
+        m = n == 2 ? std::min(buf[0], buf[1]) : median_of(buf, n, tmp);
         if (n >= 3) {
             double dev[5];
             for (int32_t i = 0; i < n; ++i) {
@@ -459,10 +461,10 @@ common_spec_auto_plan common_spec_auto::plan(int32_t limit, bool shadow_ok) {
         bool near = rate_up() >= SHADOW_NEAR * rate(n_cur);
         if (near && warm && r[n_cur + 1].slot.n >= START_SAMPLES) {
             // the slot's long run says whether the next length is ever competitive here
-            std::vector<double> pr, pd;
-            fill_probs(true, pr, pd);
-            const double tu = ms_of(n_cur + 1, pd), tc = ms_of(n_cur, pd);
-            near = tu > 0.0 && tc > 0.0 && tokens_of(n_cur + 1, pr) / tu >= SHADOW_NEAR * tokens_of(n_cur, pr) / tc;
+            fill_probs(true, pr_slot, pd_slot);
+            const double tu = ms_of(n_cur + 1, pd_slot), tc = ms_of(n_cur, pd_slot);
+            near = tu > 0.0 && tc > 0.0 &&
+                   tokens_of(n_cur + 1, pr_slot) / tu >= SHADOW_NEAR * tokens_of(n_cur, pr_slot) / tc;
         }
         const double want   = near ? SHADOW_HALF / (SHADOW_HALF + r[n_cur + 1].evidence()) : 0.0;
         const double p      = std::min(std::max(want, floor), cap);
@@ -870,9 +872,13 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
                     regime_change("cost");
                 }
             } else if (ep_on) {
-                ep_sum += t_v - verify_ms(key);
+                // the settling windows against the width's own settled time: not the line's, whose error at a width
+                // would read as a penalty. A width without settled samples of its own gives no penalty sample
+                ep_sum += t_v;
                 if (++ep_n == SETTLE) {
-                    add_penalty(ep_sum, verify_ms(key));
+                    if (vkeys[key].n >= 3) {
+                        add_penalty(ep_sum - SETTLE * vkeys[key].m, vkeys[key].m);
+                    }
                     ep_on = false;
                 }
             }
@@ -1015,7 +1021,8 @@ void common_spec_auto::decide() {
     int32_t pick = -1;
     int64_t oldest = std::numeric_limits<int64_t>::max();
     for (int32_t nb : { target - 1, target + 1 }) {
-        if (!in_range(nb) || !near(nb)) {
+        // a neighbour whose time rests on few samples of its own may only look far: probed when stale all the same
+        if (!in_range(nb) || (!near(nb) && vkeys[nb + 1].n >= EXPLORE_MIN)) {
             continue;
         }
         const int64_t at = vkeys[nb + 1].at;

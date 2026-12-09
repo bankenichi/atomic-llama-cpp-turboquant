@@ -120,7 +120,7 @@ private:
         int32_t n      = 0;         // samples taken in
         int64_t at     = std::numeric_limits<int64_t>::min() / 2; // window of the last sample
         double  buf[5] = {};        // the first samples (the median start)
-        double  far[3] = {};        // consecutive samples far from m
+        double  far[5] = {};        // consecutive samples far from m (FAR_RUN at most)
         int32_t far_n  = 0;
         bool    add(double y, int64_t now); // true: the key restarted on a run of far samples (a cost change)
         void    reset() { n = 0; far_n = 0; at = std::numeric_limits<int64_t>::min() / 2; }
@@ -248,6 +248,9 @@ private:
     mutable std::vector<double> pr_cur;
     mutable std::vector<double> pd_cur;
     mutable bool probs_ok = false;
+    // scratch for the slot's own r[k] and d[k] (the shadow decision), kept to avoid allocating per window
+    mutable std::vector<double> pr_slot;
+    mutable std::vector<double> pd_slot;
 
     // the window of the last usable time sample: without recent ones the length holds (see decide)
     int64_t last_cost_at = std::numeric_limits<int64_t>::min() / 2;
