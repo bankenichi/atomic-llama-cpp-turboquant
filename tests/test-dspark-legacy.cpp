@@ -104,6 +104,30 @@ static void test_draft_window() {
                 state, 0, 1, capacity, reserve, chunk, plan) && plan.reset,
             "position-zero rebuild did not reset the private window");
 
+    // a draft KV that cannot shift: a rollover keeps the newest keep_max positions (rebuilt at local zero)
+    {
+        constexpr llama_pos keep = 512;
+        common_speculative_draft_window_state full = { 100, capacity - reserve };
+        require(common_speculative_draft_window_plan_make(
+                    full, full.origin + full.next, 1, capacity, reserve, chunk, plan, keep),
+                "rebuild rollover plan failed");
+        require(plan.rebuild && plan.discard == full.next - keep && plan.origin == full.origin + full.next - keep &&
+                    plan.local_begin == keep && plan.local_end == keep + 1,
+                "rebuild rollover kept the wrong positions");
+        // a verification span longer than the room beside keep_max keeps fewer
+        const llama_pos span = capacity - reserve - 100;
+        require(common_speculative_draft_window_plan_make(
+                    full, full.origin + full.next, span, capacity, reserve, chunk, plan, keep),
+                "rebuild rollover with a long span failed");
+        require(plan.rebuild && plan.local_begin == 100 && plan.local_end == capacity - reserve,
+                "rebuild rollover did not make room for the span");
+        // no rollover needed: no rebuild
+        common_speculative_draft_window_state small = { 0, 10 };
+        require(common_speculative_draft_window_plan_make(
+                    small, 10, 5, capacity, reserve, chunk, plan, keep) && !plan.rebuild && plan.discard == 0,
+                "a plan without rollover asked for a rebuild");
+    }
+
     state = { 1536, 2048 };
     const auto data = common_speculative_draft_window_state_serialize(state);
     common_speculative_draft_window_state restored;

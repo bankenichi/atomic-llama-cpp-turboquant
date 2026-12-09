@@ -114,6 +114,7 @@ struct common_speculative_draft_window_plan {
     bool reset = false;
     llama_pos truncate_from = -1;
     llama_pos discard = 0;
+    bool rebuild = false; // the discard is not a shift: the caller rebuilds the window from its retained positions
     llama_pos origin = 0;
     llama_pos local_begin = 0;
     llama_pos local_end = 0;
@@ -123,6 +124,9 @@ struct common_speculative_draft_window_plan {
 // applies reset/truncate/discard to KV in that order and commits local_end only
 // after decode succeeds. Returns false for a gap, a prefix older than the
 // retained window, or an impossible capacity/reserve combination.
+// keep_max >= 0 (a draft KV that cannot shift): a rollover keeps only the newest
+// keep_max positions at most (rebuild = true; the caller clears the window and
+// re-injects them at local position 0); -1: discard whole chunks and shift.
 bool common_speculative_draft_window_plan_make(
         const common_speculative_draft_window_state & state,
         llama_pos target_begin,
@@ -130,7 +134,8 @@ bool common_speculative_draft_window_plan_make(
         llama_pos capacity,
         llama_pos reserve,
         llama_pos rollover_chunk,
-        common_speculative_draft_window_plan & plan);
+        common_speculative_draft_window_plan & plan,
+        llama_pos keep_max = -1);
 
 // Test hook: the private draft-window capacity (positions per sequence) of the DFlash/DSpark
 // implementation in spec, or 0 if spec has none.

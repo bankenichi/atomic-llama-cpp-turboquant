@@ -2184,6 +2184,34 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     llama_pos window_reserve = 0;
     llama_pos rollover_chunk = 0;
 
+    // a draft KV that cannot shift (M-RoPE): the window rolls over by a rebuild from its newest rebuild_keep positions,
+    // whose target features are kept per sequence in a ring indexed by target position (ring_pos: the position each
+    // row holds, -1 none)
+    bool shift_ok = true;
+    llama_pos rebuild_keep = 0;
+    std::vector<std::vector<float>>     ring;
+    std::vector<std::vector<llama_pos>> ring_pos;
+    int64_t n_rebuilds = 0;
+
+    void ring_put(llama_seq_id seq_id, llama_pos pos, const float * row) {
+        if (shift_ok || rebuild_keep <= 0 || n_embd_enc <= 0) {
+            return;
+        }
+        if (ring.empty()) {
+            ring.assign(n_seq, std::vector<float>((size_t) rebuild_keep * n_embd_enc, 0.0f));
+            ring_pos.assign(n_seq, std::vector<llama_pos>(rebuild_keep, -1));
+        }
+        const size_t slot = (size_t) (pos % rebuild_keep);
+        std::memcpy(ring[seq_id].data() + slot * n_embd_enc, row, (size_t) n_embd_enc * sizeof(float));
+        ring_pos[seq_id][slot] = pos;
+    }
+
+    void ring_clear(llama_seq_id seq_id) {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) ring_pos.size()) {
+            std::fill(ring_pos[seq_id].begin(), ring_pos[seq_id].end(), -1);
+        }
+    }
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
             common_speculative_type type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
         : common_speculative_impl(type, n_seq, params.draft.n_max)
@@ -2347,6 +2375,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             // sequence must still roll over at the trained 4096 positions
             window_capacity = std::min(window_capacity, COMMON_DSPARK_N_CTX_PER_SEQ);
         }
+        // LAB_SPEC_DRAFT_WINDOW=N: a smaller private window (tests of the rollover)
+        if (const int cap = common_lab_knob("LAB_SPEC_DRAFT_WINDOW", 0); cap > 0) {
+            window_capacity = std::min<llama_pos>(window_capacity, cap);
+        }
         window_reserve = this->params.n_max + (is_dspark && sample_from_anchor ? 0 : 1);
         if (window_reserve <= 0 || window_reserve >= window_capacity) {
             throw std::runtime_error(string_format(
@@ -2363,15 +2395,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     common_speculative_type_to_str(type).c_str(), (int) max_verification_rows,
                     (int) (window_capacity - window_reserve)));
         }
-        if (!llama_memory_can_shift(llama_get_memory(ctx_dft))) {
-            // Rollover requires translating every retained key by the same
-            // delta. Continuing with an unshiftable cache would either fail at
-            // 4096 again or silently attend with inconsistent RoPE positions.
-            throw std::runtime_error(string_format(
-                    "%s requires a shift-capable draft KV cache for long-context rollover",
-                    common_speculative_type_to_str(type).c_str()));
-        }
+        // Rollover translates every retained key by the same delta. A draft KV that cannot shift (M-RoPE) would fail
+        // at the window's end or attend with inconsistent positions: it rolls over by a rebuild instead (the newest
+        // positions re-injected from their kept target features at local position zero; the target's own
+        // non-shiftable KV is handled by its transactional reprefill). LLAMA_SPEC_DRAFT_WINDOW_REBUILD=1 forces it
+        // (tests)
+        static const bool force_rebuild = [] {
+            const char * e = getenv("LLAMA_SPEC_DRAFT_WINDOW_REBUILD");
+            return e && atoi(e) != 0;
+        }();
+        shift_ok = llama_memory_can_shift(llama_get_memory(ctx_dft)) && !force_rebuild;
         rollover_chunk = std::min<llama_pos>(512, window_capacity - window_reserve);
+        if (!shift_ok) {
+            rebuild_keep = std::max<llama_pos>(1, std::min<llama_pos>(512, (window_capacity - window_reserve) / 4));
+            LOG_INF("%s: the draft KV cannot shift%s: the window rolls over by a rebuild from its newest %d positions\n",
+                    __func__, force_rebuild ? " (forced)" : "", (int) rebuild_keep);
+        }
 
         LOG_INF("%s: - draft_ctx_per_seq=%d, cache_k_requested=%s, cache_v_requested=%s, "
                 "flash_attn=%s, gpu_layers_requested=%d, devices=[%s], op_offload=disabled, "
@@ -2438,9 +2477,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    // a rebuild may keep fewer positions than planned (their features no longer kept): plan is updated then
     bool apply_window_plan(
             llama_seq_id seq_id,
-            const common_speculative_draft_window_plan & plan) {
+            common_speculative_draft_window_plan & plan) {
         auto * mem_dft = llama_get_memory(params.ctx_dft);
         auto & state = windows[seq_id];
 
@@ -2463,7 +2503,55 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             state.next = plan.truncate_from;
         }
 
-        if (plan.discard > 0) {
+        if (plan.discard > 0 && plan.rebuild) {
+            // clear the window, then re-inject the retained positions [origin + discard, origin + next) at local
+            // position zero from their kept target features: the newest ones the ring still holds, contiguously
+            const llama_pos old_origin = state.origin;
+            const llama_pos keep0 = state.origin + plan.discard;   // first target position retained
+            const llama_pos keep  = state.next - plan.discard;
+            llama_pos have = 0;
+            while (have < keep && !ring_pos.empty()) {
+                const llama_pos pos = keep0 + keep - 1 - have;
+                if (ring_pos[seq_id][(size_t) (pos % rebuild_keep)] != pos) {
+                    break;
+                }
+                have++;
+            }
+            const llama_pos first = keep0 + keep - have;
+            if (!llama_memory_seq_rm(mem_dft, seq_id, -1, -1)) {
+                SPC_ERR("%s failed to clear private draft sequence %d for a rebuild\n",
+                        common_speculative_type_to_str(type).c_str(), (int) seq_id);
+                return false;
+            }
+            const int32_t n_ubatch = std::max<int32_t>(1, (int32_t) llama_n_ubatch(params.ctx_dft));
+            for (llama_pos off = 0; off < have; off += n_ubatch) {
+                const llama_pos n = std::min<llama_pos>(n_ubatch, have - off);
+                batch_inject.clear();
+                for (llama_pos i = 0; i < n; ++i) {
+                    const llama_pos pos = first + off + i;
+                    const llama_pos lp  = off + i;
+                    const llama_pos pos_arr[4] = { lp, lp, lp, 0 };
+                    batch_inject.add_embd({ ring[seq_id].data() + (size_t) (pos % rebuild_keep) * n_embd_enc, 1,
+                                            (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                }
+                if (llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get()) != 0) {
+                    SPC_ERR("%s failed to rebuild private draft window of sequence %d\n",
+                            common_speculative_type_to_str(type).c_str(), (int) seq_id);
+                    llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                    state = { first + off, 0 };
+                    return false;
+                }
+            }
+            state.origin = first;
+            state.next   = have;
+            const llama_pos n_span = plan.local_end - plan.local_begin;
+            plan.origin      = state.origin;
+            plan.local_begin = state.next;
+            plan.local_end   = state.next + n_span;
+            n_rebuilds++;
+            LOG_INF("%s: rebuilt draft window for seq %d: origin %d -> %d, %d positions re-injected (%lld rebuilds)\n",
+                    __func__, (int) seq_id, (int) old_origin, (int) state.origin, (int) have, (long long) n_rebuilds);
+        } else if (plan.discard > 0) {
             const llama_pos old_origin = state.origin;
             const llama_pos retained = state.next - plan.discard;
             if (!llama_memory_seq_rm(mem_dft, seq_id, 0, plan.discard)) {
@@ -2495,7 +2583,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             common_speculative_draft_window_plan & plan) {
         if (!common_speculative_draft_window_plan_make(
                     windows[seq_id], target_begin, n_positions,
-                    window_capacity, window_reserve, rollover_chunk, plan)) {
+                    window_capacity, window_reserve, rollover_chunk, plan, shift_ok ? -1 : rebuild_keep)) {
             const auto & state = windows[seq_id];
             SPC_ERR("%s cannot map target span [%d, %d) into seq %d private window "
                     "(origin=%d, next=%d, capacity=%d, reserve=%d)\n",
@@ -2721,6 +2809,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             return false;
                         }
                         windows[seq_id].next = window_plan.local_end;
+                        for (int32_t i = 0; i < n_inject; ++i) {
+                            ring_put(seq_id, target_begin + i, media.pooled.data() + (size_t) (pos_off + i) * n_embd_enc);
+                        }
                     }
 
                     LOG_DBG("%s: pooled %d media rows into %d draft positions [%d, %d) for seq %d\n",
@@ -2761,6 +2852,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     return false;
                 }
                 windows[seq_id].next = window_plan.local_end;
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    ring_put(seq_id, target_begin + i, features_buf.data() + (size_t) i * n_embd_enc);
+                }
                 if (is_lilicorr) {
                     // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
                     // Personal fork: batch_inject carries private draft-window positions; LiliCorr slots stay
@@ -3137,6 +3231,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         common_speculative_draft_window_state restored;
         auto * mem_dft = llama_get_memory(params.ctx_dft);
+        ring_clear(seq_id); // the kept features may belong to another prompt
         bool restored_ok = common_speculative_draft_window_state_restore(
                 data, window_capacity, window_reserve, restored);
         if (restored_ok) {
@@ -5227,7 +5322,8 @@ bool common_speculative_draft_window_plan_make(
         llama_pos capacity,
         llama_pos reserve,
         llama_pos rollover_chunk,
-        common_speculative_draft_window_plan & plan) {
+        common_speculative_draft_window_plan & plan,
+        llama_pos keep_max) {
     plan = {};
 
     if (target_begin < 0 || n_positions < 0 || capacity <= 0 || reserve < 0 ||
@@ -5264,7 +5360,14 @@ bool common_speculative_draft_window_plan_make(
     }
 
     const int64_t end_before = (int64_t) cur.next + n_positions;
-    if (end_before > usable) {
+    if (end_before > usable && keep_max >= 0) {
+        // no shift: the newest positions that fit, at most keep_max, are rebuilt at local position zero
+        const llama_pos keep = std::max<llama_pos>(0, std::min<llama_pos>(keep_max, usable - n_positions));
+        plan.discard = cur.next - std::min(keep, cur.next);
+        plan.rebuild = true;
+        cur.origin  += plan.discard;
+        cur.next    -= plan.discard;
+    } else if (end_before > usable) {
         const llama_pos overflow = (llama_pos) (end_before - usable);
         llama_pos discard = std::max(overflow, rollover_chunk);
         const int64_t rounded = ((int64_t) discard + rollover_chunk - 1) / rollover_chunk * rollover_chunk;
