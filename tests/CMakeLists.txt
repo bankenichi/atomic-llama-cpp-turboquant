@@ -351,6 +351,10 @@ set_tests_properties(test-mtp-nextn-rows PROPERTIES FIXTURES_REQUIRED factored-m
 # embeddings bit for bit, on a copy with the table at the end of the file and one with it quantized in its own shard
 llama_build_and_test(test-lazy-stream.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")
 set_tests_properties(test-lazy-stream PROPERTIES FIXTURES_REQUIRED factored-models)
+# the stream's reader on its own (its source compiled in, ggml only): a 20 MB file of known rows, merged reads past
+# 1 MiB, the end of the file, the LRU order, a cache of more than one chunk, two threads, the stage's remap
+llama_build_and_test(test-tensor-stream.cpp ${PROJECT_SOURCE_DIR}/src/llama-tensor-stream.cpp LABEL behavior LINK ggml
+                     ARGS "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Qwen3.5 files with the merged qkv+gate projection (the converter's output since upstream #32102) against the same model
 # with separate tensors, on a batch of several tokens

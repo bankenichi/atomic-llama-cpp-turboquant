@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -234,6 +235,40 @@ static bool decode(llama_context * ctx, const std::vector<llama_token> & toks, i
     return true;
 }
 
+static const llama_token STEPS[] = { 5, 17, 42, 9, 5, 17, 3, 0, 11, 5 };
+static const int N_STEPS = (int) (sizeof(STEPS)/sizeof(STEPS[0]));
+
+// the prompt in three ubatches, then the decode steps, in a fresh context; cap: copy the n-gram embeddings
+static bool decode_all(llama_model * model, capture * cap, std::vector<float> & logits, int * n_reused) {
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 128;
+    cp.n_batch         = 64;
+    cp.n_ubatch        = 16; // the 44-token prompt in three ubatches
+    cp.n_seq_max       = 1;
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    if (cap) {
+        cp.cb_eval           = capture_ple;
+        cp.cb_eval_user_data = cap;
+    }
+    llama_context * ctx = llama_init_from_model(model, cp);
+    if (!ctx) {
+        return false;
+    }
+    logits.clear();
+    bool ok = decode(ctx, prompt_tokens(n_vocab), 0, n_vocab, logits);
+    int pos = (int) prompt_tokens(n_vocab).size();
+    for (llama_token t : STEPS) {
+        ok = ok && decode(ctx, { t % n_vocab }, pos++, n_vocab, logits);
+    }
+    if (n_reused) {
+        *n_reused = llama_perf_context(ctx).n_reused;
+    }
+    llama_free(ctx);
+    return ok;
+}
+
 static run_result run(const std::string & path, const run_cfg & cfg, ggml_backend_dev_t dev, bool gpu) {
     run_result res;
     set_env("LLAMA_LAZY_STREAM_THREADS", cfg.n_threads);
@@ -252,55 +287,71 @@ static run_result run(const std::string & path, const run_cfg & cfg, ggml_backen
         fprintf(stderr, "%s: cannot load %s\n", cfg.label, path.c_str());
         return res;
     }
-    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-    const std::vector<llama_token> prompt = prompt_tokens(n_vocab);
-    const llama_token steps[] = { 5, 17, 42, 9, 5, 17, 3, 0, 11, 5 };
+    // plain (logits), then with the callback that copies the n-gram embeddings (it splits the graph there)
+    int n_reused = 0;
+    bool ok = decode_all(model, nullptr, res.logits, &n_reused);
+    capture cap;
+    std::vector<float> logits_cb;
+    ok = ok && decode_all(model, &cap, logits_cb, nullptr);
+    if (!ok) {
+        fprintf(stderr, "%s: decode failed\n", cfg.label);
+        llama_model_free(model);
+        return res;
+    }
+    res.embd = std::move(cap.data);
+    CHECK(cap.n == 3 + N_STEPS, "%s: ple_embd seen in %d ubatches, expected %d", cfg.label, cap.n, 3 + N_STEPS);
+    // the decode steps have one shape, so their graph is reused (with its stage, when the table is streamed)
+    CHECK(n_reused >= N_STEPS - 2, "%s: the graph was reused %d times in %d decode steps", cfg.label, n_reused, N_STEPS);
 
-    // twice: plain (logits), then with the callback that copies the n-gram embeddings (it splits the graph there)
-    for (int pass = 0; pass < 2; ++pass) {
-        capture cap;
-        llama_context_params cp = llama_context_default_params();
-        cp.n_ctx           = 128;
-        cp.n_batch         = 64;
-        cp.n_ubatch        = 16; // the 44-token prompt in three ubatches
-        cp.n_seq_max       = 1;
-        cp.n_threads       = 4;
-        cp.n_threads_batch = 4;
-        if (pass == 1) {
-            cp.cb_eval           = capture_ple;
-            cp.cb_eval_user_data = &cap;
-        }
-        llama_context * ctx = llama_init_from_model(model, cp);
-        if (!ctx) {
-            fprintf(stderr, "%s: cannot create a context\n", cfg.label);
-            llama_model_free(model);
-            return res;
-        }
-        std::vector<float> logits;
-        bool ok = decode(ctx, prompt, 0, n_vocab, logits);
-        int pos = (int) prompt.size();
-        for (llama_token t : steps) {
-            ok = ok && decode(ctx, { t % n_vocab }, pos++, n_vocab, logits);
-        }
-        llama_free(ctx);
-        if (!ok) {
-            fprintf(stderr, "%s: decode failed\n", cfg.label);
-            llama_model_free(model);
-            return res;
-        }
-        if (pass == 0) {
-            res.logits = std::move(logits);
-        } else {
-            res.embd = std::move(cap.data);
-            CHECK(cap.n == 3 + (int) (sizeof(steps)/sizeof(steps[0])), "%s: ple_embd seen in %d ubatches, expected %d",
-                  cfg.label, cap.n, 3 + (int) (sizeof(steps)/sizeof(steps[0])));
-        }
+    if (cfg.lazy == LLAMA_LAZY_MODE_STREAM) {
+        // two contexts decoding at once share the model's stream
+        std::vector<float> l1, l2;
+        bool ok1 = false, ok2 = false;
+        std::thread t1([&] { ok1 = decode_all(model, nullptr, l1, nullptr); });
+        std::thread t2([&] { ok2 = decode_all(model, nullptr, l2, nullptr); });
+        t1.join();
+        t2.join();
+        CHECK(ok1 && ok2 && l1 == res.logits && l2 == res.logits,
+              "%s: two contexts decoding at once do not reproduce the logits", cfg.label);
     }
 
     res.streamed = llama_model_lazy_stream_stats(model, &res.stats);
     llama_model_free(model);
     res.ok = true;
     return res;
+}
+
+// the memory-fit pass loads without allocations: the table is streamed (the same graphs) but no stream is opened,
+// and a context must still be created (its graphs reserved with the stage)
+static void fit_pass_check(const std::string & path, ggml_backend_dev_t dev, bool gpu) {
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { dev, nullptr };
+    mp.devices           = devs;
+    mp.n_gpu_layers      = gpu ? 999 : 0;
+    mp.lazy_mode         = LLAMA_LAZY_MODE_STREAM;
+    mp.no_alloc          = true;
+    mp.progress_callback = silent_progress;
+    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    CHECK(model != nullptr, "memory-fit pass: the model does not load without allocations");
+    if (!model) {
+        return;
+    }
+    llama_lazy_stream_stats st = {};
+    const bool streamed = llama_model_lazy_stream_stats(model, &st);
+    CHECK(streamed && st.n_tensors == 1 && st.n_capacity == 0 && st.n_lookups == 0,
+          "memory-fit pass: expected one streamed tensor without a stream");
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx    = 128;
+    cp.n_batch  = 64;
+    cp.n_ubatch = 16;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    CHECK(ctx != nullptr, "memory-fit pass: no context without allocations");
+    if (ctx) {
+        llama_free(ctx);
+    }
+    llama_model_free(model);
+    printf("  %-34s %s\n", "memory-fit pass (no allocations)", streamed && ctx ? "loads, context reserved" : "FAILED");
 }
 
 static void run_file(const std::string & path, const char * what, ggml_backend_dev_t dev, bool gpu) {
@@ -420,6 +471,7 @@ int main(int argc, char ** argv) {
 
     run_file(last + ".gguf", "F32 table at the end of the file", dev, gpu);
     run_file(iq4nl + "-00001-of-00002.gguf", "IQ4_NL table in a shard of its own", dev, gpu);
+    fit_pass_check(iq4nl + "-00001-of-00002.gguf", dev, gpu);
 
     llama_backend_free();
 
