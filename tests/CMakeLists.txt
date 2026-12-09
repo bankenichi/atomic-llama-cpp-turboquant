@@ -206,6 +206,8 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 # these use only exported functions (and the static server-context), so they build with shared libraries too
 llama_build_and_test(test-speculative-mtp.cpp  LABEL behavior)
+# the live draft-length controller (--spec-draft-auto) on synthetic acceptance and cost traces
+llama_build_and_test(test-spec-auto.cpp  LABEL behavior)
 llama_build_and_test(test-sampling-topk-penalties.cpp  LABEL behavior)
 llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
 llama_build_and_test(test-dfly-fusion.cpp LABEL behavior)

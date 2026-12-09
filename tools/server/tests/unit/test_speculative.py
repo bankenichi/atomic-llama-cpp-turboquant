@@ -229,6 +229,56 @@ def test_draft_window_keeps_output():
     assert res.body["tokens"] == tokens_full
 
 
+@pytest.mark.parametrize("temperature,top_k", [(0.0, 1), (0.2, 5)])
+def test_draft_auto_keeps_output(temperature: float, top_k: int):
+    # --spec-draft-auto picks the draft length of every window (0 to 8 here, with shadow drafts one token past it);
+    # whatever it picks, the output is the target's own: greedy, and seeded sample-and-match
+    global server
+    prompts = [
+        "I believe the meaning of life is",
+        "Once upon a time there was a little girl who",
+        "The little dog ran to the park and",
+    ]
+
+    def request(prompt: str) -> dict:
+        return {"prompt": prompt, "temperature": temperature, "top_k": top_k, "seed": 4242, "n_predict": 48,
+                "return_tokens": True}
+
+    server.model_draft = None  # the reference: no draft
+    server.spec_type = None
+    server.start()
+    reference = []
+    for prompt in prompts:
+        res = server.make_request("POST", "/completion", data=request(prompt))
+        assert res.status_code == 200
+        reference.append(res.body["tokens"])
+    server.stop()
+
+    create_server()
+    server.spec_draft_n_min = None  # the controller may also stop drafting (length 0)
+    server.spec_draft_auto = True
+    server.start()
+    drafted = 0
+    for _ in range(3):  # later requests start from the slot's estimates
+        for prompt, tokens in zip(prompts, reference):
+            res = server.make_request("POST", "/completion", data=request(prompt))
+            assert res.status_code == 200
+            assert res.body["tokens"] == tokens
+            drafted += res.body["timings"].get("draft_n", 0)
+    assert drafted > 0
+
+
+def test_draft_auto_off_switch():
+    # --no-spec-draft-auto is the default: the draft length stays n_max
+    global server
+    server.spec_draft_auto = False
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "I believe the meaning of life is", "temperature": 0.0, "top_k": 1, "n_predict": 16})
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+
+
 def test_slot_ctx_not_exceeded():
     global server
     server.n_ctx = 256
