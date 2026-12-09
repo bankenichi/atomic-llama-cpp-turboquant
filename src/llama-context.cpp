@@ -2388,6 +2388,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    // a streamed table: the next ubatch's rows are read while this one computes (a prompt in several ubatches)
+    if (mctx && model.has_streamed()) {
+        if (const llama_ubatch * next = mctx->get_ubatch_next()) {
+            model.prefetch_streamed(*next, mctx);
+        }
+    }
+
     const int64_t t_cs2 = chain_stats ? ggml_time_us() : 0;
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);

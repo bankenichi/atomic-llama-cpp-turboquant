@@ -418,6 +418,19 @@ struct llama_tensor_stream::impl {
     int                      n_running  = 0; // of those, still working
     bool                     quit       = false;
 
+    // reads ahead (prefetch_rows): one thread of the stream's own, started by the first request, reads the requested
+    // rows into the cache under `mutex` (read_rows() then waits for it and finds them there). One request waits at a
+    // time; a newer one replaces it.
+    bool                    pf_enabled = true;
+    std::thread             pf_thread;
+    std::mutex              pf_mutex;
+    std::condition_variable pf_cv;
+    std::vector<int32_t>    pf_rows;            // the waiting request
+    bool                    pf_pending = false;
+    bool                    pf_quit    = false;
+    bool                    pf_warned  = false; // a failed read ahead was logged
+    std::vector<uint8_t>    pf_buf;             // the worker's rows before they enter the cache
+
     impl(const std::string & name, const std::string & path, size_t offset, size_t row_size, int64_t n_rows,
          const config & cfg) : name(name), offset(offset), row_size(row_size), n_rows(n_rows), cfg(cfg) {
         GGML_ASSERT(row_size > 0 && n_rows > 0);
@@ -437,6 +450,15 @@ struct llama_tensor_stream::impl {
             }
         }
         n_threads = std::max(1, std::min(n_threads, STREAM_MAX_THREADS));
+
+        if (const char * env = getenv("LLAMA_LAZY_STREAM_PREFETCH")) {
+            if (strcmp(env, "0") == 0 || strcmp(env, "1") == 0) {
+                pf_enabled = env[0] == '1';
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_LAZY_STREAM_PREFETCH=%s is neither 0 nor 1, reading ahead stays on\n",
+                               "llama_tensor_stream", env);
+            }
+        }
 
         file = std::make_unique<stream_file>(path, n_threads);
 
@@ -462,18 +484,112 @@ struct llama_tensor_stream::impl {
         t_last_log_us = ggml_time_us();
 
         LLAMA_LOG_INFO("%s: %s: %" PRId64 " rows of %zu bytes (%.1f MiB) read on demand, %d read threads, %s reads "
-                       "(blocks of %zu bytes), row cache %.1f MiB (%zu rows)%s\n",
+                       "(blocks of %zu bytes), row cache %.1f MiB (%zu rows), reading ahead %s%s\n",
                        "llama_tensor_stream", name.c_str(), n_rows, row_size, (double) n_rows*row_size/1024.0/1024.0, n_threads,
                        file->unbuffered ? "unbuffered" : "buffered", file->alignment,
                        (double) cfg.cache_size/1024.0/1024.0, cache.capacity,
+                       !pf_enabled ? "off (LLAMA_LAZY_STREAM_PREFETCH=0)" : cache.capacity == 0 ? "off (no cache)" : "on",
                        cfg.stats_interval > 0 ? format(", statistics every %d s", cfg.stats_interval).c_str() : "");
     }
 
     ~impl() {
+        // the reader ahead first: it uses the helpers
+        {
+            std::lock_guard<std::mutex> lk(pf_mutex);
+            pf_quit = true;
+        }
+        pf_cv.notify_one();
+        if (pf_thread.joinable()) {
+            pf_thread.join();
+        }
         stop_helpers();
         if (st.n_calls > 0) {
             log_stats("summary", st, stats{}, 0);
         }
+    }
+
+    void prefetch_rows(const int32_t * rows, size_t n) {
+        if (!pf_enabled || cache.capacity == 0 || n == 0) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(pf_mutex);
+            if (pf_quit) {
+                return;
+            }
+            pf_rows.assign(rows, rows + n);
+            pf_pending = true;
+            if (!pf_thread.joinable()) {
+                try {
+                    pf_thread = std::thread([this] { prefetch_worker(); });
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_WARN("%s: %s: no thread to read ahead (%s), reading on demand only\n",
+                                   "llama_tensor_stream", name.c_str(), e.what());
+                    pf_enabled = false;
+                    pf_pending = false;
+                    return;
+                }
+            }
+        }
+        pf_cv.notify_one();
+    }
+
+    void prefetch_worker() {
+        std::vector<int32_t> rows;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(pf_mutex);
+                pf_cv.wait(lk, [&] { return pf_quit || pf_pending; });
+                if (pf_quit) {
+                    return;
+                }
+                rows.swap(pf_rows);
+                pf_pending = false;
+            }
+            prefetch_now(rows);
+        }
+    }
+
+    // read the rows not in the cache into it (the prefetch thread)
+    void prefetch_now(std::vector<int32_t> & rows) {
+        std::sort(rows.begin(), rows.end());
+        rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+
+        std::lock_guard<std::mutex> lk(mutex);
+        // the rows already cached become the most recent, so the rows read here do not evict them
+        misses.clear();
+        for (const int32_t r : rows) {
+            if (r < 0 || r >= n_rows) {
+                continue; // a prediction, not a lookup: an impossible row is skipped
+            }
+            if (cache.find(r) == nullptr) {
+                misses.push_back({ r, (uint32_t) misses.size() });
+            }
+        }
+        // a read ahead larger than the cache would evict its own rows
+        if (misses.empty() || misses.size() > cache.capacity) {
+            return;
+        }
+        pf_buf.resize(misses.size() * row_size);
+        size_t  n_bytes = 0;
+        int64_t t_read  = 0;
+        if (!read_misses(pf_buf.data(), n_bytes, t_read)) {
+            // a read on demand of the same rows aborts with the error, if it fails again
+            if (!pf_warned) {
+                LLAMA_LOG_WARN("%s: %s: a read ahead failed: %s\n", "llama_tensor_stream", name.c_str(), err.c_str());
+                pf_warned = true;
+            }
+            err.clear();
+            return;
+        }
+        for (const auto & m : misses) {
+            cache.insert(m.row, pf_buf.data() + (size_t) m.dst*row_size);
+        }
+        st.n_prefetch_calls += 1;
+        st.n_prefetch_rows  += misses.size();
+        st.n_prefetch_reads += ops.size();
+        st.n_prefetch_bytes += n_bytes;
+        st.t_prefetch_us    += t_read;
     }
 
     void stop_helpers() {
@@ -541,6 +657,60 @@ struct llama_tensor_stream::impl {
         }
     }
 
+    // read the rows of misses[] from the file into out (row misses[m].dst at out + dst*row_size): sorted in file
+    // order, adjacent rows merged into one read of at most bounce_size bytes, the reads spread over the pool.
+    // Called with `mutex` held. Returns false and sets err on a failed read.
+    bool read_misses(uint8_t * out, size_t & n_bytes, int64_t & t_read) {
+        ops.clear();
+        n_bytes = 0;
+        t_read  = 0;
+        if (misses.empty()) {
+            return true;
+        }
+        std::sort(misses.begin(), misses.end(), [](const miss & a, const miss & b) {
+            return a.row < b.row || (a.row == b.row && a.dst < b.dst);
+        });
+        const size_t A = file->alignment;
+        for (size_t m = 0; m < misses.size(); ++m) {
+            const size_t pos = offset + (size_t) misses[m].row * row_size;
+            const size_t lo  = align_down(pos, A);
+            const size_t hi  = align_up(pos + row_size, A);
+            if (!ops.empty() && lo <= ops.back().off + ops.back().len && hi - ops.back().off <= bounce_size) {
+                ops.back().len  = std::max(ops.back().len, hi - ops.back().off);
+                ops.back().last = m + 1;
+            } else {
+                ops.push_back({ lo, hi - lo, m, m + 1 });
+            }
+        }
+        for (const auto & o : ops) {
+            n_bytes += o.len;
+        }
+
+        const int64_t t_read0 = ggml_time_us();
+        cur_dst = out;
+        next_op.store(0);
+        err.clear();
+        const int n_help = (int) std::min<size_t>((size_t) n_threads - 1, ops.size() - 1);
+        if (n_help > 0) {
+            {
+                std::lock_guard<std::mutex> plk(pool_mutex);
+                n_active  = n_help;
+                n_running = n_help;
+                ++generation;
+            }
+            for (int i = 1; i <= n_help; ++i) {
+                cv_slot[i].notify_one();
+            }
+        }
+        work(0);
+        if (n_help > 0) {
+            std::unique_lock<std::mutex> plk(pool_mutex);
+            cv_done.wait(plk, [&] { return n_running == 0; });
+        }
+        t_read = ggml_time_us() - t_read0;
+        return err.empty();
+    }
+
     void read_rows(const int32_t * rows, size_t n, void * dst) {
         if (n == 0) {
             return;
@@ -550,7 +720,7 @@ struct llama_tensor_stream::impl {
 
         uint8_t * out = (uint8_t *) dst;
 
-        // the cache first
+        // the cache first (rows read ahead by prefetch_rows() are found here)
         misses.clear();
         for (size_t i = 0; i < n; ++i) {
             const int32_t r = rows[i];
@@ -563,54 +733,12 @@ struct llama_tensor_stream::impl {
         }
         const size_t n_hits = n - misses.size();
 
-        // then the file: the misses in file order, adjacent rows in one read
+        // then the file: the misses in file order, adjacent rows in one read (ops: this call's reads only)
+        size_t  n_bytes = 0;
+        int64_t t_read  = 0;
         ops.clear();
-        size_t n_bytes = 0;
-        int64_t t_read = 0;
         if (!misses.empty()) {
-            std::sort(misses.begin(), misses.end(), [](const miss & a, const miss & b) {
-                return a.row < b.row || (a.row == b.row && a.dst < b.dst);
-            });
-            const size_t A = file->alignment;
-            for (size_t m = 0; m < misses.size(); ++m) {
-                const size_t pos = offset + (size_t) misses[m].row * row_size;
-                const size_t lo  = align_down(pos, A);
-                const size_t hi  = align_up(pos + row_size, A);
-                if (!ops.empty() && lo <= ops.back().off + ops.back().len && hi - ops.back().off <= bounce_size) {
-                    ops.back().len  = std::max(ops.back().len, hi - ops.back().off);
-                    ops.back().last = m + 1;
-                } else {
-                    ops.push_back({ lo, hi - lo, m, m + 1 });
-                }
-            }
-            for (const auto & o : ops) {
-                n_bytes += o.len;
-            }
-
-            const int64_t t_read0 = ggml_time_us();
-            cur_dst = out;
-            next_op.store(0);
-            err.clear();
-            const int n_help = (int) std::min<size_t>((size_t) n_threads - 1, ops.size() - 1);
-            if (n_help > 0) {
-                {
-                    std::lock_guard<std::mutex> plk(pool_mutex);
-                    n_active  = n_help;
-                    n_running = n_help;
-                    ++generation;
-                }
-                for (int i = 1; i <= n_help; ++i) {
-                    cv_slot[i].notify_one();
-                }
-            }
-            work(0);
-            if (n_help > 0) {
-                std::unique_lock<std::mutex> plk(pool_mutex);
-                cv_done.wait(plk, [&] { return n_running == 0; });
-            }
-            t_read = ggml_time_us() - t_read0;
-
-            if (!err.empty()) {
+            if (!read_misses(out, n_bytes, t_read)) {
                 LLAMA_LOG_ERROR("%s: %s: %s\n", "llama_tensor_stream", name.c_str(), err.c_str());
                 GGML_ABORT("cannot read the rows of a streamed tensor");
             }
@@ -654,12 +782,17 @@ struct llama_tensor_stream::impl {
             window = format("; last %.0f s: %" PRIu64 " lookups, %.1f %% hits, %.1f MiB read (%.2f MiB/s), %.2f s reading",
                             window_us/1e6, lookups, pct(hits, lookups), w_mib, w_mib/(window_us/1e6), w_read);
         }
+        std::string ahead;
+        if (s.n_prefetch_calls > 0) {
+            ahead = format("; read ahead: %" PRIu64 " rows in %" PRIu64 " reads, %.1f MiB, %.2f s", s.n_prefetch_rows,
+                           s.n_prefetch_reads, s.n_prefetch_bytes/1024.0/1024.0, s.t_prefetch_us/1e6);
+        }
         LLAMA_LOG_INFO("llama_tensor_stream: %s %s: %" PRIu64 " lookups in %" PRIu64 " calls, %.1f %% hits, "
                        "%" PRIu64 " rows read in %" PRIu64 " reads, %.1f MiB, %.2f s reading (%.0f MiB/s, %.0f reads/s "
-                       "while reading), %.2f s in the stream; cache %zu of %zu rows%s\n",
+                       "while reading), %.2f s in the stream; cache %zu of %zu rows%s%s\n",
                        name.c_str(), what, s.n_lookups, s.n_calls, pct(s.n_hits, s.n_lookups), s.n_misses, s.n_reads,
                        mib, t_read, t_read > 0 ? mib/t_read : 0.0, t_read > 0 ? s.n_reads/t_read : 0.0,
-                       s.t_total_us/1e6, cache.size(), cache.capacity, window.c_str());
+                       s.t_total_us/1e6, cache.size(), cache.capacity, ahead.c_str(), window.c_str());
     }
 };
 
@@ -671,6 +804,10 @@ llama_tensor_stream::~llama_tensor_stream() = default;
 
 void llama_tensor_stream::read_rows(const int32_t * rows, size_t n, void * dst) {
     pimpl->read_rows(rows, n, dst);
+}
+
+void llama_tensor_stream::prefetch_rows(const int32_t * rows, size_t n) {
+    pimpl->prefetch_rows(rows, n);
 }
 
 const std::string & llama_tensor_stream::name() const { return pimpl->name; }

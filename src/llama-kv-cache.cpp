@@ -4498,6 +4498,10 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
     return ubatches[i_cur];
 }
 
+const llama_ubatch * llama_kv_cache_context::get_ubatch_next() const {
+    return status == LLAMA_MEMORY_STATUS_SUCCESS && i_cur + 1 < ubatches.size() ? &ubatches[i_cur + 1] : nullptr;
+}
+
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }

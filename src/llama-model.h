@@ -1152,6 +1152,14 @@ struct llama_model {
     // decided from the hyperparameters, before the tensors are created, because the load mode depends on it
     virtual bool streams_lazy_tensors() const { return false; }
 
+    // streamed tensors: start reading the rows the next ubatch will gather (llama_tensor_stream::prefetch_rows), so
+    // the reads run while the current ubatch computes. Called after the current ubatch's inputs are set, its memory
+    // applied, the next one not. A prediction only: the next ubatch's rows are still looked up when its inputs are set
+    // (a missed row is read then), so outputs do not depend on it.
+    virtual void prefetch_streamed(const llama_ubatch & /*next*/, const llama_memory_context_i * /*mctx*/) const {}
+
+    bool has_streamed() const { return !streamed.empty(); }
+
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
     virtual void load_stats  (llama_model_loader & ml) = 0;

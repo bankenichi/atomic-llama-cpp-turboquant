@@ -3192,6 +3192,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     // the n-gram embedding table (build_inp_ple stages its rows)
     bool streams_lazy_tensors() const override { return hparams.ple_n_heads > 0; }
 
+    // the streamed table's rows of a prompt's next ubatch, read while the current one computes
+    void prefetch_streamed(const llama_ubatch & next, const llama_memory_context_i * mctx) const override;
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:

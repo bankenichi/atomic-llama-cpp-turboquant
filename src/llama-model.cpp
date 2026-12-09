@@ -3880,6 +3880,9 @@ bool llama_model_lazy_stream_stats(const llama_model * model, llama_lazy_stream_
         res.t_read_ms  += st.t_read_us/1000.0;
         res.n_cached   += stream->cache_rows();
         res.n_capacity += stream->cache_capacity();
+        res.n_prefetch_rows  += st.n_prefetch_rows;
+        res.n_prefetch_reads += st.n_prefetch_reads;
+        res.t_prefetch_ms    += st.t_prefetch_us/1000.0;
     }
     if (stats) {
         *stats = res;

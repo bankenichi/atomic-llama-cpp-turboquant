@@ -165,6 +165,7 @@ struct run_cfg {
     llama_load_mode load;
     uint64_t        cache;     // bytes
     const char *    n_threads; // LLAMA_LAZY_STREAM_THREADS, nullptr: unset
+    const char *    prefetch = nullptr; // LLAMA_LAZY_STREAM_PREFETCH, nullptr: unset (reading ahead on)
 };
 
 struct run_result {
@@ -272,6 +273,7 @@ static bool decode_all(llama_model * model, capture * cap, std::vector<float> & 
 static run_result run(const std::string & path, const run_cfg & cfg, ggml_backend_dev_t dev, bool gpu) {
     run_result res;
     set_env("LLAMA_LAZY_STREAM_THREADS", cfg.n_threads);
+    set_env("LLAMA_LAZY_STREAM_PREFETCH", cfg.prefetch);
 
     llama_model_params mp = llama_model_default_params();
     ggml_backend_dev_t devs[2] = { dev, nullptr };
@@ -283,6 +285,7 @@ static run_result run(const std::string & path, const run_cfg & cfg, ggml_backen
     mp.progress_callback = silent_progress;
     llama_model * model = llama_model_load_from_file(path.c_str(), mp);
     set_env("LLAMA_LAZY_STREAM_THREADS", nullptr);
+    set_env("LLAMA_LAZY_STREAM_PREFETCH", nullptr);
     if (!model) {
         fprintf(stderr, "%s: cannot load %s\n", cfg.label, path.c_str());
         return res;
@@ -372,7 +375,12 @@ static void run_file(const std::string & path, const char * what, ggml_backend_d
         { "streamed, no cache, 1 thread",      LLAMA_LAZY_MODE_STREAM, LLAMA_LOAD_MODE_AUTO, 0,                  "1"     },
         { "streamed, cache of a few rows",     LLAMA_LAZY_MODE_STREAM, LLAMA_LOAD_MODE_NONE, 400,                "16"    },
         { "streamed, other weights mapped",    LLAMA_LAZY_MODE_STREAM, LLAMA_LOAD_MODE_MMAP, 256ull*1024*1024,   "3"     },
+        { "streamed, no reading ahead",        LLAMA_LAZY_MODE_STREAM, LLAMA_LOAD_MODE_AUTO, 256ull*1024*1024,   nullptr, "0" },
     };
+
+    // the rows read on demand, with and without reading the prompt's next ubatch ahead (default cache)
+    llama_lazy_stream_stats with_ahead = {}, without_ahead = {};
+    bool have_with = false, have_without = false;
 
     for (const auto & cfg : cfgs) {
         const run_result r = run(path, cfg, dev, gpu);
@@ -401,8 +409,17 @@ static void run_file(const std::string & path, const char * what, ggml_backend_d
                   (unsigned long long) s.n_cached, (unsigned long long) s.n_capacity);
             if (cfg.cache == 0) {
                 CHECK(s.n_hits == 0 && s.n_capacity == 0, "%s: %s: cache hits without a cache", what, cfg.label);
+                CHECK(s.n_prefetch_rows == 0, "%s: %s: rows read ahead without a cache", what, cfg.label);
             } else if (cfg.cache >= 1024*1024) {
                 CHECK(s.n_hits > 0, "%s: %s: no cache hits", what, cfg.label);
+                // the prompt's second and third ubatches are read ahead, unless switched off
+                const bool ahead = cfg.prefetch == nullptr;
+                CHECK(ahead ? s.n_prefetch_rows > 0 : s.n_prefetch_rows == 0,
+                      "%s: %s: %llu rows read ahead", what, cfg.label, (unsigned long long) s.n_prefetch_rows);
+                if (cfg.load == LLAMA_LOAD_MODE_AUTO) {
+                    (ahead ? with_ahead : without_ahead) = s;
+                    (ahead ? have_with : have_without) = true;
+                }
             } else {
                 CHECK(s.n_capacity > 0 && s.n_capacity < 8, "%s: %s: a cache of %llu rows, expected a few", what,
                       cfg.label, (unsigned long long) s.n_capacity);
@@ -410,12 +427,26 @@ static void run_file(const std::string & path, const char * what, ggml_backend_d
         }
         printf("  %-34s logits %s, embeddings %s", cfg.label, same_logits ? "equal" : "DIFFER", same_embd ? "equal" : "DIFFER");
         if (stream) {
-            printf("; %llu lookups, %llu hits, %llu rows in %llu reads (%llu bytes), cache %llu of %llu rows",
-                   (unsigned long long) s.n_lookups, (unsigned long long) s.n_hits, (unsigned long long) s.n_misses,
-                   (unsigned long long) s.n_reads, (unsigned long long) s.n_bytes, (unsigned long long) s.n_cached,
+            printf("; %llu lookups, %llu hits, %llu rows in %llu reads (%llu bytes), %llu rows read ahead, cache %llu of "
+                   "%llu rows", (unsigned long long) s.n_lookups, (unsigned long long) s.n_hits,
+                   (unsigned long long) s.n_misses, (unsigned long long) s.n_reads, (unsigned long long) s.n_bytes,
+                   (unsigned long long) s.n_prefetch_rows, (unsigned long long) s.n_cached,
                    (unsigned long long) s.n_capacity);
         }
         printf("\n");
+    }
+
+    // the cache holds every row here, so each distinct row is read once: on demand, or ahead. The rows read ahead
+    // were all needed (the prediction of the next ubatch's rows is exact for a text prompt) iff the two runs read the
+    // same number of rows in all; reading ahead moved them off the critical path
+    if (have_with && have_without) {
+        CHECK(with_ahead.n_misses + with_ahead.n_prefetch_rows == without_ahead.n_misses,
+              "%s: rows read on demand + ahead %llu + %llu, without reading ahead %llu", what,
+              (unsigned long long) with_ahead.n_misses, (unsigned long long) with_ahead.n_prefetch_rows,
+              (unsigned long long) without_ahead.n_misses);
+        CHECK(with_ahead.n_misses < without_ahead.n_misses, "%s: reading ahead saved no read on demand", what);
+        printf("  %-34s %llu of %llu rows read ahead of their ubatch, all of them used\n", "reading ahead",
+               (unsigned long long) with_ahead.n_prefetch_rows, (unsigned long long) without_ahead.n_misses);
     }
 }
 

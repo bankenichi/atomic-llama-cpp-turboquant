@@ -94,6 +94,10 @@ struct llama_memory_context_i {
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 
+    // the ubatch after the current one (not applied yet), or null: the current one is the last, or the memory type
+    // does not say. Read only, to prepare its inputs early (a streamed table's rows, llama_model::prefetch_streamed)
+    virtual const llama_ubatch * get_ubatch_next() const { return nullptr; }
+
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
 

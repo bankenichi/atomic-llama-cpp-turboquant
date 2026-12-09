@@ -1341,8 +1341,11 @@ public:
     std::vector<llama_token> prev;
 };
 
-void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-    const auto & hparams = model.hparams;
+// the table rows of every token of ubatch: idx[i*n_heads + h]; prev: each token's n_gram - 1 predecessors, oldest
+// first, LLAMA_TOKEN_NULL where missing (get_prev_tokens). set_input() and the read ahead of the next ubatch hash alike.
+static void qwen4exp_ple_rows(const llama_hparams & hparams, const llama_ubatch & ub, const std::vector<llama_token> & prev,
+                              std::vector<int32_t> & idx) {
+    const llama_ubatch * ubatch = &ub;
 
     // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row for ggml_get_rows
     // stand in the image token id that the reference hashes, or EOS if the file has no such key
@@ -1362,17 +1365,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
-
-    GGML_ASSERT(mctx != nullptr);
-
-    for (int64_t i = 0; i < n_tokens; ++i) {
-        // the preceding tokens would be ambiguous, see get_prev_tokens()
-        GGML_ASSERT(ubatch->n_seq_id[i] == 1 && "PLE n-gram embeddings do not support tokens shared by multiple sequences");
-    }
-
-    // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
-    mctx->get_prev_tokens(*ubatch, n_prev, prev);
+    idx.resize(n_heads * n_tokens);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
@@ -1401,6 +1394,23 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             }
         }
     }
+}
+
+void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+    const auto & hparams = model.hparams;
+
+    GGML_ASSERT(mctx != nullptr);
+
+    for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
+        // the preceding tokens would be ambiguous, see get_prev_tokens()
+        GGML_ASSERT(ubatch->n_seq_id[i] == 1 && "PLE n-gram embeddings do not support tokens shared by multiple sequences");
+    }
+
+    // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
+    mctx->get_prev_tokens(*ubatch, hparams.ple_ngram_size - 1, prev);
+
+    std::vector<int32_t> idx;
+    qwen4exp_ple_rows(hparams, *ubatch, prev, idx);
 
     if (stage) {
         stage->gather(model.stream_of(model.per_layer_tok_embd), idx.data(), idx.size());
@@ -1414,6 +1424,51 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+}
+
+void llama_model_qwen4exp::prefetch_streamed(const llama_ubatch & next, const llama_memory_context_i * mctx) const {
+    const auto it = streamed.find(per_layer_tok_embd);
+    if (hparams.ple_n_heads == 0 || hparams.ple_ngram_size < 1 || it == streamed.end() || !it->second) {
+        return; // no streamed table, or a model loaded without allocations (no stream)
+    }
+    // an embedding (image) ubatch resolves predecessors by its order, not by position: not predicted
+    if (!next.token || next.is_mixed()) {
+        return;
+    }
+    const auto * mhyb = dynamic_cast<const llama_memory_hybrid_context *>(mctx);
+    if (mhyb == nullptr) {
+        return;
+    }
+    const uint32_t n_prev = (uint32_t) hparams.ple_ngram_size - 1;
+
+    // predecessors before the ubatch come from the KV cells, which hold every ubatch up to the current one
+    std::vector<llama_token> prev;
+    mhyb->get_attn()->get_prev_tokens(next, n_prev, prev);
+
+    // the ubatch's own tokens are not in the cells yet (a lookup there finds the cell before): take them from it
+    if (n_prev > 0) {
+        const auto key = [](llama_seq_id s, llama_pos p) { return ((uint64_t) (uint32_t) s << 32) | (uint32_t) p; };
+        std::unordered_map<uint64_t, llama_token> own;
+        own.reserve(next.n_tokens);
+        for (uint32_t i = 0; i < next.n_tokens; ++i) {
+            if (next.n_seq_id[i] != 1) {
+                return; // set_input() rejects such a ubatch
+            }
+            own[key(next.seq_id[i][0], next.pos[i])] = next.token[i];
+        }
+        for (uint32_t i = 0; i < next.n_tokens; ++i) {
+            for (uint32_t j = 0; j < n_prev; ++j) {
+                const auto f = own.find(key(next.seq_id[i][0], next.pos[i] - (llama_pos) (n_prev - j)));
+                if (f != own.end()) {
+                    prev[(size_t) i*n_prev + j] = f->second;
+                }
+            }
+        }
+    }
+
+    std::vector<int32_t> idx;
+    qwen4exp_ple_rows(hparams, next, prev, idx);
+    it->second->prefetch_rows(idx.data(), idx.size());
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.

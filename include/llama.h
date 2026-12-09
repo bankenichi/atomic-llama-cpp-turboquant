@@ -722,6 +722,9 @@ extern "C" {
         double   t_read_ms;  // wall time of the reads
         uint64_t n_cached;   // rows in the row caches now
         uint64_t n_capacity; // rows the row caches can hold
+        uint64_t n_prefetch_rows;  // rows read ahead of their lookup (a prompt's next ubatch), then found as hits
+        uint64_t n_prefetch_reads; // read operations of those
+        double   t_prefetch_ms;    // wall time of those reads, beside the compute
     };
 
     // Returns false (and zeroed stats) when the model streams no tensor

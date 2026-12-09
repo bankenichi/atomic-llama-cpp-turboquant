@@ -41,7 +41,13 @@ struct llama_tensor_stream {
         uint64_t n_reads    = 0; // read operations (adjacent rows share one)
         uint64_t n_bytes    = 0; // bytes read from the file (whole aligned blocks)
         int64_t  t_read_us  = 0; // wall time of the read phases
-        int64_t  t_total_us = 0; // wall time in read_rows()
+        int64_t  t_total_us = 0; // wall time in read_rows() (waits for a read ahead included)
+
+        uint64_t n_prefetch_calls = 0; // reads ahead that read something (prefetch_rows)
+        uint64_t n_prefetch_rows  = 0; // rows read ahead into the cache (later lookups of them are hits)
+        uint64_t n_prefetch_reads = 0;
+        uint64_t n_prefetch_bytes = 0;
+        int64_t  t_prefetch_us    = 0; // wall time of the reads ahead, on the stream's own thread
     };
 
     // the tensor's data is the n_rows x row_size bytes at offset in the file at path
@@ -55,6 +61,14 @@ struct llama_tensor_stream {
     // copy row rows[i] of the tensor to dst + i*row_size() for i < n; rows may repeat and come in any order
     // aborts if the file cannot be read: a model whose weights cannot be read cannot continue
     void read_rows(const int32_t * rows, size_t n, void * dst);
+
+    // read rows into the cache ahead of their lookup, on the stream's own thread, and return at once: a prompt's next
+    // ubatch's rows while the current one computes. A later read_rows() waits for a read ahead in progress and finds
+    // its rows in the cache. Rows may repeat; one request waits at a time (a newer one replaces it). Nothing is read
+    // without a cache, when the missing rows would not fit in it, or with LLAMA_LAZY_STREAM_PREFETCH=0. A failed read
+    // ahead is logged once and dropped (the read on demand then reports the error). The bytes are the file's, as on
+    // demand: outputs do not change.
+    void prefetch_rows(const int32_t * rows, size_t n);
 
     const std::string & name() const;
     size_t  row_size() const;
