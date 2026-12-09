@@ -234,6 +234,18 @@ def _auto_lines(log_path: str) -> list[str]:
         return [line for line in f if "spec auto: windows by draft length:" in line]
 
 
+def _wait_log(log_path: str, text: str, count: int, timeout: float = 15.0) -> None:
+    # the server's log is written by a thread of its own, behind the responses; stop() ends the process at once, so
+    # wait for the lines first (on a loaded machine the thread can lag by several requests)
+    import time
+    t_end = time.time() + timeout
+    while time.time() < t_end:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            if sum(text in line for line in f) >= count:
+                return
+        time.sleep(0.05)
+
+
 @pytest.mark.parametrize("temperature,top_k", [(0.0, 1), (0.2, 5)])
 def test_draft_auto_keeps_output(temperature: float, top_k: int):
     # --spec-draft-auto picks the draft length of every window (0 to 6 here: --spec-draft-auto-max 6 below n-max 8,
@@ -276,6 +288,7 @@ def test_draft_auto_keeps_output(temperature: float, top_k: int):
             assert res.body["tokens"] == tokens
             drafted += res.body["timings"].get("draft_n", 0)
     assert drafted > 0
+    _wait_log(server.log_path, "spec auto: windows by draft length:", 3 * len(prompts))
     server.stop()
 
     lines = _auto_lines(server.log_path)
@@ -301,6 +314,7 @@ def test_draft_auto_off_switch():
         "prompt": "I believe the meaning of life is", "temperature": 0.0, "top_k": 1, "n_predict": 16})
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
+    _wait_log(server.log_path, "stop processing", 1)  # the request's lines are all out (the log keeps their order)
     server.stop()
     lines = _auto_lines(server.log_path)
     os.remove(server.log_path)
