@@ -77,6 +77,10 @@ struct server_prompt_cache_state {
     // leave allocated draft bytes semantically stale.
     bool draft_synchronized = false;
 
+    // --spec-draft-auto: the draft memory covers only the first n_dft tokens (the slot had left its draft model
+    // behind, see server_slot::spec_lag_from); -1: all of them
+    int32_t n_dft = -1;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -95,6 +99,7 @@ struct server_prompt_cache_load_result {
     bool success = true;
     bool restored = false;
     bool draft_synchronized = false;
+    int32_t n_dft = -1; // see server_prompt_cache_state::n_dft
     std::vector<uint8_t> data_spec;
 };
 
@@ -121,7 +126,8 @@ struct server_prompt_cache {
             size_t state_size_main,
             size_t state_size_drft,
             bool draft_synchronized,
-            std::vector<uint8_t> data_spec);
+            std::vector<uint8_t> data_spec,
+            int32_t n_dft = -1);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.cend() if none
     // lcp: the common prefix of that state with `tokens_new`

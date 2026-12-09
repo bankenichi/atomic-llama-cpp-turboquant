@@ -86,7 +86,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(
         size_t state_size_tgt,
         size_t state_size_dft,
         bool draft_synchronized,
-        std::vector<uint8_t> data_spec) {
+        std::vector<uint8_t> data_spec,
+        int32_t n_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -166,6 +167,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(
             /*.spec =*/ std::move(data_spec),
         },
         /*.draft_synchronized =*/ draft_synchronized,
+        /*.n_dft              =*/ n_dft,
     });
 
     return &states.back();
@@ -296,6 +298,7 @@ server_prompt_cache_load_result server_prompt_cache::load(
 
         result.restored = true;
         result.draft_synchronized = it_best->draft_synchronized;
+        result.n_dft = it_best->n_dft;
         result.data_spec = std::move(it_best->data.spec);
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");

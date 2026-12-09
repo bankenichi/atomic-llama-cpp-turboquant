@@ -54,11 +54,15 @@
 // needs clear evidence (two standard errors of the whole gain, 16 samples of the first position in the request) only
 // while its predicted gain is small; from a gain of 5 % on it is judged like any other move.
 //
-// Quitting: when the best drafted width's predicted rate stays more than 5 % below width 0's for 16 windows at width 0,
-// drafting is off for the slot: shadow drafts get 0.5 % of the time only. Every 256 windows, then 512, 1024, ... (reset
-// by a new request and by a cost regime change) a short burst at the best drafted width tests whether drafting pays
-// again; any move's test passed from width 0 ends it too. (The server need not feed a draft model the windows without
-// a draft call: it leaves it behind and catches it up before the next draft, see server_slot::spec_lag_from.)
+// Quitting, where a shadow draft at width 0 is dear (it costs a quarter of a width-0 window or more: a small target with
+// a separate draft model): when the best drafted width's predicted rate stays more than 5 % below width 0's for 16
+// windows at width 0, drafting is off for the slot: shadow drafts get 0.5 % of the time only, and a short burst at the
+// best drafted width tests whether drafting pays again after 256 of the slot's windows, then 512, 1024, ... (the count
+// runs across requests, so a slot serving short requests still tests; back to 256 after drafting paid again and on a
+// cost regime change); any move's test passed from width 0 ends it too. Where a shadow is cheap, width 0 keeps its
+// shadow drafts (at most 3 % of the time), which bring drafting back within a few dozen windows. (The server need not
+// feed a draft model the windows without a draft call: it leaves it behind and catches it up before the next draft,
+// see server_slot::spec_lag_from.)
 //
 // The controller holds no model or context: the caller reports each window (common_spec_auto_window), so it can be
 // tested on synthetic traces and on replays of measured runs (tests/test-spec-auto.cpp).
@@ -129,6 +133,7 @@ struct common_spec_auto {
     bool    quitting() const { return quit; }        // drafting is off for the slot (bursts excepted)
     int64_t n_quits() const { return quits; }
     int64_t n_bursts() const { return bursts; }
+    int64_t n_bursts_passed() const { return bursts_passed; }
 
     // one line: width, estimates, exploration
     std::string describe() const;
@@ -291,7 +296,8 @@ private:
     // shadow drafts at width 0, accounted apart: the extra time of a shadow window and of the window after it over
     // width 0's own time (a moving average), and the time at width 0 with the shadows' share of it (for the log)
     ema     shadow0;
-    double  shadow0_pend = -1.0; // a shadow window's extra, waiting for the window after it
+    double  shadow0_pend = 0.0;  // a shadow window's extra, waiting for the window after it
+    bool    shadow0_has  = false;
     double  zero_ms      = 0.0;
     double  shadow0_ms   = 0.0;
     double  shadow0_cost() const; // ms a shadow draft adds at width 0
@@ -304,7 +310,16 @@ private:
     int64_t zero_cond_from = -1;  // since when the quit condition holds at width 0 (-1: it does not)
     int64_t quits        = 0;
     int64_t bursts       = 0;
+    int64_t bursts_passed = 0;
+    int64_t burst_shifts = 0;     // the shift count when the burst started
     void    quit_check();         // at a decision at width 0: enter the quit state when its condition held long enough
+    // a burst's own windows: how many, and how many accepted at least k drafted tokens (k up to the burst's width)
+    int32_t burst_win = 0;
+    std::vector<int32_t> burst_acc;
+    // from the burst's own windows (a weak prior) with the acceptance past its width m extrapolated from the last
+    // measured position's conditional acceptance (a burst at m sees only positions up to m): the cumulative acceptance
+    // per position in pr, the best drafted width and its rate
+    int32_t burst_estimate(int32_t m, std::vector<double> & pr, double & rate_best) const;
 
     std::mt19937 rng;
 };

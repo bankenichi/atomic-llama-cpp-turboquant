@@ -301,11 +301,19 @@ def test_draft_auto_keeps_output(temperature: float, top_k: int):
     assert len(lengths) >= 2 and max(lengths) <= 6, lengths
 
 
+def _lag_counts(line: str) -> tuple[int, int]:
+    # "... draft model not fed in N windows, caught up M times (T tokens)": this request's own counts
+    tail = line.split("draft model not fed in ")[1]
+    return int(tail.split()[0]), int(tail.split("caught up ")[1].split()[0])
+
+
 def test_draft_auto_lags_draft_model():
-    # --spec-draft-auto with a separate draft model that pays little here (this pair accepts ~15 %): the slot stops
-    # drafting, and its windows without a draft call are not fed to the draft model, which catches up at once before
-    # the slot drafts again (a shadow draft, a burst) and when the request ends. The output stays the target's own, and
-    # the next requests reuse the caught-up draft context; the per-request log line counts the catch-ups.
+    # --spec-draft-auto with a separate draft model that pays little here (this pair accepts ~15 %, and its draft step
+    # costs about half a target step): the slot stops drafting and quits, its windows without a draft call are not fed
+    # to the draft model, which catches up at once before the slot drafts again (a burst, a shadow draft; the burst
+    # schedule runs across requests). The output stays the target's own; the per-request log line counts this
+    # request's windows not fed and its catch-ups (a request's end feeds nothing: the next one catches up only what it
+    # reuses)
     import os
     import tempfile
     global server
@@ -345,27 +353,28 @@ def test_draft_auto_lags_draft_model():
     lines = _auto_lines(server.log_path)
     os.remove(server.log_path)
     assert len(lines) == 2 * len(prompts), lines
-    catch_ups = sum(int(line.split("draft catch-ups ")[1].split()[0]) for line in lines)
-    zero = sum(int(item.split(":")[1]) for line in lines
-               for item in line.split("windows by draft length:")[1].split(";")[0].split() if item.startswith("0:"))
-    assert zero > 0, lines       # the slot stopped drafting
-    assert catch_ups > 0, lines  # ... and its draft context was caught up
+    counts = [_lag_counts(line) for line in lines]
+    assert counts[0][0] > 0, lines                 # the first request already left the draft model behind
+    assert sum(c for _, c in counts) > 0, lines    # ... and a later draft call caught it up within a request
 
 
-def test_draft_auto_ctx_shift():
-    # a context shift while the draft context is left behind (see test_draft_auto_lags_draft_model): it catches up
-    # first, then both shift; the output is the target's own
+def test_draft_auto_continued_prompt():
+    # a request that continues the last one (its prompt is the last prompt and answer, then more): the draft context
+    # left behind at the last request's end catches up the reused positions when this one starts; the output is the
+    # target's own
     global server
+    first = {"prompt": "Once upon a time there was a little girl who", "temperature": 0.0, "top_k": 1,
+             "n_predict": 160, "ignore_eos": True}
 
     def run() -> list:
-        server.n_ctx = 256
-        server.enable_ctx_shift = True
         server.start()
-        res = server.make_request("POST", "/completion", data={
-            "prompt": "Hello " * 248, "temperature": 0.0, "top_k": 1, "n_predict": 256, "return_tokens": True})
+        res = server.make_request("POST", "/completion", data=first)
         assert res.status_code == 200
-        assert res.body["tokens_predicted"] == 256
-        assert res.body["truncated"] == True
+        res = server.make_request("POST", "/completion", data={
+            "prompt": first["prompt"] + res.body["content"] + " Then", "temperature": 0.0, "top_k": 1,
+            "n_predict": 60, "ignore_eos": True, "return_tokens": True})
+        assert res.status_code == 200
+        assert res.body["timings"]["prompt_n"] < 60  # most of the last prompt and answer (~170 tokens) reused
         server.stop()
         return res.body["tokens"]
 
@@ -376,6 +385,62 @@ def test_draft_auto_ctx_shift():
     server.spec_draft_n_min = None
     server.spec_draft_auto = True
     assert run() == reference
+
+
+def test_draft_auto_parallel_slots():
+    # two slots generating at once share their batches: a slot left behind catches up before its rows are fed with
+    # the other's (the bounded catch-up); both requests complete
+    global server
+    server.n_slots = 2
+    server.spec_draft_n_min = None
+    server.spec_draft_auto = True
+    server.start()
+    tasks = []
+    for prompt in ["I believe the meaning of life is", "Once upon a time there was a little girl who"]:
+        tasks.append((server.make_request, ("POST", "/completion", {
+            "prompt": prompt, "temperature": 0.0, "top_k": 1, "n_predict": 200, "ignore_eos": True})))
+    for _ in range(2):
+        for res in parallel_function_calls(tasks):
+            assert res.status_code == 200
+            assert res.body["tokens_predicted"] == 200
+
+
+def test_draft_auto_ctx_shift():
+    # a context shift while the draft context is left behind (see test_draft_auto_lags_draft_model): the slot has quit
+    # before the first shift (a short prompt, a 256-token context), the draft context catches up first, then both
+    # shift; the output is the target's own
+    import os
+    import tempfile
+    global server
+
+    def run(log: bool) -> list:
+        server.n_ctx = 256
+        server.enable_ctx_shift = True
+        if log:
+            fd, server.log_path = tempfile.mkstemp(suffix=".log")
+            os.close(fd)
+        server.start()
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "Once upon a time there was a little girl who", "temperature": 0.0, "top_k": 1, "n_predict": 400, "ignore_eos": True,
+            "return_tokens": True})
+        assert res.status_code == 200
+        assert res.body["tokens_predicted"] == 400
+        if log:
+            _wait_log(server.log_path, "spec auto: windows by draft length:", 1)
+        server.stop()
+        return res.body["tokens"]
+
+    server.model_draft = None
+    server.spec_type = None
+    reference = run(False)
+    create_server()
+    server.spec_draft_n_min = None
+    server.spec_draft_auto = True
+    assert run(True) == reference
+    with open(server.log_path, encoding="utf-8", errors="replace") as f:
+        shifted = sum("context shift: the draft context caught up first" in line for line in f)
+    os.remove(server.log_path)
+    assert shifted > 0
 
 
 def test_draft_auto_off_switch():

@@ -341,38 +341,68 @@ struct server_slot {
     // A window without a draft call need not feed its batch to a draft model (a draft decode per token for nothing,
     // nearly a target decode's time with a small target): with --spec-draft-auto and a drafter that can catch up from
     // token ids (common_speculative_can_lag), the draft context is left behind from position spec_lag_from (-1: in
-    // step) and fed the skipped tokens at once before the next draft call, a context shift or the request's end
-    llama_pos spec_lag_from = -1;
-    int64_t   spec_lag_n    = 0;                   // catch-ups (for the log)
-    int64_t   spec_lag_tok  = 0;                   // tokens fed by them
+    // step; it holds exactly the positions before it) and fed the skipped tokens at once before the next draft call or
+    // a context shift. At a request's end it stays behind: the next request catches up only the positions it reuses
+    // (at its launch), and a prompt saved to the cache records how far its draft state reaches
+    llama_pos spec_lag_from   = -1;
+    bool      spec_lag_broken = false;             // a catch-up failed: no drafting until the next request
+    int32_t   spec_lag_n      = 0;                 // this request's catch-ups, the tokens they fed, its windows not fed
+    int32_t   spec_lag_tok    = 0;
+    int32_t   spec_lag_win    = 0;
+    bool      spec_step_drafts = false;            // this step verifies a draft (a new one or a replay)
 
     bool spec_lag_ok() const {
         return spec_auto && spec && task && !task->tokens.has_media() &&
                prompt.tokens.pos_next() == (llama_pos) prompt.n_tokens() && common_speculative_can_lag(spec, id);
     }
 
-    // feed the draft context the positions it skipped, up to `end` (-1: every position the target holds); returns the
-    // time it took, ms
+    // feed the draft context the positions it skipped, up to `end` (-1: every position the target holds; never past
+    // --spec-draft-depth-max, beyond which the draft context is not fed anyway); returns the time it took, ms
     double spec_catch_up(llama_pos end = -1) {
         if (spec_lag_from < 0) {
             return 0.0;
         }
+        int32_t n = end < 0 ? prompt.n_tokens() : std::min<int32_t>(prompt.n_tokens(), end);
+        if (spec_depth_max > 0) {
+            n = std::min<int32_t>(n, spec_depth_max + 1);
+        }
+        if (n <= spec_lag_from) {
+            // nothing of the gap is in view (a bound at or before the lag): it stays
+            return 0.0;
+        }
         const int64_t t0 = ggml_time_us();
-        const int32_t n  = end < 0 ? prompt.n_tokens() : std::min<int32_t>(prompt.n_tokens(), end);
         llama_tokens toks;
-        toks.reserve(std::max<int32_t>(0, n - spec_lag_from));
+        toks.reserve(n - spec_lag_from);
         for (int32_t i = spec_lag_from; i < n; ++i) {
             toks.push_back(prompt.tokens[i]);
         }
         const bool ok = common_speculative_catch_up(spec, id, toks.data(), (int32_t) toks.size(), spec_lag_from);
         spec_lag_from = -1;
         spec_lag_n++;
-        spec_lag_tok += (int64_t) toks.size();
+        spec_lag_tok += (int32_t) toks.size();
         if (!ok) {
-            // out of step with the target: its drafts are verified all the same, but it must not be cached
+            // a gap may be left: the draft sequence is dropped, the slot drafts no more in this request, its draft
+            // state is not cached, and the next request rebuilds it with its prompt
+            SLT_WRN(*this, "%s", "draft context catch-up failed: drafting stops for this request\n");
+            if (ctx_dft) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), id, -1, -1);
+            }
+            spec_lag_broken = true;
             spec_context_state.invalidate();
         }
         return (ggml_time_us() - t0) / 1000.0;
+    }
+
+    // a new request's prompt reuses the first n_past positions: the draft context catches up those it skipped (the
+    // rest is dropped with the target's), so a request that does not continue the last one costs nothing here
+    void spec_lag_at_launch(int32_t n_past) {
+        if (spec_lag_from < 0) {
+            return;
+        }
+        if (n_past > spec_lag_from) {
+            spec_catch_up(n_past);
+        }
+        spec_lag_from = -1;
     }
 
     // finish the window in flight (its time ends now); a window of an earlier request reports its acceptance only
@@ -482,7 +512,7 @@ struct server_slot {
         // Only a coherent target/draft pair can export implementation boundary
         // state. A stateless fallback may remain usable after a stateful drafter
         // fails, but that does not make the stale draft memory cacheable.
-        const bool draft_synchronized = spec && spec_lag_from < 0 && spec_context_state.is_synchronized() &&
+        const bool draft_synchronized = spec && spec_context_state.is_synchronized() &&
                 common_speculative_state_is_coherent(spec, id);
         if (draft_synchronized) {
             common_speculative_get_state(spec, id, data_spec);
@@ -493,7 +523,8 @@ struct server_slot {
                 cur_size_tgt,
                 cur_size_dft,
                 draft_synchronized,
-                std::move(data_spec));
+                std::move(data_spec),
+                spec_lag_from);
         if (cur == nullptr) {
             return false;
         }
@@ -513,8 +544,8 @@ struct server_slot {
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
         auto res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
-        if (res.success) {
-            spec_lag_from = -1; // the draft context holds the loaded prompt's state
+        if (res.success && res.restored) {
+            spec_lag_from = res.n_dft; // the draft context holds the loaded prompt's state, as far as it reached
         }
         if (!res.success) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -584,6 +615,10 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_lag_broken = false;
+        spec_lag_n      = 0;
+        spec_lag_tok    = 0;
+        spec_lag_win    = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -775,6 +810,10 @@ struct server_slot {
             return 0;
         }
 
+        if (spec_lag_broken) {
+            return 0;
+        }
+
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
@@ -850,10 +889,6 @@ struct server_slot {
     void release() {
         if (is_processing()) {
             GGML_ASSERT(task);
-
-            // a draft context left behind (--spec-draft-auto, see spec_lag_from) catches up: the next request may
-            // reuse this prompt as its prefix, and a saved prompt carries the draft's state
-            spec_catch_up();
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
@@ -1011,8 +1046,9 @@ struct server_slot {
                     hist += string_format(" %zu:%d", n, spec_auto_hist[n]);
                 }
             }
-            SLT_INF(*this, "spec auto: windows by draft length:%s; now %d; draft catch-ups %lld (%lld tokens)\n",
-                    hist.c_str(), spec_auto->width(), (long long) spec_lag_n, (long long) spec_lag_tok);
+            SLT_INF(*this, "spec auto: windows by draft length:%s; now %d; draft model not fed in %d windows, caught "
+                    "up %d times (%d tokens)\n", hist.c_str(), spec_auto->width(), spec_lag_win, spec_lag_n,
+                    spec_lag_tok);
             SLT_TRC(*this, "spec auto: %s\n", spec_auto->describe().c_str());
         }
 
@@ -1075,6 +1111,7 @@ struct server_slot {
 
         other.prompt = prompt.clone();
         other.spec_context_state = spec_context_state;
+        other.spec_lag_from = spec_lag_from;
         other.init_sampler();
     }
 };
@@ -3551,6 +3588,7 @@ private:
                     }
 
                     size_t nwrite_dft = 0;
+                    slot->spec_catch_up(); // a saved draft state covers every position of the saved prompt
                     if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
                         send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
                         break;
@@ -3624,6 +3662,7 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    slot->spec_lag_from = -1; // the restored draft state is the saved prompt's
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -4083,8 +4122,13 @@ private:
                     return;
                 }
 
-                // Shift context (a draft context left behind catches up first: both shift the same positions)
-                slot.spec_catch_up();
+                // Shift context (a draft context left behind catches up first: both shift the same positions; the
+                // window that ends here is not timed then)
+                if (slot.spec_lag_from >= 0) {
+                    slot.spec_catch_up();
+                    slot.spec_auto_win.w.cost_ok = false;
+                    SLT_INF(slot, "%s", "context shift: the draft context caught up first\n");
+                }
                 int n_keep = slot.task->params.n_keep < 0 ? slot.task->n_tokens() : slot.task->params.n_keep;
 
                 if (add_bos_token) {
@@ -4280,6 +4324,7 @@ private:
             // live draft length: the slot's previous window ends where this step starts (a replay of a partly
             // accepted draft still belongs to it)
             const int64_t t_step = slot.spec_auto ? ggml_time_us() : 0;
+            slot.spec_step_drafts = !slot.spec_draft.empty();
             if (slot.spec_auto && !slot.spec_is_replay) {
                 slot.spec_auto_finish(t_step);
             }
@@ -4356,6 +4401,7 @@ private:
                         };
 
                         drafting.push_back(&slot);
+                        slot.spec_step_drafts = true;
                     }
                 }
             }
@@ -4627,6 +4673,10 @@ private:
 
                                     SLT_DBG(slot, "trying to reuse chunks with size > %d, n_past = %d\n", n_cache_reuse, n_past);
 
+                                    // the chunks move the draft rows with the target's: a draft context left behind
+                                    // catches up first
+                                    slot.spec_catch_up();
+
                                     while (head_c < slot.prompt.tokens.size() &&
                                            head_p < input_tokens.size()) {
 
@@ -4764,6 +4814,8 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        // made during a prompt: its draft state reaches as far as the target's
+                                        slot.spec_lag_from = -1;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -4798,6 +4850,9 @@ private:
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
+
+                        // a draft context left behind by the slot's last request catches up what this one reuses
+                        slot.spec_lag_at_launch(n_past);
 
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
@@ -5320,7 +5375,7 @@ private:
         // --spec-draft-auto: a view of one generating slot whose window has no draft call is not fed to the draft
         // context when it can catch up later (server_slot::spec_lag_from); a slot left behind that shares a view with
         // others catches up before it is fed
-        if (spec_process) {
+        if (spec_process && params_base.speculative.draft.auto_len) {
             llama_seq_id only = -1;
             bool single = true;
             for (const auto & t : batch.view.tokens) {
@@ -5332,11 +5387,14 @@ private:
             }
             if (single && only >= 0 && only < (llama_seq_id) slots.size()) {
                 auto & s = slots[only];
-                if (s.state == SLOT_STATE_GENERATING && s.spec_auto && s.spec_auto_win.active &&
-                        s.spec_auto_win.w.n_req == 0 && s.spec_draft.empty() && s.spec_lag_ok()) {
+                // no draft call in this step: a width-0 window, or one the token budget or the context leaves
+                // undrafted (a request's last tokens, before a context shift)
+                if (s.state == SLOT_STATE_GENERATING && s.spec_auto && !s.spec_step_drafts && s.spec_draft.empty() &&
+                        s.spec_lag_ok()) {
                     if (s.spec_lag_from < 0) {
                         s.spec_lag_from = batch.view.tokens[0].pos[0];
                     }
+                    s.spec_lag_win++;
                     spec_process = false;
                 }
             }

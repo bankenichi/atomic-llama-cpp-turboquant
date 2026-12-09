@@ -128,6 +128,10 @@ static constexpr int64_t QUIT_AFTER  = 16;
 static constexpr int64_t QUIT_FIRST  = 256;
 static constexpr int64_t QUIT_MAX    = 8192;
 static constexpr double  QUIT_BUDGET = 0.005;
+// ... only where a draft call of one step costs QUIT_DEAR of a width-0 window or more: with a cheaper one the shadows
+// (at most SHADOW_BUDGET0 of the time) bring drafting back within a few dozen windows, which bursts 256 windows apart
+// would not
+static constexpr double  QUIT_DEAR   = 0.25;
 // a shadow's extra time at width 0: a moving average over ~5 shadows
 static constexpr double  ALPHA_SHADOW0 = 0.2;
 // the cold phase (a slot's first request, and the COLD_REGIME windows after a cost regime change): decisions every
@@ -385,8 +389,37 @@ common_spec_auto::common_spec_auto(const common_spec_auto_params & p) : params(p
 }
 
 double common_spec_auto::shadow0_cost() const {
-    // before the first one is measured: a draft step (a server's upkeep of the drafter and a catch-up come on top)
-    return std::max(1e-3, shadow0.n > 0 ? shadow0.v : draft_ms(1));
+    // never below the draft call itself (before the first one is measured: just that; a server's upkeep of the drafter
+    // and a catch-up come on top). The samples are signed, so window noise does not lift the average
+    const double step = std::max(1e-3, draft_ms(1));
+    return shadow0.n > 0 ? std::max(step, shadow0.v) : step;
+}
+
+int32_t common_spec_auto::burst_estimate(int32_t m, std::vector<double> & pr, double & rate_best) const {
+    ensure_probs();
+    pr.assign(pr_cur.size(), 0.0);
+    pr[0] = 1.0;
+    const int32_t top = (int32_t) pr.size() - 1;
+    m = std::clamp<int32_t>(m, 1, std::min<int32_t>(top, (int32_t) burst_acc.size() - 1));
+    for (int32_t k = 1; k <= m; ++k) {
+        pr[k] = std::min(pr[k - 1], (burst_acc[k] + 0.5) / (burst_win + 1.0));
+    }
+    // the conditional acceptance of the last measured position carries on
+    const double c = std::clamp(m >= 2 && pr[m - 1] > 1e-6 ? pr[m] / pr[m - 1] : pr[1], 0.0, 1.0);
+    for (int32_t k = m + 1; k <= top; ++k) {
+        pr[k] = pr[k - 1] * c;
+    }
+    int32_t best = -1;
+    rate_best = 0.0;
+    for (int32_t n = std::max<int32_t>(1, params.n_min); n <= params.n_max; ++n) {
+        const double t = ms_of(n, pd_cur);
+        const double v = t > 0.0 ? tokens_of(n, pr) / t : 0.0;
+        if (v > rate_best) {
+            rate_best = v;
+            best      = n;
+        }
+    }
+    return best;
 }
 
 double common_spec_auto::epsilon() const {
@@ -826,8 +859,9 @@ void common_spec_auto::set_width(int32_t n, int32_t len, bool move) {
     }
     if (n > 0) {
         zero_cond_from = -1;
-        if (move) {
-            quit = false; // a decision for a drafted width (a move, or a burst that passed) ends the quit
+        if (move && quit) {
+            quit         = false; // a decision for a drafted width (a move, or a burst that passed) ends the quit
+            quit_backoff = QUIT_FIRST;
         }
     }
     left = len;
@@ -835,6 +869,12 @@ void common_spec_auto::set_width(int32_t n, int32_t len, bool move) {
 
 void common_spec_auto::quit_check() {
     if (quit || params.n_min > 0) {
+        return;
+    }
+    // a cheap shadow: width 0 keeps its shadow drafts. Judged on the draft call of one step (a robust per-width value;
+    // the shadows' measured extra moves with outlier windows)
+    if (draft_ms(1) < QUIT_DEAR * verify_ms(1)) {
+        zero_cond_from = -1;
         return;
     }
     double best = 0.0;
@@ -877,11 +917,10 @@ void common_spec_auto::on_request() {
     probe0_first    = false;
     probe_restarted = false;
     prev_req   = -1;
-    shadow0_pend = -1.0;
+    shadow0_has  = false;
     zero_cond_from = -1;
-    // the back-off starts over with every request
-    quit_backoff = QUIT_FIRST;
-    quit_at      = windows + QUIT_FIRST;
+    // the burst schedule runs on the slot's windows: restarting it with every request kept a slot that had quit off
+    // for every request shorter than the first back-off
     prev_key   = -1; // the request's first window follows the prompt, at another shape
     prev_steps = -1;
     shape_lost = false;
@@ -1034,24 +1073,33 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
 
     // shadow drafts at width 0, accounted apart from width 0's time: a shadow window's time over width 0's, plus the
     // window after it (a drafter's upkeep can spill into it)
+    // a burst's own windows (at its width; a draft cut short counts as not accepted past its end)
+    if (bursting && plan_verify == n_cur && n_cur > 0) {
+        burst_win++;
+        for (int32_t k = 1; k <= n_cur && k < (int32_t) burst_acc.size(); ++k) {
+            burst_acc[k] += w.n_accepted >= k;
+        }
+    }
+
     if (n_cur == 0 && plan_verify == 0 && timed && !first) {
         const double t0 = verify_ms(1);
         zero_ms += w.t_window_ms;
         if (shadowed) {
-            if (shadow0_pend >= 0.0) {
+            if (shadow0_has) {
                 shadow0.add(shadow0_pend, ALPHA_SHADOW0); // two in a row: the first one alone
             }
             shadow0_pend = w.t_window_ms - t0;
+            shadow0_has  = true;
             shadow0_ms  += shadow0_pend;
-        } else if (shadow0_pend >= 0.0) {
+        } else if (shadow0_has) {
             const double spill = w.t_window_ms - t0;
-            shadow0.add(std::max(0.0, shadow0_pend + spill), ALPHA_SHADOW0);
+            shadow0.add(shadow0_pend + spill, ALPHA_SHADOW0);
             shadow0_ms  += spill;
-            shadow0_pend = -1.0;
+            shadow0_has  = false;
         }
-    } else if (shadow0_pend >= 0.0) {
-        shadow0.add(std::max(0.0, shadow0_pend), ALPHA_SHADOW0);
-        shadow0_pend = -1.0;
+    } else if (shadow0_has) {
+        shadow0.add(shadow0_pend, ALPHA_SHADOW0);
+        shadow0_has = false;
     }
     prev_req = w.n_req;
 
@@ -1128,24 +1176,50 @@ void common_spec_auto::decide() {
     const bool cold = is_cold();
     auto blk = [&](int32_t n) { return cold ? std::min(block_len(n), COLD_BLOCK) : block_len(n); };
     if (bursting) {
-        // a burst while drafting is off: drafting resumes when the burst's width passes the test of a move from 0
-        // (which needs little), else the next burst waits twice as long
+        // a burst while drafting is off, judged on its own samples (the request's estimates restarted at its start):
+        // drafting resumes when the best drafted width, its acceptance past the burst's width extrapolated, passes
+        // the test of a move from 0 (which needs little); else the next burst waits twice as long. With a dear drafter
+        // width 1 can lose to width 0 on a text that longer widths draft well: the burst's own width alone would never
+        // pass there
         bursting = false;
         const int32_t here = n_cur;
         const double  r0   = rate(0);
-        const double  g    = r0 > 0.0 ? rate(here) / r0 - 1.0 : 0.0;
-        if (here > 0 && g - Z_FROM_ZERO * gain_se(here, 0, true) > params.min_gain) {
-            quit_backoff = QUIT_FIRST;
+        double r_best = 0.0;
+        std::vector<double> pb;
+        const int32_t best = burst_win > 0 ? burst_estimate(here, pb, r_best) : -1;
+        const double  g    = r0 > 0.0 && best > 0 ? r_best / r0 - 1.0 : 0.0;
+        // the first position's sampling error over the burst's windows
+        const double  se   = best > 0 ? std::sqrt(std::max(0.01, pb[1] * (1.0 - pb[1])) / std::max(1, burst_win)) : 1.0;
+        if (here > 0 && best > 0 && g - Z_FROM_ZERO * se > params.min_gain) {
+            bursts_passed++;
+            // the text changed: the request's estimates start from the burst's windows (the extrapolated positions
+            // with little weight), so the next decisions do not read the old text into the new one
+            for (int32_t k = 1; k < (int32_t) r.size() && k < (int32_t) pb.size(); ++k) {
+                r[k].req_v = pb[k];
+                r[k].fast  = pb[k];
+                r[k].req_n = k <= here ? std::max(burst_win, 2) : 2;
+            }
+            reset_shift();
+            probs_ok = false;
             last_from    = 0; // the burst was the move
             if (probe_restarted) {
                 cost_regime(here + 1);
             }
             probe_restarted = false;
-            set_width(here, blk(here));
+            set_width(best, blk(best), best == here); // ends the quit (and resets the back-off)
+            if (best != here) {
+                quit         = false;
+                quit_backoff = QUIT_FIRST;
+            }
         } else {
             probe_restarted = false;
-            quit_backoff = std::min<int64_t>(2 * quit_backoff, QUIT_MAX);
-            quit_at      = windows + quit_backoff;
+            if (shifts > burst_shifts) {
+                // the text changed during the burst (its test ran early, on few samples): tried again soon
+                quit_at = windows + QUIT_FIRST;
+            } else {
+                quit_backoff = std::min<int64_t>(2 * quit_backoff, QUIT_MAX);
+                quit_at      = windows + quit_backoff;
+            }
             set_width(0, params.block, false);
         }
         return;
@@ -1159,6 +1233,13 @@ void common_spec_auto::decide() {
             if (!w1_measured() && vkeys[1].n >= PROBE0_FIRST && windows - vkeys[1].at <= 1 &&
                 1.0 / std::max(1e-3, vkeys[1].m) >= rate(n_home) * (1.0 + ZERO_GAP)) {
                 left = W1_MIN - PROBE0_FIRST;
+                return;
+            }
+            if (!w1_measured()) {
+                // its own windows leave width 0 short (or gave no reading): home at once, not on the line's value
+                probing = false;
+                probe_restarted = false;
+                set_width(n_home, blk(n_home), false);
                 return;
             }
         }
@@ -1211,16 +1292,24 @@ void common_spec_auto::decide() {
             return;
         }
         if (windows >= quit_at) {
+            // the best drafted width on the current estimates, at least 2: a burst then measures two positions, a
+            // second draft step and a second verify width, so that wider widths' acceptance and costs extrapolate
+            // (a slot that quit early may have timed one draft step only, and the one-key priors overprice width 4)
             int32_t m = -1;
             for (int32_t n = std::max<int32_t>(1, params.n_min); n <= params.n_max; ++n) {
                 if (m < 0 || rate(n) > rate(m)) {
                     m = n;
                 }
             }
+            m = std::max(m, std::min<int32_t>(2, params.n_max));
             if (m > 0) {
                 bursting = true;
                 bursts++;
+                burst_shifts = shifts;
                 probe_restarted = false;
+                // the burst is a fresh look at the text: counted on its own windows
+                burst_win = 0;
+                burst_acc.assign(params.n_max + 2, 0);
                 set_width(m, SETTLE + params.probe, false);
                 return;
             }
@@ -1305,8 +1394,9 @@ std::string common_spec_auto::describe() const {
              (long long) shifts, epsilon());
     s += buf;
     // quitting, and the shadow drafts at width 0: their share of the time spent there and their measured cost each
-    snprintf(buf, sizeof(buf), " %s%lld quits, %lld bursts", quit ? (bursting ? "drafting off (burst), " :
-             "drafting off, ") : "", (long long) quits, (long long) bursts);
+    snprintf(buf, sizeof(buf), " %s%lld quits, %lld bursts (%lld passed)", quit ? (bursting ?
+             "drafting off (burst), " : "drafting off, ") : "", (long long) quits, (long long) bursts,
+             (long long) bursts_passed);
     s += buf;
     if (quit && !bursting) {
         snprintf(buf, sizeof(buf), " (next in %lld windows, back-off %lld)", (long long) std::max<int64_t>(0,
