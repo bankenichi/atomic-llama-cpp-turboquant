@@ -46,9 +46,11 @@ that stops early ran one step more than it produced).
   is accepted, the target's next token shows whether the extra one would have been: a sample of the next position's
   acceptance for one draft step, no verify width. Frequent while that position has few samples, 5 % of the windows
   after that. Exact for greedy and sample-and-match verification (the target's token at that position is the one it
-  samples anyway); off for rejection sampling of a probabilistic draft and for synthetic acceptance. Because the next
-  position is seen sparsely until the length moves there and densely after, its estimate reads low on average; the
-  up-move is judged with one standard error of that estimate added.
+  samples anyway); off for rejection sampling of a probabilistic draft, for synthetic acceptance, and with n-gram
+  drafters (they adapt their own length to how much of their last draft was accepted, and would read the unverified
+  shadow token as rejected). Because the next position is seen sparsely until the length moves there and densely
+  after, its estimate reads low on average (by about half a standard error in the synthetic tests); the up-move is
+  judged with half a standard error of that estimate added, which at an exact tie leans towards the longer length.
 - **Probes.** A neighbour whose verify time was never measured (or not in the last 256 windows) gets a probe block of
   4 windows; otherwise a probe happens with a probability that starts at 25 % per decision and decays to 2 % as the
   estimates settle.
@@ -62,10 +64,18 @@ that stops early ran one step more than it produced).
   window worth considering. The slot's context room and token budget cap each window as before.
 - **Timing.** A window runs from the slot's step start to its next step's start, so its time covers the draft, the
   verify and the server's own work around them. Its time counts only when the batch held this slot's tokens alone (no
-  other slot, no prompt); acceptance always counts. The estimates live with the slot across requests; the first window
-  of a request is not a time sample (its draft may carry the prompt's catch-up rows).
+  other slot, no prompt) and the window needed no checkpoint replay (a target that rolls back by restoring a
+  checkpoint and decoding the accepted part again; recurrent targets whose snapshots cover the draft, such as
+  Flash-Next, never do); acceptance always counts. A time more than 1.3x away from a settled estimate is left out as
+  an outlier (a window slowed by the server's queue) unless three come in a row (a real change). The estimates live
+  with the slot across requests; the first window of a request is not a time sample (its draft may carry the prompt's
+  catch-up rows). Without a usable time in the last four blocks (the slot shares every batch with other slots or
+  prompts), the length holds: nothing would tell the widths apart, and a probe would measure nothing.
 - **Drafters.** Any: the length reaches the drafter as the per-draft cap that already limits drafts to the context
-  room (`common_speculative_draft_params::n_max`). The MTP chained draft now honours that cap too.
+  room (`common_speculative_draft_params::n_max`). The MTP chained draft, which otherwise runs `n_max` steps and has
+  its result truncated, stops at the cap when it is the live length (`n_max_live`); without `--spec-draft-auto` it
+  is unchanged.
+- **Where.** In the server and in `llama-cli`, which runs the server's slots in process.
 
 ### Default: off
 
@@ -87,10 +97,12 @@ parentheses are extrapolated), and the predicted tok/s of every length.
 
 ### Cost
 
-The controller costs about 0.07 us per window (plan and observe, decisions included; `test-spec-auto`), and the
-server adds three clock reads per window. Shadow drafts cost one draft step in 5 % of the windows once settled (about
-0.1-0.4 % of the time on the setups above); probes cost the rate difference of a neighbouring width for 4 windows
-now and then.
+The controller costs about 0.07 us per window (plan and observe, decisions included; printed by `test-spec-auto`), and
+the server adds three clock reads per window. Shadow drafts cost one draft step in 5 % of the windows once settled
+(about 0.1-0.4 % of the time on the setups above); the draft context also processes that step (its KV rows past the
+verified ones are dropped as for any rejected draft token), and an MTP chained draft runs a chain one step longer,
+whose graph shape differs from the plain window's. Probes cost the rate difference of a neighbouring width for 4
+windows now and then.
 
 ### Tests
 
@@ -98,19 +110,29 @@ now and then.
   stops and times; the best fixed length is computed exactly. Scenarios: host-bound costs (best 1), flat costs (best 3,
   4 within 1 %), flat with 4 better than 3 by 2 %, flat with p-min stops, low acceptance (best 0), a block drafter
   (best: the cap), without shadow drafts, with n_max 2. The lengths it picks give at least 98 % of the best fixed
-  length's rate (99.3-99.9 % in the runs), and the trace's own throughput is within 2 % (sampling noise included). After
-  the costs and the acceptance change both ways it settles again within 600 windows (two seeds each). It respects
-  n_min, n_max and the caller's limit, makes no shadow request when not allowed, and is deterministic for a seed.
-- Server (`tools/server/tests/unit/test_speculative.py`): with `--spec-draft-auto` (lengths 0 to 8) the tokens of three
-  prompts, three times each, equal the no-draft run's, greedy and seeded sample-and-match; `--no-spec-draft-auto` keeps
-  drafting.
+  length's rate (99.3-99.9 % in the runs, printed by the test), and the trace's own throughput is within 2 % (sampling
+  noise included). After the costs and the acceptance change both ways it settles again within 600 windows (two seeds
+  each). What a server feeds it besides clean samples: with no usable time at all (shared batches, unknown times) it
+  holds its length without a switch; shared first and alone later, it settles once times come; with one window in 20
+  slowed 2-5x its choices still give >= 98 % and no regime change fires for them; over requests of 60 windows (each
+  first window untimed) it keeps its estimates. It respects n_min, n_max and the caller's limit, makes no shadow
+  request when not allowed, and is deterministic for a seed.
+- Server (`tools/server/tests/unit/test_speculative.py`): with `--spec-draft-auto` (lengths 0 to 6:
+  `--spec-draft-auto-max` 6 below n-max 8) the tokens of three prompts, three times each, equal the no-draft run's,
+  greedy and seeded sample-and-match; each request logs its windows by length, and more than one length is used;
+  with `--no-spec-draft-auto` no such line appears and drafting goes on.
 
 ### Limits
 
 - The verify graph is rebuilt when the width changes (llama keeps one graph per context). Block switching keeps that
   to a few rebuilds per hundred windows; with `--spec-draft-p-min` the verify width already varied per window before.
 - With several slots generating at once, a window's time is shared, so time samples come only from steps where the
-  slot was alone in the batch; acceptance is per slot.
+  slot was alone in the batch; a slot that is never alone keeps its starting length (min(2, max)). Acceptance is per
+  slot.
+- The greedy-equality server test compares a draft run with a no-draft run on a small model; the verify batch's
+  numerics could make such a comparison differ at a near-tie on another machine (as it does on the large model
+  above), as for every existing draft-vs-no-draft test.
+- `--spec-draft-n-min` above the longest live length discards every draft (warned at start).
 - Model-free: it does not know about an expert cache's hit rate; it measures the window times that result.
 
 ## 2. Reading a streamed table ahead (`--lazy-mode stream`)
@@ -133,19 +155,53 @@ Now, once a ubatch's inputs are set and before it computes, the next ubatch of t
   for a read ahead in progress and finds its rows cached.
 
 Outputs do not change: the next ubatch still looks every row up when its inputs are set (a row the prediction missed
-is read then), and a cached row holds the file's bytes. Nothing is read ahead without a row cache, when the missing
-rows would not fit in it, or with `LLAMA_LAZY_STREAM_PREFETCH=0`. A failed read ahead is logged once and dropped (a
-read on demand of the same rows reports the error). The statistics lines add "read ahead: rows, reads, MiB, s", and
-`llama_lazy_stream_stats` gained `n_prefetch_rows`, `n_prefetch_reads` and `t_prefetch_ms` (at the end of the
-struct).
+is read then), and a cached row holds the file's bytes. Nothing is read ahead (and nothing predicted) without a row
+cache, when the request's rows would not fit in it, or with `LLAMA_LAZY_STREAM_PREFETCH=0`. A failed read ahead is
+logged once and dropped (a read on demand of the same rows reports the error); an exception on the read-ahead thread
+stops reading ahead with a warning. The statistics lines add "read ahead: rows, reads, MiB, s". Rows read ahead
+count as read ahead, not as used: a mispredicted row is read and never looked up. `t_total_us` ("time in the stream")
+now includes a lookup's wait for a read ahead in progress, and the statistics calls take the stream's lock, so they
+wait for a read in progress too.
+
+API: `llama_lazy_stream_stats` gained `n_prefetch_rows`, `n_prefetch_reads` and `t_prefetch_ms` at the end of the
+struct. The function fills the whole struct, so a program built against the old header must be rebuilt (the struct
+has no size field).
 
 Not covered: the first ubatch of each decode call (its tokens are known only to the caller), and decode steps (their
 rows depend on the token just sampled).
 
-**Test** (`test-lazy-stream`): a run without reading ahead was added; in every run with a cache the prompt's second
+**Tests.** `test-lazy-stream`: a run without reading ahead was added; in every run with a cache the prompt's second
 and third ubatches are read ahead (74 of the 146 rows of the fixture), and all of them are used (rows read on demand
 plus rows read ahead equal the rows read on demand without reading ahead); logits and n-gram embeddings stay equal
-byte for byte to the mapped table in every configuration.
+byte for byte to the mapped table in every configuration. `test-tensor-stream`: rows read ahead are the file's; a
+thread reading ahead run after run beside a thread reading the same runs on demand reads every row once in all; a
+stream destroyed with a request waiting or a read in flight shuts down; nothing is read ahead without a cache, beyond
+its size, or when switched off.
+
+## Review
+
+An independent review (Claude Sonnet 5.5, read-only,
+[`reviews/2026-12-spec-auto-stream-prefetch--claude-sonnet-5.5.md`](reviews/2026-12-spec-auto-stream-prefetch--claude-sonnet-5.5.md),
+committed unedited) approved with should-fix items. Outcomes (fixes in `90ef7bb8b`):
+
+| Item | Outcome |
+|---|---|
+| S1 the MTP chained draft changed without `--spec-draft-auto` | Fixed: it stops at the cap only when the cap is the live length (`n_max_live`); unchanged otherwise |
+| S2 with no usable window time the controller probes forever on priors | Fixed: without a usable time in the last four blocks the length holds; tested (shared batches, unknown times, shared then alone) |
+| S3 a checkpoint replay's time attributed to the first verify's width | Fixed: a window that needed a replay is not a time sample (its acceptance counts); does not arise on targets whose recurrent snapshots cover the draft |
+| S4 the server-side failure modes and the integration untested | `test-spec-auto`: shared batches, unknown and slowed times, request boundaries; the server test checks the controller's per-request line (more than one length used, none with the off switch); the "0 to 8" comment corrected; the overhead bound loosened to 50 us |
+| M1 the up-move bonus leans to longer drafts at ties | Halved to half a standard error (about the measured bias); the lean at exact ties documented |
+| M2 unrelated server work in window times | Fixed: an isolated time more than 1.3x from a settled estimate is left out (three in a row count); tested with one window in 20 slowed 2-5x |
+| M3 a planned window that never runs counted in the histogram | Fixed: counted when verified |
+| M4 `--spec-draft-n-min` above the longest live length disables drafting | Warned at start; documented |
+| M5 the flag listed for `llama-cli` | Kept: `llama-cli` runs the server's slots in process, so the controller runs there too (documented) |
+| M6 n-gram drafters read a shadow token as rejected | Fixed: no shadow drafts with n-gram drafters |
+| M7 `llama_lazy_stream_stats` grew without a size field | Documented: rebuild against the new header |
+| M8 the prediction runs when nothing will be read ahead | Fixed: `prefetch_enabled()` checked first |
+| M9 an exception on the read-ahead thread ends the process; the fit check ignored cached rows | Fixed: caught, reading ahead stops with a warning; a request must fit in the cache as a whole |
+| M10 statistics wording and lock waits | Comments reworded; the waits documented |
+| M11 no concurrency test of the read ahead | `test-tensor-stream`: read ahead beside reads on demand on two threads, a stream destroyed with a request waiting or in flight |
+| M12 the shadow draft's draft-side cost; unverified figures | Cost section extended; the figures are printed by `test-spec-auto` |
 
 ## Validation on a GPU
 
