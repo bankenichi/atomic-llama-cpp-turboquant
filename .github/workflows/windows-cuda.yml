@@ -25,7 +25,8 @@ name: Windows CUDA build
 # compiled so far under a new timestamped key; the next run of the same architecture set restores it.
 #
 # Inputs from outside the repository: the four actions are pinned to commits; NVIDIA's archives are
-# checked against the sha256 values NVIDIA publishes; Ninja is the one Visual Studio installs on the
+# checked against the sha256 values NVIDIA publishes; ccache.exe against the sha256 of the compiler-cache
+# action's own metadata for the same release; Ninja is the one Visual Studio installs on the
 # runner image; BoringSSL is fetched at a pinned commit; the prebuilt web UI is checked against the
 # sha256 recorded below (the bucket's own .sha256 file only detects corruption).
 
@@ -175,12 +176,38 @@ jobs:
           "CUDAToolkit_ROOT=$env:CUDA_ROOT" >> $env:GITHUB_ENV
           "$env:CUDA_ROOT\bin"             >> $env:GITHUB_PATH
 
+      - name: Install ccache
+        # The binary the compiler-cache action below would install itself (the release and the ccache.exe sha256
+        # of its dist/restore/metadata.json). The action unpacks that zip with `unzip` from Git's shell, which the
+        # windows-2022 image no longer has from version 20261207 on (exit 127, the whole job failed in that step);
+        # with ccache already on PATH the action's install mode `detect` uses it and unpacks nothing.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '4.13.6'
+          $sha = '1f285645553e61463b000c6c440301724894b4ba0174dbef6b4818d54b54b68d'
+          $tmp = Join-Path $env:RUNNER_TEMP 'ccache-dl'
+          $bin = Join-Path $env:RUNNER_TEMP 'ccache-bin'
+          New-Item -ItemType Directory -Force $tmp, $bin | Out-Null
+          $zip = Join-Path $tmp "ccache-$ver-windows-x86_64.zip"
+          curl.exe -fsSL --retry 3 -o $zip "https://github.com/ccache/ccache/releases/download/v$ver/ccache-$ver-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'download failed: ccache' }
+          tar -xf $zip -C $tmp
+          if ($LASTEXITCODE -ne 0) { throw 'extract failed: ccache' }
+          $exe = Join-Path $tmp "ccache-$ver-windows-x86_64\ccache.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          if ($hash -ne $sha) { throw "sha256 mismatch: ccache.exe ($hash)" }
+          Copy-Item $exe $bin
+          $bin >> $env:GITHUB_PATH
+          & (Join-Path $bin 'ccache.exe') --version | Select-Object -First 1
+
       - name: Compiler cache
         # ggml-org/ccache-action v1.2.24 (the version upstream llama.cpp uses), pinned to its commit
         uses: ggml-org/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d
         with:
           key: ${{ steps.meta.outputs.ccache_key }}
           variant: ccache
+          install: detect
           max-size: 4G
           evict-old-files: 7d
 
