@@ -8,6 +8,8 @@
 //   - deliver within 2 % of the best fixed length's throughput once settled (exploration included);
 //   - settle again after the costs and the acceptance change (regime change), both ways;
 //   - work without shadow drafts (rejection sampling) and respect n_min, n_max and the caller's limit;
+//   - hold its length while no window time is usable (shared batches, unknown times) instead of probing, settle once
+//     times come, shrug off windows slowed by unrelated work, and carry its estimates across requests;
 //   - be deterministic for a seed, and cost far less than a microsecond-scale budget per window.
 
 #include "speculative-auto.h"
@@ -136,9 +138,13 @@ struct run_stats {
     }
 };
 
-// run windows [0, n) of the scenario chosen by `pick(i)`, collecting stats for windows >= from
+// run windows [0, n) of the scenario chosen by `pick(i)`, collecting stats for windows >= from; `edit` changes what
+// the controller is told about window i (a server's shared batches, unknown or slowed times, request boundaries)
+using window_edit = std::function<void(int, common_spec_auto &, common_spec_auto_window &, double &)>;
+
 run_stats drive(common_spec_auto & ctl, sim & sm, int n, int from, int n_max, bool shadow_ok,
-                const std::function<const scenario &(int)> & pick, int limit = 1 << 20) {
+                const std::function<const scenario &(int)> & pick, int limit = 1 << 20,
+                const window_edit & edit = nullptr) {
     run_stats st;
     st.at_width.assign(n_max + 1, 0);
     for (int i = 0; i < n; ++i) {
@@ -146,7 +152,10 @@ run_stats drive(common_spec_auto & ctl, sim & sm, int n, int from, int n_max, bo
         const auto plan = ctl.plan(limit, shadow_ok);
         int tokens = 0;
         double ms = 0.0;
-        const auto w = sm.run(s, plan, tokens, ms);
+        auto w = sm.run(s, plan, tokens, ms);
+        if (edit) {
+            edit(i, ctl, w, ms);
+        }
         ctl.observe(w);
         if (i >= from) {
             st.tokens += tokens;
@@ -293,6 +302,70 @@ void test_regime(const scenario & a, const scenario & b, int n_min, int n_max, c
     }
 }
 
+// what a server can feed the controller besides clean samples
+void test_server_conditions() {
+    const scenario fl = flat();
+    const scenario hb = host_bound();
+
+    // no usable time at all (the slot always shares its batches): the length holds, no probing back and forth
+    for (const bool unknown : { false, true }) {
+        common_spec_auto ctl(params_for(0, 6));
+        sim sm(31);
+        drive(ctl, sm, 3000, 0, 6, true, [&](int) -> const scenario & { return fl; }, 1 << 20,
+              [&](int, common_spec_auto &, common_spec_auto_window & w, double &) {
+                  if (unknown) { w.t_window_ms = -1.0; } else { w.cost_ok = false; }
+              });
+        printf("%-34s width %d, %lld switches in 3000 windows\n", unknown ? "times unknown" : "batches always shared",
+               ctl.width(), (long long) ctl.n_switches());
+        CHECK(ctl.width() == 2 && ctl.n_switches() <= 2, "%s: width %d after %lld switches (expected to hold 2)",
+              unknown ? "unknown times" : "shared batches", ctl.width(), (long long) ctl.n_switches());
+    }
+
+    // shared batches first, then the slot alone: it settles once times come
+    {
+        common_spec_auto ctl(params_for(0, 6));
+        sim sm(32);
+        const auto st = drive(ctl, sm, 6000, 2000, 6, true, [&](int) -> const scenario & { return hb; }, 1 << 20,
+                              [&](int i, common_spec_auto &, common_spec_auto_window & w, double &) {
+                                  if (i < 1000) { w.cost_ok = false; }
+                              });
+        report("shared, then alone (host-bound)", hb, st, 0, 6);
+        CHECK(choice_ratio(hb, st, 0, 6) >= 0.98, "shared then alone: %.4f of the best", choice_ratio(hb, st, 0, 6));
+    }
+
+    // one window in 20 slowed 2-5x by unrelated work (the server's queue): the choice holds up and no regime change
+    // fires for it
+    for (const scenario * s : { &hb, &fl }) {
+        common_spec_auto ctl(params_for(0, 6));
+        sim sm(33);
+        std::mt19937 rng(34);
+        const auto st = drive(ctl, sm, 6000, 1000, 6, true, [&](int) -> const scenario & { return *s; }, 1 << 20,
+                              [&](int, common_spec_auto &, common_spec_auto_window & w, double & ms) {
+                                  if (rng() % 20 == 0) {
+                                      const double f = 2.0 + 3.0 * (rng() % 1000) / 1000.0;
+                                      w.t_window_ms = w.t_draft_ms + (w.t_window_ms - w.t_draft_ms) * f;
+                                      ms = w.t_window_ms;
+                                  }
+                              });
+        const std::string label = std::string("slow windows (") + s->name + ")";
+        report(label.c_str(), *s, st, 0, 6);
+        CHECK(choice_ratio(*s, st, 0, 6) >= 0.98, "%s: %.4f of the best", label.c_str(), choice_ratio(*s, st, 0, 6));
+        CHECK(ctl.n_regime_changes() <= 2, "%s: %lld regime changes", label.c_str(), (long long) ctl.n_regime_changes());
+    }
+
+    // requests of 60 windows: each request's first window is untimed (on_request), the estimates carry over
+    {
+        common_spec_auto ctl(params_for(0, 6));
+        sim sm(35);
+        const auto st = drive(ctl, sm, 6000, 1000, 6, true, [&](int) -> const scenario & { return fl; }, 1 << 20,
+                              [&](int i, common_spec_auto & c, common_spec_auto_window &, double &) {
+                                  if (i % 60 == 0) { c.on_request(); }
+                              });
+        report("requests of 60 windows (flat)", fl, st, 0, 6);
+        CHECK(choice_ratio(fl, st, 0, 6) >= 0.98, "requests: %.4f of the best", choice_ratio(fl, st, 0, 6));
+    }
+}
+
 void test_limits() {
     // n_max and the caller's limit bound the plan; n_min bounds the width
     common_spec_auto ctl(params_for(1, 4));
@@ -366,8 +439,9 @@ void test_overhead() {
     }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / ws.size();
     printf("controller cost: %.3f us per window (plan + observe, decisions included; sink %lld)\n", us, (long long) sink);
-    // the shortest windows measured on this hardware are ~6 ms (all on the device): 1 % of that is 60 us
-    CHECK(us < 20.0, "controller cost %.3f us per window", us);
+    // the shortest windows measured are ~6 ms (everything on the device): 1 % of that is 60 us; a loaded or
+    // unoptimized build stays far below this bound
+    CHECK(us < 50.0, "controller cost %.3f us per window", us);
 }
 
 void test_estimates() {
@@ -448,6 +522,7 @@ int main() {
     test_regime(fl, hb, 0, 6, "regime: flat -> host-bound");
     test_regime(hb, fl, 0, 6, "regime: host-bound -> flat");
 
+    test_server_conditions();
     test_limits();
     test_determinism();
     test_estimates();

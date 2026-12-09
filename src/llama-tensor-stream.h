@@ -44,7 +44,8 @@ struct llama_tensor_stream {
         int64_t  t_total_us = 0; // wall time in read_rows() (waits for a read ahead included)
 
         uint64_t n_prefetch_calls = 0; // reads ahead that read something (prefetch_rows)
-        uint64_t n_prefetch_rows  = 0; // rows read ahead into the cache (later lookups of them are hits)
+        uint64_t n_prefetch_rows  = 0; // rows read ahead into the cache (a lookup of one is a hit; a mispredicted row
+                                       // is read ahead and never looked up)
         uint64_t n_prefetch_reads = 0;
         uint64_t n_prefetch_bytes = 0;
         int64_t  t_prefetch_us    = 0; // wall time of the reads ahead, on the stream's own thread
@@ -69,6 +70,10 @@ struct llama_tensor_stream {
     // ahead is logged once and dropped (the read on demand then reports the error). The bytes are the file's, as on
     // demand: outputs do not change.
     void prefetch_rows(const int32_t * rows, size_t n);
+
+    // whether prefetch_rows() can read anything (a cache, reading ahead not switched off): callers skip predicting
+    // rows otherwise
+    bool prefetch_enabled();
 
     const std::string & name() const;
     size_t  row_size() const;

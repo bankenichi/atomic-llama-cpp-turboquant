@@ -29,6 +29,7 @@
 // tested on synthetic traces (tests/test-spec-auto.cpp).
 
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -96,10 +97,12 @@ private:
         std::vector<double>  v;
         std::vector<int32_t> n;     // samples
         std::vector<int64_t> at;    // window of the last sample
+        std::vector<int32_t> run;   // consecutive samples far from the settled value (see admit)
         double prior_slope = 0.25;  // relative change per key when one key is known
         bool   proportional = false;// with one key known: value proportional to the key (draft steps)
         void   init(int32_t n_keys, double slope, bool prop);
         void   add(int32_t key, double y, double alpha);
+        bool   admit(int32_t key, double y); // false: an isolated outlier of a settled value, not to be added
         double eval(int32_t key) const;
         bool   known(int32_t key) const { return key >= 0 && key < (int32_t) n.size() && n[key] > 0; }
     };
@@ -141,6 +144,9 @@ private:
     int32_t ref_key   = -1;
     double  ref_v     = 0.0;
     int32_t n_since_regime = 0;
+
+    // the window of the last usable time sample: without recent ones the length holds (see decide)
+    int64_t last_cost_at = std::numeric_limits<int64_t>::min() / 2;
 
     std::mt19937 rng;
 };

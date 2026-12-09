@@ -229,10 +229,18 @@ def test_draft_window_keeps_output():
     assert res.body["tokens"] == tokens_full
 
 
+def _auto_lines(log_path: str) -> list[str]:
+    with open(log_path, encoding="utf-8", errors="replace") as f:
+        return [line for line in f if "spec auto: windows by draft length:" in line]
+
+
 @pytest.mark.parametrize("temperature,top_k", [(0.0, 1), (0.2, 5)])
 def test_draft_auto_keeps_output(temperature: float, top_k: int):
-    # --spec-draft-auto picks the draft length of every window (0 to 8 here, with shadow drafts one token past it);
-    # whatever it picks, the output is the target's own: greedy, and seeded sample-and-match
+    # --spec-draft-auto picks the draft length of every window (0 to 6 here: --spec-draft-auto-max 6 below n-max 8,
+    # with shadow drafts one token past it); whatever it picks, the output is the target's own: greedy, and seeded
+    # sample-and-match. The per-request log line shows that the controller ran and tried more than one length.
+    import os
+    import tempfile
     global server
     prompts = [
         "I believe the meaning of life is",
@@ -257,6 +265,8 @@ def test_draft_auto_keeps_output(temperature: float, top_k: int):
     create_server()
     server.spec_draft_n_min = None  # the controller may also stop drafting (length 0)
     server.spec_draft_auto = True
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
     server.start()
     drafted = 0
     for _ in range(3):  # later requests start from the slot's estimates
@@ -266,17 +276,35 @@ def test_draft_auto_keeps_output(temperature: float, top_k: int):
             assert res.body["tokens"] == tokens
             drafted += res.body["timings"].get("draft_n", 0)
     assert drafted > 0
+    server.stop()
+
+    lines = _auto_lines(server.log_path)
+    os.remove(server.log_path)
+    assert len(lines) == 3 * len(prompts), lines
+    lengths = set()
+    for line in lines:
+        hist = line.split("windows by draft length:")[1].split(";")[0]
+        lengths |= {int(item.split(":")[0]) for item in hist.split()}
+    assert len(lengths) >= 2 and max(lengths) <= 6, lengths
 
 
 def test_draft_auto_off_switch():
-    # --no-spec-draft-auto is the default: the draft length stays n_max
+    # --no-spec-draft-auto (the default): no controller, the drafter drafts up to n-max as before
+    import os
+    import tempfile
     global server
     server.spec_draft_auto = False
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
     server.start()
     res = server.make_request("POST", "/completion", data={
         "prompt": "I believe the meaning of life is", "temperature": 0.0, "top_k": 1, "n_predict": 16})
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
+    server.stop()
+    lines = _auto_lines(server.log_path)
+    os.remove(server.log_path)
+    assert lines == []
 
 
 def test_slot_ctx_not_exceeded():

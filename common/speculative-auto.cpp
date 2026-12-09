@@ -14,6 +14,11 @@ static constexpr double ALPHA_COST = 0.15; // times: ~6 windows of memory (wall 
 // with the slow ones
 static constexpr double ALPHA_R1_FAST   = 1.0/16;
 static constexpr double COST_JUMP       = 1.3;  // the current width's time moved by this factor
+static constexpr double  OUTLIER        = 1.3; // a time sample this factor away from a settled estimate is an outlier
+static constexpr int32_t OUTLIER_RUN    = 3;   // ... unless this many come in a row
+
+// the up-move adds this many standard errors of the next position's acceptance (see rate_up)
+static constexpr double UP_BONUS_SE     = 0.5;
 static constexpr int32_t REGIME_MIN_WINDOWS = 24;
 
 // shadow drafts: frequent while the next position's acceptance has few samples, then this often
@@ -32,8 +37,25 @@ void common_spec_auto::curve::init(int32_t n_keys, double slope, bool prop) {
     v.assign(n_keys, 0.0);
     n.assign(n_keys, 0);
     at.assign(n_keys, std::numeric_limits<int64_t>::min() / 2);
+    run.assign(n_keys, 0);
     prior_slope  = slope;
     proportional = prop;
+}
+
+bool common_spec_auto::curve::admit(int32_t key, double y) {
+    // A window slowed by unrelated work (the server's queue, a skipped step) is far from a settled value and alone:
+    // it is left out. Values far from it OUTLIER_RUN times in a row are a real change and count from then on. The
+    // width measured continuously would otherwise collect such windows and its rarely probed neighbours would not,
+    // which biases the comparison.
+    if (key < 0 || key >= (int32_t) v.size() || n[key] < 3) {
+        return true;
+    }
+    const double ratio = y / v[key];
+    if (ratio <= OUTLIER && ratio >= 1.0 / OUTLIER) {
+        run[key] = 0;
+        return true;
+    }
+    return ++run[key] >= OUTLIER_RUN;
 }
 
 void common_spec_auto::curve::add(int32_t key, double y, double alpha) {
@@ -213,8 +235,9 @@ double common_spec_auto::rate(int32_t n) const {
 double common_spec_auto::rate_up() const {
     // The acceptance one position past the current length is sampled sparsely here (shadow drafts) and densely once
     // the length moves there, so a low estimate persists and a high one is corrected at once: judged at face value it
-    // reads low on average. It is judged with one standard error of its estimate added (at most up to the position
-    // before it), so an uncertain next length gets tried and then measured directly.
+    // reads low on average (by about half a standard error in the synthetic tests). It is judged with half a standard
+    // error added (at most up to the position before it), so an uncertain next length gets tried and then measured
+    // directly; at an exact tie this leans towards the longer length.
     const int32_t k = n_cur + 1;
     const double  t = expected_ms(k);
     if (t <= 0.0) {
@@ -223,7 +246,7 @@ double common_spec_auto::rate_up() const {
     const double p     = prob_r(k);
     const double n_eff = std::min<double>(k < (int32_t) r.size() ? r[k].n : 0, (2.0 - ALPHA_ACC) / ALPHA_ACC);
     const double se    = std::sqrt(std::max(p * (1.0 - p), 0.01) / std::max(1.0, n_eff));
-    const double bonus = std::max(0.0, std::min(se, prob_r(k - 1) - p));
+    const double bonus = std::max(0.0, std::min(UP_BONUS_SE * se, prob_r(k - 1) - p));
     return (expected_tokens(k) + bonus) / t;
 }
 
@@ -279,10 +302,11 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
     // rebuild) do not count
     if (w.cost_ok && w.t_window_ms > 0.0 && !first && !switched) {
         const int32_t key = w.n_verified + 1;
-        const double  t_v = w.t_window_ms - std::max(0.0, w.t_draft_ms);
-        if (t_v > 0.0 && key < (int32_t) verify.v.size()) {
+        const double t_v = w.t_window_ms - std::max(0.0, w.t_draft_ms);
+        if (t_v > 0.0 && key < (int32_t) verify.v.size() && verify.admit(key, t_v)) {
             verify.add(key, t_v, ALPHA_COST);
             verify.at[key] = windows;
+            last_cost_at   = windows;
             // the current width's time against its value when it had settled: when it moved by COST_JUMP, every
             // width's time probably moved (a longer context, another load on the device, a warmer cache), and by
             // how much depends on the width (host-bound or not). The others then count as unmeasured: they are
@@ -309,7 +333,7 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
         }
         if (w.t_draft_ms > 0.0 && w.n_req > 0) {
             const int32_t steps = w.n_drafted < w.n_req ? w.n_drafted + 1 : w.n_req;
-            if (steps < (int32_t) draft.v.size()) {
+            if (steps < (int32_t) draft.v.size() && draft.admit(steps, w.t_draft_ms)) {
                 draft.add(steps, w.t_draft_ms, ALPHA_COST);
                 draft.at[steps] = windows;
             }
@@ -338,6 +362,13 @@ void common_spec_auto::decide() {
     if (probing) {
         probing = false;
         set(n_home, params.block);
+        return;
+    }
+
+    // no usable time lately (the slot shares every batch with other slots or prompts): the costs are unknown and a
+    // probe would measure nothing, so the length holds until times come again
+    if (windows - last_cost_at > 4 * (int64_t) params.block) {
+        set(n_cur, params.block);
         return;
     }
 

@@ -206,6 +206,10 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // n_max is the live draft length of this window (--spec-draft-auto): drafters that run a fixed number of steps
+    // regardless of the cap (the MTP chained draft) stop at it too. Without it the cap only truncates the result.
+    bool n_max_live = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

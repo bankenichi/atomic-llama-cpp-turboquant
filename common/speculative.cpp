@@ -3386,10 +3386,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return false;
         }
 
-        // the loop's step count: it stops once min(n_max, LAB_SPEC_DRAFT_N_MAX) tokens are drafted (at least one),
-        // and at the caller's per-draft cap (context room, the live draft length) as the loop does
+        // the loop's step count: it stops once min(n_max, LAB_SPEC_DRAFT_N_MAX) tokens are drafted (at least one);
+        // with the live draft length (--spec-draft-auto) also at the caller's cap, so a shorter window drafts fewer
+        // steps (otherwise the cap only truncates the result, as before)
         int32_t n_draft = std::max(1, std::min((int) params.n_max, common_lab_knob("LAB_SPEC_DRAFT_N_MAX", params.n_max)));
-        if (dp.n_max > 0) {
+        if (dp.n_max_live && dp.n_max > 0) {
             n_draft = std::min(n_draft, dp.n_max);
         }
         const int32_t n_catch = d.pending ? d.n_valid : 0;

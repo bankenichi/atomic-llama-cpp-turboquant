@@ -335,6 +335,7 @@ struct server_slot {
     } spec_auto_win;
     std::vector<int32_t> spec_auto_hist;           // this request's windows by verify length
     int64_t spec_auto_t_log = 0;                   // the last periodic log line
+    bool    spec_auto_shadow = true;               // shadow drafts allowed by the drafters (see the slot init)
 
     // finish the window in flight (its time ends now); a window of an earlier request reports its acceptance only
     void spec_auto_finish(int64_t now) {
@@ -362,10 +363,6 @@ struct server_slot {
         a.t0         = now;
         a.task_id    = task ? task->id : -1;
         a.active     = true;
-        if ((size_t) plan.n_verify >= spec_auto_hist.size()) {
-            spec_auto_hist.resize(plan.n_verify + 1, 0);
-        }
-        spec_auto_hist[plan.n_verify]++;
         return plan.n_req;
     }
 
@@ -384,6 +381,10 @@ struct server_slot {
         a.w.cost_ok = !a.shared && batch_size == n_verified + 1;
         a.active    = false;
         a.done      = true;
+        if ((size_t) a.w.n_verify >= spec_auto_hist.size()) {
+            spec_auto_hist.resize(a.w.n_verify + 1, 0);
+        }
+        spec_auto_hist[a.w.n_verify]++;
     }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -1767,11 +1768,26 @@ private:
                 ap.n_max = std::min(params_base.speculative.draft.auto_max, common_speculative_n_max(spec.get()));
                 ap.n_min = std::max(0, std::min(params_base.speculative.draft.n_min, ap.n_max));
                 ap.seed  = 0x5eedu + (uint32_t) i;
+                // n-gram drafters adapt their own length to how much of their last draft was accepted: a shadow
+                // token (drafted, not verified) would read to them as rejected, so they get no shadow drafts
+                for (const auto t : common_speculative_get_types(spec.get())) {
+                    if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
+                        t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V || t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
+                        t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE) {
+                        slot.spec_auto_shadow = false;
+                    }
+                }
                 if (ap.n_max >= 1) {
                     slot.spec_auto = std::make_unique<common_spec_auto>(ap);
                     if (i == 0) {
                         SRV_INF("live draft length on: %d to %d draft tokens per verify window, chosen per slot from "
-                                "measured acceptance and times (--spec-draft-auto)\n", ap.n_min, ap.n_max);
+                                "measured acceptance and times (--spec-draft-auto)%s\n", ap.n_min, ap.n_max,
+                                slot.spec_auto_shadow ? "" : ", no shadow drafts (an n-gram drafter adapts its own length)");
+                        if (params_base.speculative.draft.n_min > ap.n_max) {
+                            SRV_WRN("--spec-draft-n-min %d is above the longest live draft length %d: drafts shorter "
+                                    "than %d are discarded, so nothing will be drafted\n",
+                                    params_base.speculative.draft.n_min, ap.n_max, params_base.speculative.draft.n_min);
+                        }
                     }
                 }
             }
@@ -4241,7 +4257,7 @@ private:
                         // sample-and-match verification, not under rejection sampling of a probabilistic draft;
                         // synthetic acceptance has no such outcome
                         const bool shadow_ok = !(slot.use_spec_rejection() && params_base.speculative.draft.probabilistic) &&
-                                               !params_base.speculative.has_synth();
+                                               !params_base.speculative.has_synth() && slot.spec_auto_shadow;
                         n_req = slot.spec_auto_plan(n_draft_max, shadow_ok, t_step);
                     }
 
@@ -4280,6 +4296,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .n_max_live = */ slot.spec_auto != nullptr,
                         };
 
                         drafting.push_back(&slot);
@@ -5502,6 +5519,10 @@ private:
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
+
+                        // live draft length: this window's time would include the restore and the replay's decode,
+                        // which the width alone does not determine; its acceptance still counts
+                        slot.spec_auto_win.w.cost_ok = false;
 
                         const auto & ckpt = slot.spec_ckpt;
 

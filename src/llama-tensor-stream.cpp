@@ -508,8 +508,13 @@ struct llama_tensor_stream::impl {
         }
     }
 
+    bool prefetch_enabled() {
+        std::lock_guard<std::mutex> lk(pf_mutex);
+        return pf_enabled && cache.capacity > 0;
+    }
+
     void prefetch_rows(const int32_t * rows, size_t n) {
-        if (!pf_enabled || cache.capacity == 0 || n == 0) {
+        if (n == 0 || !prefetch_enabled()) {
             return;
         }
         {
@@ -546,7 +551,15 @@ struct llama_tensor_stream::impl {
                 rows.swap(pf_rows);
                 pf_pending = false;
             }
-            prefetch_now(rows);
+            try {
+                prefetch_now(rows);
+            } catch (const std::exception & e) {
+                // an exception would end the process on this thread; reads on demand go on without reading ahead
+                LLAMA_LOG_WARN("%s: %s: reading ahead stopped: %s\n", "llama_tensor_stream", name.c_str(), e.what());
+                std::lock_guard<std::mutex> lk(pf_mutex);
+                pf_enabled = false;
+                return;
+            }
         }
     }
 
@@ -554,6 +567,11 @@ struct llama_tensor_stream::impl {
     void prefetch_now(std::vector<int32_t> & rows) {
         std::sort(rows.begin(), rows.end());
         rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+        // the request must fit in the cache as a whole: its cached rows are kept (made the most recent) and its
+        // missing rows added, so a larger request would evict its own rows
+        if (rows.size() > cache.capacity) {
+            return;
+        }
 
         std::lock_guard<std::mutex> lk(mutex);
         // the rows already cached become the most recent, so the rows read here do not evict them
@@ -566,8 +584,7 @@ struct llama_tensor_stream::impl {
                 misses.push_back({ r, (uint32_t) misses.size() });
             }
         }
-        // a read ahead larger than the cache would evict its own rows
-        if (misses.empty() || misses.size() > cache.capacity) {
+        if (misses.empty()) {
             return;
         }
         pf_buf.resize(misses.size() * row_size);
@@ -808,6 +825,10 @@ void llama_tensor_stream::read_rows(const int32_t * rows, size_t n, void * dst) 
 
 void llama_tensor_stream::prefetch_rows(const int32_t * rows, size_t n) {
     pimpl->prefetch_rows(rows, n);
+}
+
+bool llama_tensor_stream::prefetch_enabled() {
+    return pimpl->prefetch_enabled();
 }
 
 const std::string & llama_tensor_stream::name() const { return pimpl->name; }

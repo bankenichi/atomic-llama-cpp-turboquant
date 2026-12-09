@@ -16,6 +16,9 @@
 //   - two threads calling read_rows() on one stream at once.
 // The statistics must add up (hits + misses = lookups), the cache must evict the least recently used row (a cache of
 // three rows), and llama_stream_stage::gather() must stage each distinct row once and rewrite the lookups to it.
+// Reading ahead (prefetch_rows): right bytes, no row read twice when it races reads on demand from another thread,
+// a stream destroyed with a request waiting or a read in flight, and nothing read ahead without a cache, beyond the
+// cache's size or with LLAMA_LAZY_STREAM_PREFETCH=0.
 // The stream's source is compiled into this test (its two libllama helpers are defined below), so it links ggml only.
 #include "../src/llama-tensor-stream.h"
 
@@ -304,6 +307,113 @@ static void stage_case(const std::string & path) {
     ggml_free(ctx);
 }
 
+static void set_env(const char * name, const char * value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) { setenv(name, value, 1); } else { unsetenv(name); }
+#endif
+}
+
+// reading ahead (prefetch_rows): its rows are the file's, it races reads on demand without reading a row twice, a
+// newer request replaces a waiting one, and the stream can be destroyed with a request waiting or a read in flight
+static void prefetch_case(const std::string & path) {
+    auto phase = [&](const char * what) { fprintf(stderr, "[read ahead] %s\n", what); fflush(stderr); };
+    llama_tensor_stream::config cfg;
+    cfg.cache_size = 16u << 20; // ~108,000 rows
+    cfg.n_threads  = 16;
+
+    auto run = [](int32_t first, int32_t n) {
+        std::vector<int32_t> rows(n);
+        for (int32_t i = 0; i < n; ++i) {
+            rows[i] = first + i;
+        }
+        return rows;
+    };
+
+    // a read ahead, then the same rows on demand: right bytes, each row read once (ahead or on demand)
+    phase("ahead, then on demand");
+    {
+        llama_tensor_stream s("test", path, HEADER, ROW_SIZE, N_ROWS, cfg);
+        CHECK(s.prefetch_enabled(), "read ahead: off with a cache");
+        const auto rows = run(1000, 2000);
+        s.prefetch_rows(rows.data(), rows.size());
+        const size_t bad = read_check(s, rows);
+        const auto st = s.get_stats();
+        CHECK(bad == 0, "read ahead: %zu wrong rows", bad);
+        CHECK(st.n_misses + st.n_prefetch_rows == rows.size(), "read ahead: %llu on demand + %llu ahead, %zu rows",
+              (unsigned long long) st.n_misses, (unsigned long long) st.n_prefetch_rows, rows.size());
+    }
+
+    // two threads: one reads ahead run after run, the other reads the same runs on demand
+    phase("ahead and on demand at once");
+    {
+        llama_tensor_stream s("test", path, HEADER, ROW_SIZE, N_ROWS, cfg);
+        const int n_runs = 20;
+        std::atomic<size_t> bad{0};
+        std::thread ahead([&] {
+            for (int k = 0; k < n_runs; ++k) {
+                const auto rows = run(20000 + 3000*k, 500);
+                s.prefetch_rows(rows.data(), rows.size());
+                std::this_thread::yield();
+            }
+        });
+        std::thread demand([&] {
+            for (int k = 0; k < n_runs; ++k) {
+                bad += read_check(s, run(20000 + 3000*k, 500));
+            }
+        });
+        ahead.join();
+        demand.join();
+        // a request still waiting finds its rows cached and reads nothing more
+        const auto st = s.get_stats();
+        CHECK(bad == 0, "read ahead: %zu wrong rows with two threads", bad.load());
+        CHECK(st.n_misses + st.n_prefetch_rows == (uint64_t) n_runs*500, "read ahead with two threads: %llu on demand "
+              "+ %llu ahead, %d distinct rows", (unsigned long long) st.n_misses, (unsigned long long) st.n_prefetch_rows,
+              n_runs*500);
+        CHECK(read_check(s, run(20000, 500)) == 0 && s.get_stats().n_misses == st.n_misses,
+              "read ahead: the rows are not in the cache afterwards");
+    }
+
+    // destroyed with a request waiting or a read in flight: no hang, no crash
+    phase("destroyed while reading ahead");
+    for (int k = 0; k < 4; ++k) {
+        llama_tensor_stream s("test", path, HEADER, ROW_SIZE, N_ROWS, cfg);
+        const auto big = run(100000 + 20000*k, 20000);
+        s.prefetch_rows(big.data(), big.size());
+        if (k % 2) {
+            const auto other = run(50000, 300);
+            s.prefetch_rows(other.data(), other.size()); // replaces the first if it still waits
+        }
+    }
+
+    // nothing is read ahead without a cache, beyond the cache's size, or when switched off
+    phase("when it reads nothing");
+    {
+        llama_tensor_stream::config c0 = cfg;
+        c0.cache_size = 0;
+        llama_tensor_stream s0("test", path, HEADER, ROW_SIZE, N_ROWS, c0);
+        CHECK(!s0.prefetch_enabled(), "read ahead: on without a cache");
+        const auto rows = run(5000, 100);
+        s0.prefetch_rows(rows.data(), rows.size());
+        CHECK(read_check(s0, rows) == 0 && s0.get_stats().n_prefetch_rows == 0, "read ahead without a cache");
+
+        llama_tensor_stream::config c1 = cfg;
+        c1.cache_size = 2000; // ~12 rows
+        llama_tensor_stream s1("test", path, HEADER, ROW_SIZE, N_ROWS, c1);
+        s1.prefetch_rows(rows.data(), rows.size());
+        CHECK(read_check(s1, rows) == 0 && s1.get_stats().n_prefetch_rows == 0, "read ahead larger than the cache");
+
+        set_env("LLAMA_LAZY_STREAM_PREFETCH", "0");
+        llama_tensor_stream s2("test", path, HEADER, ROW_SIZE, N_ROWS, cfg);
+        set_env("LLAMA_LAZY_STREAM_PREFETCH", nullptr);
+        CHECK(!s2.prefetch_enabled(), "read ahead: on with LLAMA_LAZY_STREAM_PREFETCH=0");
+        s2.prefetch_rows(rows.data(), rows.size());
+        CHECK(read_check(s2, rows) == 0 && s2.get_stats().n_prefetch_rows == 0, "read ahead switched off");
+    }
+    printf("  %-28s %s\n", "read ahead", g_failures == 0 ? "as expected" : "see failures");
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     const std::filesystem::path dir = argc > 1 ? argv[1] : ".";
@@ -321,6 +431,7 @@ int main(int argc, char ** argv) {
     run_case(path, 16, 64u << 20,  "16 threads, 64 MiB");
     lru_case(path);
     stage_case(path);
+    prefetch_case(path);
 
     std::filesystem::remove(path);
     if (g_failures) {

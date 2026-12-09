@@ -1431,6 +1431,9 @@ void llama_model_qwen4exp::prefetch_streamed(const llama_ubatch & next, const ll
     if (hparams.ple_n_heads == 0 || hparams.ple_ngram_size < 1 || it == streamed.end() || !it->second) {
         return; // no streamed table, or a model loaded without allocations (no stream)
     }
+    if (!it->second->prefetch_enabled()) {
+        return; // no cache, or reading ahead switched off: nothing to predict for
+    }
     // an embedding (image) ubatch resolves predecessors by its order, not by position: not predicted
     if (!next.token || next.is_mixed()) {
         return;
