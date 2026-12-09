@@ -21,6 +21,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "speculative-auto.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -319,6 +320,72 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
+    // live draft length (--spec-draft-auto, common/speculative-auto.h): the slot's controller and its window in
+    // flight. A window runs from the start of the slot's step that plans it to the start of its next step, so its
+    // time covers the draft, the verify and the server's own work around them.
+    std::unique_ptr<common_spec_auto> spec_auto;
+    struct spec_auto_state {
+        common_spec_auto_window w;                 // the window, filled as it runs
+        llama_token shadow  = LLAMA_TOKEN_NULL;    // the draft token past the verified ones
+        int64_t     t0      = 0;                   // the window's start
+        int         task_id = -1;                  // the request it belongs to
+        bool        active  = false;               // planned, not verified yet
+        bool        done    = false;               // verified; its time ends when the slot's next step starts
+        bool        shared  = false;               // the draft call served other slots too
+    } spec_auto_win;
+    std::vector<int32_t> spec_auto_hist;           // this request's windows by verify length
+    int64_t spec_auto_t_log = 0;                   // the last periodic log line
+
+    // finish the window in flight (its time ends now); a window of an earlier request reports its acceptance only
+    void spec_auto_finish(int64_t now) {
+        auto & a = spec_auto_win;
+        if (!spec_auto || !a.done) {
+            return;
+        }
+        a.w.t_window_ms = task && a.task_id == task->id ? (now - a.t0) / 1000.0 : -1.0;
+        spec_auto->observe(a.w);
+        a.done = false;
+        // the estimates every 10 s of use (-lv 4)
+        if (now - spec_auto_t_log > 10*1000*1000) {
+            spec_auto_t_log = now;
+            SLT_TRC(*this, "spec auto: %s\n", spec_auto->describe().c_str());
+        }
+    }
+
+    // plan this step's window: the draft length to ask for (0: decode without a draft this step)
+    int32_t spec_auto_plan(int32_t limit, bool shadow_ok, int64_t now) {
+        auto & a = spec_auto_win;
+        a = {};
+        const auto plan = spec_auto->plan(limit, shadow_ok);
+        a.w.n_verify = plan.n_verify;
+        a.w.n_req    = plan.n_req;
+        a.t0         = now;
+        a.task_id    = task ? task->id : -1;
+        a.active     = true;
+        if ((size_t) plan.n_verify >= spec_auto_hist.size()) {
+            spec_auto_hist.resize(plan.n_verify + 1, 0);
+        }
+        spec_auto_hist[plan.n_verify]++;
+        return plan.n_req;
+    }
+
+    // the window was verified: n_verified draft tokens, of which n_accepted accepted; next: the target's token after
+    // the accepted ones; batch_size: the tokens of the whole batch (other slots or prompts make its time shared)
+    void spec_auto_record(int32_t n_verified, int32_t n_accepted, llama_token next, int32_t batch_size) {
+        auto & a = spec_auto_win;
+        if (!spec_auto || !a.active) {
+            return;
+        }
+        a.w.n_verified = n_verified;
+        a.w.n_accepted = n_accepted;
+        if (a.shadow != LLAMA_TOKEN_NULL && n_verified == a.w.n_verify && n_accepted == n_verified) {
+            a.w.shadow = next == a.shadow ? 1 : 0;
+        }
+        a.w.cost_ok = !a.shared && batch_size == n_verified + 1;
+        a.active    = false;
+        a.done      = true;
+    }
+
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
@@ -502,6 +569,8 @@ struct server_slot {
         stats = {};
         stats.speculative = can_speculate();
         n_accepted_per_pos.clear();
+        spec_auto_hist.clear();
+        spec_auto_win.active = false; // a planned window that never ran (a finished one still reports, untimed)
 
         n_predict_max = -1;
 
@@ -886,6 +955,17 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+        }
+
+        if (spec_auto && !spec_auto_hist.empty()) {
+            std::string hist;
+            for (size_t n = 0; n < spec_auto_hist.size(); ++n) {
+                if (spec_auto_hist[n] > 0) {
+                    hist += string_format(" %zu:%d", n, spec_auto_hist[n]);
+                }
+            }
+            SLT_INF(*this, "spec auto: windows by draft length:%s; now %d\n", hist.c_str(), spec_auto->width());
+            SLT_TRC(*this, "spec auto: %s\n", spec_auto->describe().c_str());
         }
 
         common_speculative_print_stats(spec);
@@ -1679,6 +1759,22 @@ private:
             slot.spec    = spec.get();
             slot.spec_depth_max = params_base.speculative.draft.n_depth_max;
             slot.n_ctx   = n_ctx_slot();
+
+            // live draft length: at most --spec-draft-auto-max and the drafters' n_max (the buffers and recurrent
+            // snapshots are sized for that), at least --spec-draft-n-min
+            if (spec && params_base.speculative.draft.auto_len) {
+                common_spec_auto_params ap;
+                ap.n_max = std::min(params_base.speculative.draft.auto_max, common_speculative_n_max(spec.get()));
+                ap.n_min = std::max(0, std::min(params_base.speculative.draft.n_min, ap.n_max));
+                ap.seed  = 0x5eedu + (uint32_t) i;
+                if (ap.n_max >= 1) {
+                    slot.spec_auto = std::make_unique<common_spec_auto>(ap);
+                    if (i == 0) {
+                        SRV_INF("live draft length on: %d to %d draft tokens per verify window, chosen per slot from "
+                                "measured acceptance and times (--spec-draft-auto)\n", ap.n_min, ap.n_max);
+                    }
+                }
+            }
 
             slot.stats.speculative = slot.can_speculate();
 
@@ -4117,6 +4213,13 @@ private:
 
             generating.push_back(&slot);
 
+            // live draft length: the slot's previous window ends where this step starts (a replay of a partly
+            // accepted draft still belongs to it)
+            const int64_t t_step = slot.spec_auto ? ggml_time_us() : 0;
+            if (slot.spec_auto && !slot.spec_is_replay) {
+                slot.spec_auto_finish(t_step);
+            }
+
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
@@ -4131,12 +4234,23 @@ private:
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
 
+                    // live draft length: this window's draft length (0: decode without a draft this step)
+                    int32_t n_req = n_draft_max;
+                    if (slot.spec_auto && slot.spec_draft.empty()) {
+                        // a shadow token's outcome is the acceptance of its position under greedy and
+                        // sample-and-match verification, not under rejection sampling of a probabilistic draft;
+                        // synthetic acceptance has no such outcome
+                        const bool shadow_ok = !(slot.use_spec_rejection() && params_base.speculative.draft.probabilistic) &&
+                                               !params_base.speculative.has_synth();
+                        n_req = slot.spec_auto_plan(n_draft_max, shadow_ok, t_step);
+                    }
+
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
                         if (use_ckpt_tgt) {
                             GGML_ASSERT(!slot.spec_ckpt.empty());
                         }
-                    } else {
+                    } else if (n_req > 0) {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
                         slot.spec_ckpt.update_pos(
@@ -4155,7 +4269,7 @@ private:
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
+                            /* .n_max    = */ n_req,
                             // Media chunks can occupy more target positions than
                             // serialized placeholders. Draft positions must use
                             // the target's real next position.
@@ -4175,16 +4289,35 @@ private:
         });
 
         // generate the actual drafts (if any)
+        int64_t t_draft_us = 0;
         if (!drafting.empty()) {
+            const int64_t t_draft0 = ggml_time_us();
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            t_draft_us = ggml_time_us() - t_draft0;
         }
 
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
+
+            // live draft length: the draft's time and length; a token past the window's length is its shadow token,
+            // kept to compare with the target's next token, and not verified
+            if (slot.spec_auto && slot.spec_auto_win.active) {
+                auto & a = slot.spec_auto_win;
+                a.w.n_drafted  = (int32_t) draft.size();
+                a.w.t_draft_ms = t_draft_us / 1000.0;
+                a.shared       = drafting.size() > 1;
+                if ((int32_t) draft.size() > a.w.n_verify) {
+                    a.shadow = draft[a.w.n_verify];
+                    draft.resize(a.w.n_verify);
+                    if (slot.spec_draft_q.size() > draft.size()) {
+                        slot.spec_draft_q.resize(draft.size());
+                    }
+                }
+            }
 
             slot.stats.n_draft_tokens += draft.size();
 
@@ -5237,6 +5370,10 @@ private:
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
+                if (slot.spec_auto) {
+                    slot.spec_auto_finish(ggml_time_us()); // the previous request's last window: acceptance only
+                    slot.spec_auto->on_request();
+                }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
             }
@@ -5261,6 +5398,10 @@ private:
             slot.i_batch = -1;
 
             common_sampler_accept(slot.smpl.get(), id, true);
+
+            // live draft length: a window without a verified draft (length 0, or the drafter gave nothing); its shadow
+            // token, if any, against the token just sampled
+            slot.spec_auto_record(0, 0, id, (int32_t) batch.size());
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
@@ -5337,6 +5478,12 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+
+                // live draft length: the window's outcome (a replay of its accepted part is not a new window)
+                if (!slot.spec_is_replay) {
+                    slot.spec_auto_record((int32_t) n_draft, (int32_t) accepted.size() - 1, accepted.back(),
+                                          (int32_t) batch.size());
+                }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 

@@ -354,6 +354,12 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    // live draft length (--spec-draft-auto, server): each slot picks the draft length of every verify window from
+    // measured acceptance and times (common/speculative-auto.h), between n_min and min(auto_max, n_max). Off by
+    // default: the length then depends on timing, and greedy texts can change at near-ties when it does.
+    bool    auto_len = false;
+    int32_t auto_max = 6;
+
     // stop drafting once the sequence is this long (0 = never). Measured when a deep verify batch ran on the
     // vector FA kernel and the draft context grew with the conversation (Bonsai 2 27B on a 4070: +85% at zero
     // depth, even near 24k, -30% at 64k). With quantized-KV decode on the MMA FA kernel and n_window below,
