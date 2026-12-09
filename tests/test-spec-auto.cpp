@@ -324,20 +324,22 @@ void test_regime(const scenario & a, const scenario & b, int n_min, int n_max, c
     }
 }
 
-// off and back, in windows over 16 seeds: the median and the slowest seed. Stopping follows from the width-0 rule
-// (round 3: clear evidence only): the shift test sees the fall after ~10 samples of the first position (one per window
-// at width >= 1, up to ~20 for an unlucky run), its restart keeps at most 4 of them, width 0 then needs ZERO_MIN = 16
-// samples in the request and two standard errors, and the next decision comes within a block: ~10 + 12 + 4, i.e. a
-// median under ~30 and a tail to ~20 + 12 + 4 + the test's margin. Measured: median 27 / 30, max 41 / 37 (host-bound /
-// flat). Resuming rests on the shadow drafts at width 0 (as many as 3 % of the time allows, at most 40 % of the
-// windows: 40 % with host-bound costs, ~30 % on flat ones, where a draft step is a larger share of a window): the shift
-// test needs ~8-10 samples, i.e. ~25-35 windows, more when the first samples after the recovery are unlucky (a slow
-// seed of round 3: 7 accepted of its first 12 against 0.76; no stale estimate involved). Measured: median 30 / 49, max
-// 69 / 128; the limits leave a margin over the flat case's ~30 % sampling
+// off and back, in windows over 16 seeds: the median and the slowest seed. Stopping follows from the width-0 rule: the
+// shift test sees the fall after ~10 samples of the first position (one per window at width >= 1, up to ~20 for an
+// unlucky run), its restart keeps at most 4 of them; with a large predicted gain (round 4) width 0 is then judged like
+// any other move, else it needs ZERO_MIN = 16 samples in the request and two standard errors; the next decision comes
+// within a block. Round 3 measured median 27 / 30, max 41 / 37 (host-bound / flat), round 4 median 12 / 30, max 34 / 37.
+// Resuming (round 4): 16 windows after stopping, drafting is off (the quit), and the shadow drafts get 0.5 % of the time
+// (a sample every ~8 windows with host-bound costs, every ~25 on flat ones); the first burst comes 256 windows after
+// the quit. The bad text lasts 200 windows, so the burst lands ~off + 16 + 256 + 8 - 200 = off + 80 windows after the
+// recovery (up to a block later), unless the shadows' shift test is quicker (host-bound costs). Round 3 resumed after
+// a median 30 / 49 (max 69 / 128) on shadows at up to 40 % of the windows: the slower resumption is the intended price
+// of drafting off (no drafter work while the text stays hopeless). Limits: the burst's arrival from the median and the
+// slowest stop, plus a block and a margin of ~16 windows
 static const int OFF_MED  = 36;
 static const int OFF_MAX  = 64;
-static const int BACK_MED = 72;
-static const int BACK_MAX = 160;
+static const int BACK_MED = 30 + 80 + 4 + 16;
+static const int BACK_MAX = 64 + 80 + 4 + 16;
 
 // low acceptance on flat costs: drafting does not pay (best n = 0)
 scenario flat_hopeless() {
@@ -823,6 +825,60 @@ static const request_profile STUDENT_PROFILES[] = {
 
 static const int N_PROFILES = 24;
 
+// Round 4: three small models with a separate draft model (draft-simple), 12 prompts x 128 tokens each, fixed runs n1,
+// n2, n3, n4, n6 (S_5 interpolated) and a run without a draft model:
+// - Qwen3-4B Q4_K_M + Qwen3-1.7B IQ2_XXS: no draft 232.7 tok/s, n1 174.7, n2 180.2, n3 189.5, n4 192.5, n6 167.5;
+// - Granite-3 3B-A800M f16 + Granite-3 1B-A400M Q4_K_M: no draft 306.7, n1 224.3, n2 245.4, n3 244.6, n4 237.0, n6 232.4;
+// - Qwen3-4B BF16 + Qwen3-1.7B Q4_K_M: no draft 101.2, n1 118.1, n2 143.9, n3 165.2, n4 172.1, n6 169.6.
+// A draft step costs ~0.85x a target token on the first two: drafting does not pay there
+// QWEN_Q4: {tokens, {p_1 .. p_6}} per request (qwen4b_q4_d17iq2)
+static const request_profile QWEN_Q4_PROFILES[] = {
+    { 128, { 0.716, 0.949, 0.288, 1.000, 1.000, 1.000 } },
+    { 128, { 0.740, 0.714, 0.934, 0.533, 1.000, 1.000 } },
+    { 128, { 0.764, 0.608, 0.784, 0.810, 0.927, 1.000 } },
+    { 128, { 0.649, 0.564, 0.373, 1.000, 0.387, 1.000 } },
+    { 128, { 0.789, 0.953, 0.550, 1.000, 0.779, 1.000 } },
+    { 107, { 0.710, 0.639, 0.665, 1.000, 0.575, 1.000 } },
+    { 128, { 0.549, 0.581, 0.270, 1.000, 0.000, 0.000 } },
+    { 128, { 0.671, 0.612, 0.657, 0.889, 0.352, 1.000 } },
+    {  24, { 0.643, 0.426, 0.636, 1.000, 0.000, 0.000 } },
+    { 128, { 0.764, 0.608, 1.000, 0.760, 0.500, 1.000 } },
+    {  49, { 0.920, 1.000, 0.753, 1.000, 0.867, 1.000 } },
+    { 128, { 0.494, 0.812, 0.221, 0.354, 1.000, 1.000 } },
+};
+// GRANITE: {tokens, {p_1 .. p_6}} per request (granite3b_f16_d1q4)
+static const request_profile GRANITE_PROFILES[] = {
+    { 128, { 0.789, 0.829, 0.679, 1.000, 0.902, 1.000 } },
+    { 128, { 0.924, 0.972, 0.786, 1.000, 0.699, 1.000 } },
+    { 128, { 0.841, 0.773, 1.000, 0.418, 1.000, 1.000 } },
+    { 128, { 0.868, 1.000, 0.703, 1.000, 0.806, 1.000 } },
+    { 128, { 0.868, 0.897, 0.895, 0.411, 1.000, 1.000 } },
+    { 128, { 0.841, 0.832, 1.000, 0.532, 1.000, 1.000 } },
+    { 128, { 0.764, 0.714, 0.618, 0.914, 0.933, 1.000 } },
+    { 128, { 0.789, 0.889, 0.660, 0.839, 1.000, 1.000 } },
+    {  39, { 0.652, 0.894, 0.511, 0.000, 0.000, 0.000 } },
+    { 128, { 0.814, 0.891, 0.875, 0.714, 1.000, 1.000 } },
+    {  66, { 1.000, 0.923, 1.000, 0.629, 1.000, 1.000 } },
+    { 128, { 0.740, 0.950, 0.632, 0.151, 1.000, 1.000 } },
+};
+// QWEN_BF16: {tokens, {p_1 .. p_6}} per request (qwen4b_bf16_d17q4)
+static const request_profile QWEN_BF16_PROFILES[] = {
+    { 128, { 0.868, 0.775, 0.944, 0.882, 0.444, 1.000 } },
+    { 128, { 0.924, 0.972, 1.000, 0.717, 0.708, 1.000 } },
+    { 128, { 0.896, 0.901, 1.000, 0.547, 1.000, 1.000 } },
+    { 128, { 0.814, 0.771, 0.926, 0.867, 0.438, 1.000 } },
+    { 128, { 0.954, 0.846, 1.000, 0.992, 0.773, 1.000 } },
+    { 128, { 0.924, 1.000, 1.000, 0.925, 0.625, 1.000 } },
+    { 128, { 0.671, 0.514, 0.974, 0.269, 1.000, 1.000 } },
+    { 128, { 0.764, 0.888, 0.857, 0.703, 0.980, 1.000 } },
+    {  24, { 0.917, 1.000, 0.000, 0.000, 0.000, 0.000 } },
+    { 128, { 0.924, 0.972, 0.898, 1.000, 0.767, 1.000 } },
+    {  49, { 1.000, 1.000, 1.000, 0.800, 1.000, 1.000 } },
+    { 128, { 0.789, 0.770, 0.701, 1.000, 0.488, 1.000 } },
+};
+
+static const int N_SMALL = 12;
+
 struct replay_costs {
     const char * name;
     double verify[8];   // [w], w = 1..7: ms of a verify window of width w, without the draft call
@@ -838,6 +894,17 @@ struct replay_costs {
     // a window without a draft while a draft head is loaded costs this much more than the no-draft run's (round 2's
     // auto runs measured 40.2 and 45.3 ms at width 0 on the incumbent against 38.1 for a run without the head)
     double head0       = 0.0;
+    // a separate draft model (round 4): the server feeds it every target batch, a draft decode of each token. In a
+    // width-1 window that is `sync` ms over the target alone (round 3's auto runs measured width 0 at the no-draft time
+    // plus about one draft step; wider windows carry it in their fitted verify times). With `lag` the server leaves it
+    // behind in windows without a draft call and feeds it the skipped tokens before the next draft (catch_fixed +
+    // catch_tok per token, in that draft call's time); the window after a draft call pays `spill` (a draft decode's
+    // tail; assumed, not measured: the controller must not need it absent)
+    double sync        = 0.0;
+    bool   lag         = false;
+    double spill       = 0.0;
+    double catch_fixed = 0.0;
+    double catch_tok   = 0.0;
 };
 
 // fitted as above (the last width and step extrapolated)
@@ -851,6 +918,40 @@ static replay_costs student_costs(double rebuild) {
              { 0, 1.21, 2.61, 3.63, 4.62, 5.63, 6.57, 7.5 }, rebuild, 0.03 };
 }
 
+// the small models: verify(1) is the run without a draft model, verify(w >= 2) fitted (they include the sync), the
+// draft calls as round 3's auto runs measured them, sync over the no-draft time as round 3 measured width 0
+static replay_costs small_costs(const char * name, const double (&v)[8], const double (&dr)[8], double sync) {
+    replay_costs c = { name, {}, {}, 0.0, 0.03 };
+    for (int i = 0; i < 8; ++i) {
+        c.verify[i] = v[i];
+        c.draft[i]  = dr[i];
+    }
+    c.sync        = sync;
+    c.lag         = true;
+    c.spill       = 0.25 * sync;
+    c.catch_fixed = sync;        // one draft decode
+    c.catch_tok   = 0.1 * sync;  // batched: a tenth of a decode per token (assumed)
+    return c;
+}
+
+static replay_costs qwen_q4_costs() {
+    static const double v[8]  = { 0, 4.34, 5.95, 6.29, 4.95, 3.99, 3.63, 3.27 };
+    static const double dr[8] = { 0, 3.70, 5.72, 7.86, 9.71, 11.92, 13.97, 16.03 };
+    return small_costs("qwen-q4", v, dr, 1.7);
+}
+
+static replay_costs granite_costs() {
+    static const double v[8]  = { 0, 3.29, 5.40, 5.85, 6.47, 6.73, 6.53, 6.33 };
+    static const double dr[8] = { 0, 2.73, 4.52, 6.22, 7.89, 9.59, 11.31, 13.02 };
+    return small_costs("granite", v, dr, 1.4);
+}
+
+static replay_costs qwen_bf16_costs() {
+    static const double v[8]  = { 0, 9.97, 11.17, 11.20, 10.88, 10.79, 10.76, 10.74 };
+    static const double dr[8] = { 0, 4.54, 6.67, 8.56, 10.70, 12.84, 14.91, 16.98 };
+    return small_costs("qwen-bf16", v, dr, 2.0);
+}
+
 // the same costs as the GPU delivers them to the controller (round 2's GPU runs): +-10 % noise per window, 3 % of the
 // windows and 3 % of the draft calls far slower, the first window after a change of verify width up to ~10 ms slower
 // and the next ones a quarter of the extra of the one before
@@ -860,7 +961,7 @@ static replay_costs gpu_like(replay_costs c, double rebuild) {
     c.settle      = 0.25;
     c.p_out       = 0.03;
     c.p_out_draft = 0.03;
-    c.head0       = 0.06;
+    c.head0       = c.sync > 0.0 ? 0.0 : 0.06; // a separate draft model's cost at width 0 is its sync
     return c;
 }
 
@@ -922,6 +1023,8 @@ struct replay_stats {
     double extra = 0.0;       // ms spent in the windows after verify-width changes beyond their settled time
     double extra_req = 0.0;   // ... of it, in the first windows of requests (every policy pays those)
     double shadow_ms = 0.0;   // ms of shadow draft steps
+    double catch_ms  = 0.0;   // ms of catch-ups of a drafter left behind, within the decode
+    double end_ms    = 0.0;   // ... at the requests' ends (outside the decode: after the response)
     std::vector<double> win_by_n = std::vector<double>(8, 0.0);
     void add(const replay_stats & o) {
         tokens += o.tokens;
@@ -929,6 +1032,8 @@ struct replay_stats {
         extra     += o.extra;
         extra_req += o.extra_req;
         shadow_ms += o.shadow_ms;
+        catch_ms  += o.catch_ms;
+        end_ms    += o.end_ms;
         for (size_t i = 0; i < win_by_n.size(); ++i) { win_by_n[i] += o.win_by_n[i]; }
     }
     double rate() const { return ms > 0.0 ? 1000.0 * tokens / ms : 0.0; } // tok/s
@@ -952,6 +1057,8 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
         int remaining = prof[i].tokens - 1;
         const double tok0 = st.tokens, ms0 = st.ms;
         int hist[8] = {};
+        bool prev_call = false; // the previous window had a draft call (the prompt: no)
+        int  lag_tok   = 0;     // tokens a drafter left behind has not seen
         while (remaining > 0) {
             const auto plan = pol.plan(remaining - 1);
             common_spec_auto_window w;
@@ -969,13 +1076,34 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
             }
             const int width = w.n_verified + 1;
             w.t_draft_ms = 0.0;
+            // a separate draft model (see replay_costs::sync): fed unless the window has no draft call and the server
+            // leaves it behind; fixed n = 0 is the server without one
+            const bool call  = plan.n_req > 0;
+            const bool model = pol.has_head();
+            const bool fed   = model && (call || !c.lag);
             if (plan.n_req > 0) {
                 w.t_draft_ms = c.draft[plan.n_req] * jitter();
                 if (c.p_out_draft > 0.0 && ut() < c.p_out_draft) {
                     w.t_draft_ms *= 2.0 + 6.0 * ut();
                 }
+                if (lag_tok > 0) {
+                    const double cu = c.catch_fixed + c.catch_tok * lag_tok;
+                    w.t_draft_ms += cu;
+                    st.catch_ms  += cu;
+                    lag_tok = 0;
+                }
             }
             double t_v = c.verify[width] * jitter() * (width == 1 && pol.has_head() ? 1.0 + c.head0 : 1.0);
+            if (width == 1 && fed) {
+                t_v += c.sync * jitter();
+            }
+            if (model && !call && prev_call) {
+                t_v += c.spill;
+            }
+            if (model && !fed) {
+                lag_tok += width;
+            }
+            prev_call = call;
             if (c.p_out > 0.0 && ut() < c.p_out) {
                 t_v *= 1.5 + 2.5 * ut();
             }
@@ -1026,6 +1154,9 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
             fprintf(stderr, "\n");
         }
         prev_width = -1; // the prompt of the next request runs at another shape
+        if (lag_tok > 0) {
+            st.end_ms += c.catch_fixed + c.catch_tok * lag_tok; // the server catches up when the request ends
+        }
         // TEST_SPEC_AUTO_DESC=<seed>: the controller's estimates at the end of every request of that seed (stderr)
         static const char * desc = getenv("TEST_SPEC_AUTO_DESC");
         if (desc && seed == (uint32_t) atoi(desc)) {
@@ -1061,8 +1192,8 @@ static common_spec_auto_params replay_params(int cap, int s) {
 }
 
 // the same requests made `scale` times longer (the same acceptance throughout: a stationary long request)
-static std::vector<request_profile> scaled(const request_profile * prof, int scale) {
-    std::vector<request_profile> out(prof, prof + N_PROFILES);
+static std::vector<request_profile> scaled(const request_profile * prof, int scale, int n_prof = N_PROFILES) {
+    std::vector<request_profile> out(prof, prof + n_prof);
     for (auto & p : out) {
         p.tokens *= scale;
     }
@@ -1071,16 +1202,23 @@ static std::vector<request_profile> scaled(const request_profile * prof, int sca
 
 // auto against every fixed length and the per-request oracle on one profile set; returns auto / best fixed. gate: auto
 // / best fixed must reach it (0: not gated); max_sw: switches per 1000 windows must stay at or below it (0: not gated)
+// the shipped --spec-draft-n-max: auto must not fall below it where drafting wins
+static const int DEFAULT_N_MAX = 3;
+
 static double replay_case(const char * label, const request_profile * prof, const replay_costs & c, int cap,
-                          double gate, double max_sw = 0.0) {
+                          double gate, double max_sw = 0.0, int n_prof = N_PROFILES) {
     printf("replay %-38s (rebuild %4.1f ms), token-weighted tok/s over %d seeds:", label, c.rebuild_ms, REPLAY_SEEDS);
     double best_fixed = 0.0;
     int    best_n     = 0;
     double best_extra = 0.0;
+    double rate_default = 0.0;
     for (int n = 0; n <= cap; ++n) {
         const auto st = replay_seeds([&](int) { return std::unique_ptr<policy>(new fixed_policy(n)); }, prof, 0,
-                                     N_PROFILES, c);
+                                     n_prof, c);
         printf(" n%d %.2f", n, st.rate());
+        if (n == std::min(DEFAULT_N_MAX, cap)) {
+            rate_default = st.rate();
+        }
         if (st.rate() > best_fixed) {
             best_fixed = st.rate();
             best_n     = n;
@@ -1088,15 +1226,17 @@ static double replay_case(const char * label, const request_profile * prof, cons
         }
     }
     const auto orc = replay_seeds([&](int) { return std::unique_ptr<policy>(new oracle_policy(prof, &c, cap)); }, prof,
-                                  0, N_PROFILES, c);
+                                  0, n_prof, c);
     replay_stats au;
-    double switches = 0.0, rebuild = 0.0, shifts = 0.0;
+    double switches = 0.0, rebuild = 0.0, shifts = 0.0, quits = 0.0, bursts = 0.0;
     for (int s = 0; s < REPLAY_SEEDS; ++s) {
         auto_policy pol(replay_params(cap, s));
-        au.add(replay(pol, prof, 0, N_PROFILES, c, 1000u + (uint32_t) s));
+        au.add(replay(pol, prof, 0, n_prof, c, 1000u + (uint32_t) s));
         switches += pol.ctl.n_switches();
         rebuild  += pol.ctl.rebuild_ms();
         shifts   += pol.ctl.n_shifts();
+        quits    += pol.ctl.n_quits();
+        bursts   += pol.ctl.n_bursts();
     }
     double tot = 0.0;
     for (double x : au.win_by_n) { tot += x; }
@@ -1109,7 +1249,12 @@ static double replay_case(const char * label, const request_profile * prof, cons
     printf("; switch extra %.2f %% of the time (request starts %.2f %%; best fixed %.2f %%), shadow steps %.2f %%",
            100.0 * au.extra / au.ms, 100.0 * au.extra_req / au.ms, 100.0 * best_extra, 100.0 * au.shadow_ms / au.ms);
     printf("; %.1f switches per request (%.1f per 1000 windows), %.2f shifts per request, rebuild measured %.1f ms",
-           switches / (REPLAY_SEEDS * N_PROFILES), sw_k, shifts / (REPLAY_SEEDS * N_PROFILES), rebuild / REPLAY_SEEDS);
+           switches / (REPLAY_SEEDS * n_prof), sw_k, shifts / (REPLAY_SEEDS * n_prof), rebuild / REPLAY_SEEDS);
+    if (quits > 0.0 || c.sync > 0.0) {
+        printf("; %.2f quits and %.2f bursts per seed, catch-ups %.2f %% of the time (%.2f %% more at request ends)",
+               quits / REPLAY_SEEDS, bursts / REPLAY_SEEDS, 100.0 * au.catch_ms / au.ms, 100.0 * au.end_ms / au.ms);
+    }
+    printf("; default n%d: auto %.1f %% of it", std::min(DEFAULT_N_MAX, cap), 100.0 * au.rate() / rate_default);
     if (gate > 0.0) {
         printf("; gate %.1f %%: margin %+.1f points", 100.0 * gate, 100.0 * (au.rate() / best_fixed - gate));
     }
@@ -1120,6 +1265,10 @@ static double replay_case(const char * label, const request_profile * prof, cons
     if (gate > 0.0) {
         CHECK(au.rate() >= gate * best_fixed, "replay %s: auto %.2f tok/s < %.3f x best fixed n%d %.2f", label,
               au.rate(), gate, best_n, best_fixed);
+        // never below the length a user gets without --spec-draft-auto (where drafting wins; where it does not, the
+        // gate against the run without drafting is the stricter one)
+        CHECK(best_n == 0 || au.rate() >= rate_default, "replay %s: auto %.2f tok/s < the default n%d %.2f", label,
+              au.rate(), std::min(DEFAULT_N_MAX, cap), rate_default);
     }
     if (max_sw > 0.0) {
         CHECK(sw_k <= max_sw, "replay %s: %.1f switches per 1000 windows > %.0f", label, sw_k, max_sw);
@@ -1195,6 +1344,34 @@ static void test_replay() {
     replay_regime("incumbent -> student, GPU-like", INCUMBENT_PROFILES, inc_gpu, STUDENT_PROFILES, stu_gpu, 6,
                   REGIME_GPU_GATE);
     replay_regime("student -> incumbent, GPU-like", STUDENT_PROFILES, stu_gpu, INCUMBENT_PROFILES, inc_gpu, 6, 0.98);
+
+    // Round 4: small models with a separate draft model (replay_costs::sync), the costs as the GPU delivers them (a
+    // width change ~1 ms: round 3 measured 0.5-0.8 ms on them). This round's gate: where drafting does not pay, 95 % of
+    // the run without drafting; where it pays, 95 % of the best fixed length and never below the default length.
+    // Qwen3-4B BF16, where it pays, had 99.5-99.8 % of n4 on the GPU in round 3: its gate guards that level
+    static const double SMALL_GATE = 0.95;
+    static const double BF16_GATE  = 0.985;
+    {
+        const auto q4 = gpu_like(qwen_q4_costs(), 1.0);
+        const auto gr = gpu_like(granite_costs(), 1.0);
+        const auto bf = gpu_like(qwen_bf16_costs(), 1.0);
+        replay_case("qwen3-4b q4 + 1.7b iq2, cap 6, GPU-like", QWEN_Q4_PROFILES, q4, 6, SMALL_GATE, 0.0, N_SMALL);
+        replay_case("granite 3b + 1b, cap 6, GPU-like",         GRANITE_PROFILES, gr, 6, SMALL_GATE, 0.0, N_SMALL);
+        replay_case("qwen3-4b bf16 + 1.7b q4, cap 6, GPU-like", QWEN_BF16_PROFILES, bf, 6, BF16_GATE, 0.0, N_SMALL);
+        // long requests (10x): the bursts while drafting is off cost their share
+        const auto q4_10 = scaled(QWEN_Q4_PROFILES, 10, N_SMALL);
+        const auto gr_10 = scaled(GRANITE_PROFILES, 10, N_SMALL);
+        const auto bf_10 = scaled(QWEN_BF16_PROFILES, 10, N_SMALL);
+        replay_case("qwen3-4b q4, cap 6, 10x long, GPU-like", q4_10.data(), q4, 6, SMALL_GATE, 0.0, N_SMALL);
+        replay_case("granite, cap 6, 10x long, GPU-like",     gr_10.data(), gr, 6, SMALL_GATE, 0.0, N_SMALL);
+        replay_case("qwen3-4b bf16, cap 6, 10x long, GPU-like", bf_10.data(), bf, 6, BF16_GATE, LONG_MAX_SW, N_SMALL);
+        // a server that feeds the draft model at width 0 too (not gated): width 0 then costs the sync as well
+        auto q4_fed = q4;
+        auto gr_fed = gr;
+        q4_fed.lag = gr_fed.lag = false;
+        replay_case("qwen3-4b q4, cap 6, GPU-like, drafter fed", QWEN_Q4_PROFILES, q4_fed, 6, 0.0, 0.0, N_SMALL);
+        replay_case("granite, cap 6, GPU-like, drafter fed",     GRANITE_PROFILES, gr_fed, 6, 0.0, 0.0, N_SMALL);
+    }
 }
 
 } // namespace

@@ -220,6 +220,17 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// Fork (--spec-draft-auto): while a slot does not draft, feeding each target batch to a draft model costs a draft
+// decode per token for nothing. True when every stateful implementation active for the sequence can skip those
+// batches and catch up later from the token ids alone (draft-simple on a text-only request; the n-gram drafters keep
+// no draft context). Not the MTP, EAGLE-3, DFlash or DSpark drafters: they read the target's hidden states.
+bool common_speculative_can_lag(const common_speculative * spec, llama_seq_id seq_id);
+
+// feed the n tokens the sequence's draft context skipped (positions pos0 .. pos0 + n - 1) in batches; false on a
+// failure (the draft context is then out of step with the target)
+bool common_speculative_catch_up(common_speculative * spec, llama_seq_id seq_id, const llama_token * tokens, int32_t n,
+        llama_pos pos0);
+
 // LLAMA_MTP_PREFILL_LEAN=1: call right after launching the target decode of `batch`, before waiting for it
 bool common_speculative_flush_lean(common_speculative * spec, const common_batch & batch);
 

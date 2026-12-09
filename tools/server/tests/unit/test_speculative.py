@@ -301,6 +301,83 @@ def test_draft_auto_keeps_output(temperature: float, top_k: int):
     assert len(lengths) >= 2 and max(lengths) <= 6, lengths
 
 
+def test_draft_auto_lags_draft_model():
+    # --spec-draft-auto with a separate draft model that pays little here (this pair accepts ~15 %): the slot stops
+    # drafting, and its windows without a draft call are not fed to the draft model, which catches up at once before
+    # the slot drafts again (a shadow draft, a burst) and when the request ends. The output stays the target's own, and
+    # the next requests reuse the caught-up draft context; the per-request log line counts the catch-ups.
+    import os
+    import tempfile
+    global server
+    prompts = [
+        "I believe the meaning of life is",
+        "Once upon a time there was a little girl who",
+    ]
+
+    def request(prompt: str) -> dict:
+        return {"prompt": prompt, "temperature": 0.0, "top_k": 1, "n_predict": 400, "ignore_eos": True,
+                "return_tokens": True}
+
+    server.model_draft = None  # the reference: no draft
+    server.spec_type = None
+    server.start()
+    reference = []
+    for prompt in prompts:
+        res = server.make_request("POST", "/completion", data=request(prompt))
+        assert res.status_code == 200
+        reference.append(res.body["tokens"])
+    server.stop()
+
+    create_server()
+    server.spec_draft_n_min = None
+    server.spec_draft_auto = True
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
+    server.start()
+    for _ in range(2):
+        for prompt, tokens in zip(prompts, reference):
+            res = server.make_request("POST", "/completion", data=request(prompt))
+            assert res.status_code == 200
+            assert res.body["tokens"] == tokens
+    _wait_log(server.log_path, "spec auto: windows by draft length:", 2 * len(prompts))
+    server.stop()
+
+    lines = _auto_lines(server.log_path)
+    os.remove(server.log_path)
+    assert len(lines) == 2 * len(prompts), lines
+    catch_ups = sum(int(line.split("draft catch-ups ")[1].split()[0]) for line in lines)
+    zero = sum(int(item.split(":")[1]) for line in lines
+               for item in line.split("windows by draft length:")[1].split(";")[0].split() if item.startswith("0:"))
+    assert zero > 0, lines       # the slot stopped drafting
+    assert catch_ups > 0, lines  # ... and its draft context was caught up
+
+
+def test_draft_auto_ctx_shift():
+    # a context shift while the draft context is left behind (see test_draft_auto_lags_draft_model): it catches up
+    # first, then both shift; the output is the target's own
+    global server
+
+    def run() -> list:
+        server.n_ctx = 256
+        server.enable_ctx_shift = True
+        server.start()
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "Hello " * 248, "temperature": 0.0, "top_k": 1, "n_predict": 256, "return_tokens": True})
+        assert res.status_code == 200
+        assert res.body["tokens_predicted"] == 256
+        assert res.body["truncated"] == True
+        server.stop()
+        return res.body["tokens"]
+
+    server.model_draft = None
+    server.spec_type = None
+    reference = run()
+    create_server()
+    server.spec_draft_n_min = None
+    server.spec_draft_auto = True
+    assert run() == reference
+
+
 def test_draft_auto_off_switch():
     # --no-spec-draft-auto (the default): no controller, the drafter drafts up to n-max as before
     import os
@@ -408,6 +485,46 @@ def test_draft_token_probs():
         assert abs(tok_draft["logprob"] - tok_no_draft["logprob"]) < 0.25
     # real logprobs are not all exactly 0.0 (prob 1.0)
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
+
+
+def test_draft_auto_pinned_matches_fixed_mtp():
+    # --spec-draft-auto pinned to one width (n-min = auto-max = 3) under a larger cap (n-max 6, the buffers and the
+    # recurrent snapshots sized for 6) drafts and verifies exactly as a fixed draft length of 3: the same tokens and
+    # the same draft statistics, request by request (draft-mtp on small-test: delta-net and attention layers, one MTP
+    # layer; greedy)
+    global server
+    prompts = [
+        "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n",
+        "<|im_start|>user\nCount from one to twenty in words.<|im_end|>\n<|im_start|>assistant\n",
+    ]
+
+    def run(args: list) -> list:
+        global server
+        server = ServerPreset.small_test()
+        server.n_slots = 1
+        server.spec_type = "draft-mtp"
+        server.spec_draft_n_min = 3
+        server.spec_draft_n_max = args[0]
+        server.spec_draft_auto = args[1]
+        if args[1]:
+            server.spec_draft_auto_max = 3
+        server.start()
+        out = []
+        for _ in range(2):
+            for prompt in prompts:
+                res = server.make_request("POST", "/completion", data={
+                    "prompt": prompt, "n_predict": 128, "temperature": 0.0, "top_k": 1, "ignore_eos": True,
+                    "return_tokens": True})
+                assert res.status_code == 200
+                t = res.body["timings"]
+                out.append((res.body["tokens"], t["draft_n"], t["draft_n_accepted"]))
+        server.stop()
+        return out
+
+    fixed = run([3, False])
+    pinned = run([6, True])
+    assert sum(d for _, d, _ in fixed) > 0
+    assert pinned == fixed
 
 
 def test_mtp_draft_matches_target():

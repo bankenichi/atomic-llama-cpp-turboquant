@@ -329,6 +329,7 @@ struct server_slot {
         llama_token shadow  = LLAMA_TOKEN_NULL;    // the draft token past the verified ones
         int64_t     t0      = 0;                   // the window's start
         int         task_id = -1;                  // the request it belongs to
+        double      t_catch_up = 0.0;              // ms the draft context took to catch up before this window's draft
         bool        active  = false;               // planned, not verified yet
         bool        done    = false;               // verified; its time ends when the slot's next step starts
         bool        shared  = false;               // the draft call served other slots too
@@ -336,6 +337,43 @@ struct server_slot {
     std::vector<int32_t> spec_auto_hist;           // this request's windows by verify length
     int64_t spec_auto_t_log = 0;                   // the last periodic log line
     bool    spec_auto_shadow = true;               // shadow drafts allowed by the drafters (see the slot init)
+
+    // A window without a draft call need not feed its batch to a draft model (a draft decode per token for nothing,
+    // nearly a target decode's time with a small target): with --spec-draft-auto and a drafter that can catch up from
+    // token ids (common_speculative_can_lag), the draft context is left behind from position spec_lag_from (-1: in
+    // step) and fed the skipped tokens at once before the next draft call, a context shift or the request's end
+    llama_pos spec_lag_from = -1;
+    int64_t   spec_lag_n    = 0;                   // catch-ups (for the log)
+    int64_t   spec_lag_tok  = 0;                   // tokens fed by them
+
+    bool spec_lag_ok() const {
+        return spec_auto && spec && task && !task->tokens.has_media() &&
+               prompt.tokens.pos_next() == (llama_pos) prompt.n_tokens() && common_speculative_can_lag(spec, id);
+    }
+
+    // feed the draft context the positions it skipped, up to `end` (-1: every position the target holds); returns the
+    // time it took, ms
+    double spec_catch_up(llama_pos end = -1) {
+        if (spec_lag_from < 0) {
+            return 0.0;
+        }
+        const int64_t t0 = ggml_time_us();
+        const int32_t n  = end < 0 ? prompt.n_tokens() : std::min<int32_t>(prompt.n_tokens(), end);
+        llama_tokens toks;
+        toks.reserve(std::max<int32_t>(0, n - spec_lag_from));
+        for (int32_t i = spec_lag_from; i < n; ++i) {
+            toks.push_back(prompt.tokens[i]);
+        }
+        const bool ok = common_speculative_catch_up(spec, id, toks.data(), (int32_t) toks.size(), spec_lag_from);
+        spec_lag_from = -1;
+        spec_lag_n++;
+        spec_lag_tok += (int64_t) toks.size();
+        if (!ok) {
+            // out of step with the target: its drafts are verified all the same, but it must not be cached
+            spec_context_state.invalidate();
+        }
+        return (ggml_time_us() - t0) / 1000.0;
+    }
 
     // finish the window in flight (its time ends now); a window of an earlier request reports its acceptance only
     void spec_auto_finish(int64_t now) {
@@ -444,7 +482,7 @@ struct server_slot {
         // Only a coherent target/draft pair can export implementation boundary
         // state. A stateless fallback may remain usable after a stateful drafter
         // fails, but that does not make the stale draft memory cacheable.
-        const bool draft_synchronized = spec && spec_context_state.is_synchronized() &&
+        const bool draft_synchronized = spec && spec_lag_from < 0 && spec_context_state.is_synchronized() &&
                 common_speculative_state_is_coherent(spec, id);
         if (draft_synchronized) {
             common_speculative_get_state(spec, id, data_spec);
@@ -475,6 +513,9 @@ struct server_slot {
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
         auto res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        if (res.success) {
+            spec_lag_from = -1; // the draft context holds the loaded prompt's state
+        }
         if (!res.success) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         } else if (spec) {
@@ -498,6 +539,7 @@ struct server_slot {
         if (spec) {
             spec_context_state.mark_synchronized();
         }
+        spec_lag_from = -1;
 
         prompt.clear();
     }
@@ -809,6 +851,10 @@ struct server_slot {
         if (is_processing()) {
             GGML_ASSERT(task);
 
+            // a draft context left behind (--spec-draft-auto, see spec_lag_from) catches up: the next request may
+            // reuse this prompt as its prefix, and a saved prompt carries the draft's state
+            spec_catch_up();
+
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
             t_last_used = ggml_time_us();
@@ -965,7 +1011,8 @@ struct server_slot {
                     hist += string_format(" %zu:%d", n, spec_auto_hist[n]);
                 }
             }
-            SLT_INF(*this, "spec auto: windows by draft length:%s; now %d\n", hist.c_str(), spec_auto->width());
+            SLT_INF(*this, "spec auto: windows by draft length:%s; now %d; draft catch-ups %lld (%lld tokens)\n",
+                    hist.c_str(), spec_auto->width(), (long long) spec_lag_n, (long long) spec_lag_tok);
             SLT_TRC(*this, "spec auto: %s\n", spec_auto->describe().c_str());
         }
 
@@ -4036,7 +4083,8 @@ private:
                     return;
                 }
 
-                // Shift context
+                // Shift context (a draft context left behind catches up first: both shift the same positions)
+                slot.spec_catch_up();
                 int n_keep = slot.task->params.n_keep < 0 ? slot.task->n_tokens() : slot.task->params.n_keep;
 
                 if (add_bos_token) {
@@ -4269,6 +4317,14 @@ private:
                     } else if (n_req > 0) {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
+                        // a draft context left behind while the slot did not draft catches up first
+                        if (slot.spec_lag_from >= 0) {
+                            const double t_cu = slot.spec_catch_up();
+                            if (slot.spec_auto && slot.spec_auto_win.active) {
+                                slot.spec_auto_win.t_catch_up = t_cu;
+                            }
+                        }
+
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
@@ -4325,7 +4381,7 @@ private:
             if (slot.spec_auto && slot.spec_auto_win.active) {
                 auto & a = slot.spec_auto_win;
                 a.w.n_drafted  = (int32_t) draft.size();
-                a.w.t_draft_ms = t_draft_us / 1000.0;
+                a.w.t_draft_ms = t_draft_us / 1000.0 + a.t_catch_up;
                 a.shared       = drafting.size() > 1;
                 if ((int32_t) draft.size() > a.w.n_verify) {
                     a.shadow = draft[a.w.n_verify];
@@ -5257,6 +5313,45 @@ private:
                 const llama_pos hi = pos_min - params_base.speculative.draft.n_window;
                 if (hi > 0) {
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), sid, 0, hi);
+                }
+            }
+        }
+
+        // --spec-draft-auto: a view of one generating slot whose window has no draft call is not fed to the draft
+        // context when it can catch up later (server_slot::spec_lag_from); a slot left behind that shares a view with
+        // others catches up before it is fed
+        if (spec_process) {
+            llama_seq_id only = -1;
+            bool single = true;
+            for (const auto & t : batch.view.tokens) {
+                if (!t.seq_ids_extra.empty() || (only >= 0 && t.seq_id != only)) {
+                    single = false;
+                    break;
+                }
+                only = t.seq_id;
+            }
+            if (single && only >= 0 && only < (llama_seq_id) slots.size()) {
+                auto & s = slots[only];
+                if (s.state == SLOT_STATE_GENERATING && s.spec_auto && s.spec_auto_win.active &&
+                        s.spec_auto_win.w.n_req == 0 && s.spec_draft.empty() && s.spec_lag_ok()) {
+                    if (s.spec_lag_from < 0) {
+                        s.spec_lag_from = batch.view.tokens[0].pos[0];
+                    }
+                    spec_process = false;
+                }
+            }
+            if (spec_process) {
+                // up to the slot's first row in this view: its rows here are in its prompt already, and are fed next
+                const auto catch_up = [&](llama_seq_id sid, llama_pos pos) {
+                    if (sid >= 0 && sid < (llama_seq_id) slots.size() && slots[sid].spec_lag_from >= 0) {
+                        slots[sid].spec_catch_up(pos);
+                    }
+                };
+                for (const auto & t : batch.view.tokens) {
+                    catch_up(t.seq_id, t.pos[0]);
+                    for (const llama_seq_id extra : t.seq_ids_extra) {
+                        catch_up(extra, t.pos[0]);
+                    }
                 }
             }
         }

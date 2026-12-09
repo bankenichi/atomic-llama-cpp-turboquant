@@ -340,6 +340,13 @@ struct common_speculative_impl {
 
     virtual bool has_private_positions(llama_seq_id /*seq_id*/) const { return false; }
     virtual bool can_reuse_prefix(llama_seq_id /*seq_id*/, llama_pos /*target_pos*/) const { return true; }
+
+    // (optional, see common_speculative_can_lag) skip the target batches of a sequence that does not draft, then feed
+    // the skipped tokens at once before the next draft
+    virtual bool can_lag(llama_seq_id /*seq_id*/) const { return false; }
+    virtual bool catch_up(llama_seq_id /*seq_id*/, const llama_token * /*tokens*/, int32_t /*n*/, llama_pos /*pos0*/) {
+        return false;
+    }
 };
 
 // the DSpark drafter keeps a raw llama_batch: its context features are staged out of band
@@ -1315,6 +1322,32 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             return false;
         }
 
+        return true;
+    }
+
+    // a text-only request: the draft context mirrors the target's positions with token ids alone
+    bool can_lag(llama_seq_id seq_id) const override {
+        return seq_id >= 0 && seq_id < (llama_seq_id) n_seq && !media_request[seq_id];
+    }
+
+    bool catch_up(llama_seq_id seq_id, const llama_token * tokens, int32_t n, llama_pos pos0) override {
+        if (!can_lag(seq_id)) {
+            return false;
+        }
+        auto * ctx_dft = params.ctx_dft;
+        const int32_t n_batch = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx_dft));
+        for (int32_t off = 0; off < n; off += n_batch) {
+            const int32_t n_chunk = std::min(n_batch, n - off);
+            batch.clear();
+            for (int32_t i = 0; i < n_chunk; ++i) {
+                // only the last row is an output, as in process(): the next draft starts from its own decode
+                batch.add(tokens[off + i], pos0 + off + i, seq_id, off + i == n - 1);
+            }
+            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                SPC_ERR("draft-simple failed to catch up %d tokens of seq %d\n", n, (int) seq_id);
+                return false;
+            }
+        }
         return true;
     }
 
@@ -5595,6 +5628,46 @@ bool common_speculative_state_is_coherent(
     for (size_t i = 0; i < spec->impls.size(); ++i) {
         const auto policy = common_speculative_media_policy_for_type(spec->impls[i]->type);
         if (policy != COMMON_SPECULATIVE_MEDIA_POLICY_STATELESS && !spec->active[i][seq_id]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool common_speculative_can_lag(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->dparams.size()) {
+        return false;
+    }
+    bool stateful = false; // nothing to skip without a stateful implementation
+    for (size_t i = 0; i < spec->impls.size(); ++i) {
+        const auto & impl = spec->impls[i];
+        if (!spec->active[i][seq_id] ||
+                common_speculative_media_policy_for_type(impl->type) == COMMON_SPECULATIVE_MEDIA_POLICY_STATELESS) {
+            continue;
+        }
+        if (!impl->can_lag(seq_id)) {
+            return false;
+        }
+        stateful = true;
+    }
+    return stateful;
+}
+
+bool common_speculative_catch_up(common_speculative * spec, llama_seq_id seq_id, const llama_token * tokens, int32_t n,
+        llama_pos pos0) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->dparams.size()) {
+        return false;
+    }
+    if (n <= 0) {
+        return true;
+    }
+    for (size_t i = 0; i < spec->impls.size(); ++i) {
+        auto & impl = spec->impls[i];
+        if (!spec->active[i][seq_id] ||
+                common_speculative_media_policy_for_type(impl->type) == COMMON_SPECULATIVE_MEDIA_POLICY_STATELESS) {
+            continue;
+        }
+        if (!impl->catch_up(seq_id, tokens, n, pos0)) {
             return false;
         }
     }

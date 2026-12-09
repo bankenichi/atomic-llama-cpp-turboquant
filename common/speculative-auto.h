@@ -45,8 +45,20 @@
 // Shadow drafts: now and then the drafter is asked for one token more than is verified; when every verified token is
 // accepted, the target's next token shows whether the extra one would have been (exact for greedy and sample-and-match
 // verification; not used with rejection sampling). One draft step buys a sample of the next position's acceptance,
-// which a move up needs. At width 0 they are more frequent (up to 3 % of the time, at most 40 % of the windows): they
-// are how drafting comes back.
+// which a move up needs. At width 0 a shadow is a draft call in a window that would have none, and with a small target
+// it costs nearly a window: its extra time is measured apart (the shadow window and the window after it over width 0's
+// own time) and the shadows get up to 3 % of the time at width 0, at most 40 % of the windows.
+//
+// Width 0 (no draft): its time comes only from windows with no draft call in them or in the window before (a draft
+// call's work, or a server's upkeep of the draft model around it, must not read as the target's). A move to width 0
+// needs clear evidence (two standard errors of the whole gain, 16 samples of the first position in the request) only
+// while its predicted gain is small; from a gain of 5 % on it is judged like any other move.
+//
+// Quitting: when the best drafted width's predicted rate stays more than 5 % below width 0's for 16 windows at width 0,
+// drafting is off for the slot: shadow drafts get 0.5 % of the time only. Every 256 windows, then 512, 1024, ... (reset
+// by a new request and by a cost regime change) a short burst at the best drafted width tests whether drafting pays
+// again; any move's test passed from width 0 ends it too. (The server need not feed a draft model the windows without
+// a draft call: it leaves it behind and catches it up before the next draft, see server_slot::spec_lag_from.)
 //
 // The controller holds no model or context: the caller reports each window (common_spec_auto_window), so it can be
 // tested on synthetic traces and on replays of measured runs (tests/test-spec-auto.cpp).
@@ -114,6 +126,9 @@ struct common_spec_auto {
     int64_t n_switches() const { return switches; }
     int64_t n_regime_changes() const { return regimes; }
     int64_t n_shifts() const { return shifts; }      // acceptance shifts detected within requests
+    bool    quitting() const { return quit; }        // drafting is off for the slot (bursts excepted)
+    int64_t n_quits() const { return quits; }
+    int64_t n_bursts() const { return bursts; }
 
     // one line: width, estimates, exploration
     std::string describe() const;
@@ -176,8 +191,9 @@ private:
     // errors of that gain plus the switch penalty spread over a request; known_only: only to widths with timed windows
     // explore (if given): a width whose point estimate wins but whose test fails for want of its own samples, or -1
     int32_t best_move(bool known_only, int32_t * explore = nullptr) const;
-    double gain_se(int32_t m) const { return gain_se(m, n_cur); }
-    double gain_se(int32_t m, int32_t n) const; // s.e. of log rate(m) - log rate(n) (acceptance and cost estimates)
+    // s.e. of log rate(m) - log rate(n) (acceptance and cost estimates); full_acc: the acceptance's whole standard
+    // error, else its share Z_ACC
+    double gain_se(int32_t m, int32_t n, bool full_acc) const;
     double rate_up() const;           // rate(width + 1), its last position's acceptance judged optimistically
     int32_t block_len(int32_t n) const;               // windows of a block at n (longer where switches are dear)
     int32_t best_measured() const;    // the best width whose time and acceptance the slot has measured well (or -1)
@@ -199,6 +215,7 @@ private:
     void   add_penalty(double x, double t_ref); // a switch's extra time over its settling windows
     void   reset_shift();
     void   regime_change(const char * why);
+    void   cost_regime(int32_t key); // the time of verify width key moved for good: the other times start afresh
     void   set_width(int32_t n, int32_t len, bool move = true); // move: a decision (not a probe or its return)
     double own_weight(const rkey & k) const;        // a key's own share against the line (see K_SHRINK)
 
@@ -215,6 +232,8 @@ private:
     int32_t n_cur     = 0;
     int32_t n_home    = 0;     // width to return to after a probe
     bool    probing   = false;
+    bool    probe0_first = false; // a probe of width 0 in its first step (see decide)
+    bool    probe_restarted = false; // the probed width's key restarted on a run of far samples during the probe
     int32_t left      = 0;     // windows left in the current block
     bool    switched  = false; // the width changed within a request: the next window rebuilds the verify graph
     bool    first     = true;  // the first window of a request
@@ -266,6 +285,26 @@ private:
 
     // the window of the last usable time sample: without recent ones the length holds (see decide)
     int64_t last_cost_at = std::numeric_limits<int64_t>::min() / 2;
+
+    int32_t prev_req = -1;     // the previous window's draft request (0: no draft call; -1: none in this request)
+
+    // shadow drafts at width 0, accounted apart: the extra time of a shadow window and of the window after it over
+    // width 0's own time (a moving average), and the time at width 0 with the shadows' share of it (for the log)
+    ema     shadow0;
+    double  shadow0_pend = -1.0; // a shadow window's extra, waiting for the window after it
+    double  zero_ms      = 0.0;
+    double  shadow0_ms   = 0.0;
+    double  shadow0_cost() const; // ms a shadow draft adds at width 0
+
+    // quitting (see the header comment): drafting off, bursts on a back-off
+    bool    quit         = false;
+    bool    bursting     = false; // a burst at a drafted width runs (it returns to 0 unless drafting pays)
+    int64_t quit_backoff = 0;     // windows from a quit or a failed burst to the next burst
+    int64_t quit_at      = 0;     // the window the next burst is due
+    int64_t zero_cond_from = -1;  // since when the quit condition holds at width 0 (-1: it does not)
+    int64_t quits        = 0;
+    int64_t bursts       = 0;
+    void    quit_check();         // at a decision at width 0: enter the quit state when its condition held long enough
 
     std::mt19937 rng;
 };
