@@ -54,11 +54,11 @@ struct common_spec_auto_params {
     int32_t  n_max    = 6;      // the longest draft
     int32_t  n_start  = -1;     // a cold slot's width (-1: 1, at least n_min)
     int32_t  block    = 4;      // windows between two decisions
-    int32_t  probe    = 4;      // windows of a probe block at a neighbouring width
+    int32_t  probe    = 5;      // steady windows of a probe block at a neighbouring width (after its settling ones)
     float    min_gain = 0.01f;  // a move needs a predicted rate this much above the current width's
     float    eps_max  = 0.15f;  // random probe probability per decision at a start or after a regime change
     float    eps_min  = 0.01f;  // its floor once the estimates have settled
-    int32_t  stale    = 256;    // windows after which a neighbour's verify time is measured again
+    int32_t  stale    = 1024;   // windows after which a near neighbour's verify time is measured again
     uint32_t seed     = 0x5eedu;
 };
 
@@ -111,18 +111,33 @@ struct common_spec_auto {
     std::string describe() const;
 
 private:
-    struct curve {                  // an estimate per key (verify width or draft steps), fitted for missing keys
-        std::vector<double>  v;
-        std::vector<int32_t> n;     // samples
-        std::vector<int64_t> at;    // window of the last sample
-        std::vector<int32_t> run;   // consecutive samples far from the settled value (see admit)
-        double prior_slope = 0.25;  // relative change per key when one key is known
-        bool   proportional = false;// with one key known: value proportional to the key (draft steps)
-        void   init(int32_t n_keys, double slope, bool prop);
-        void   add(int32_t key, double y, double alpha);
-        bool   admit(int32_t key, double y); // false: an isolated outlier of a settled value, not to be added
-        double eval(int32_t key) const;
-        bool   known(int32_t key) const { return key >= 0 && key < (int32_t) n.size() && n[key] > 0; }
+    // one key's steady-state time samples (verify width or draft steps): a robust running location. The first
+    // samples start it from their median; then each sample moves it by a clipped step (Huber); a sample far from it
+    // (more than FAR) is left out, unless FAR_RUN come in a row: then the cost changed and the key restarts from them
+    struct rkey {
+        double  m      = 0.0;       // location, ms
+        double  s      = 0.0;       // scale of one sample, ms (about its standard deviation)
+        int32_t n      = 0;         // samples taken in
+        int64_t at     = std::numeric_limits<int64_t>::min() / 2; // window of the last sample
+        double  buf[5] = {};        // the first samples (the median start)
+        double  far[3] = {};        // consecutive samples far from m
+        int32_t far_n  = 0;
+        bool    add(double y, int64_t now); // true: the key restarted on a run of far samples (a cost change)
+        void    reset() { n = 0; far_n = 0; at = std::numeric_limits<int64_t>::min() / 2; }
+        double  n_eff() const;      // samples' worth of its location (at most the moving average's memory)
+    };
+
+    // a monotone line through the keys' locations, weighted by their samples: value = ym + b (x - xm), b >= 0. With
+    // one key: a proportional or a prior-slope extrapolation, with a wide error
+    struct line {
+        int32_t keys = 0;
+        double  xm = 0.0, ym = 0.0, b = 0.0, sw = 0.0, sxx = 0.0;
+        double  s_rel = 0.1;        // pooled relative scale of one sample
+        double  misfit = 0.0;       // the keys' spread around the line beyond their noise, ms
+        bool    prop = false;       // one key: proportional to the key (draft steps); else a prior slope
+        double  eval(double x) const;
+        double  se_at(double x) const;                // s.e. of eval(x)
+        double  se_diff(double x1, double x2) const;  // s.e. of eval(x1) - eval(x2)
     };
 
     struct ema {                    // a moving average that averages its first samples exactly
@@ -133,6 +148,7 @@ private:
 
     struct pos_est {                // a probability per draft position: prior, slot history and this request
         ema     slot;
+        ema     slot_long;          // the slot's history over ~ALPHA_LONG^-1 windows (where a request starts)
         double  req_v  = 0.0;       // this request's estimate
         int32_t req_n  = 0;
         double  fast   = 0.0;       // a fast moving average of this request's samples (shift detection)
@@ -145,22 +161,30 @@ private:
     };
 
     void   decide();
-    int32_t best_move(bool known_only) const; // the best shorter or one longer width over the next block (or n_cur)
+    // the best move from the current width: any shorter length, or one longer, whose predicted gain beats z standard
+    // errors of that gain plus the switch penalty spread over a request; known_only: only to widths with timed windows
+    // explore (if given): a width whose point estimate wins but whose test fails for want of its own samples, or -1
+    int32_t best_move(bool known_only, int32_t * explore = nullptr) const;
+    double gain_se(int32_t m) const;  // s.e. of rate(m) / rate(width) - 1 (acceptance and cost estimates)
     double rate_up() const;           // rate(width + 1), its last position's acceptance judged optimistically
-    double rate_over_block(int32_t n, bool up) const; // tokens per ms over the next block after a move to n
-    int32_t block_len(int32_t n) const;               // windows of a block at n (longer where rebuilds are dear)
+    int32_t block_len(int32_t n) const;               // windows of a block at n (longer where switches are dear)
     int32_t best_measured() const;    // the best width whose time and acceptance the slot has measured well (or -1)
     // r[k] and d[k] for k = 0 .. n_max + 1 (r[0] = d[0] = 1), from the blended estimates or, slot_only, from the
     // slot's history alone; one pass over the positions
     void   fill_probs(bool slot_only, std::vector<double> & pr, std::vector<double> & pd) const;
     void   ensure_probs() const;      // pr_cur / pd_cur up to date
+    void   ensure_fits() const;       // vfit / dfit up to date
+    void   fit(const std::vector<rkey> & k, int32_t lo, bool prop, line & out) const;
     double tokens_of(int32_t n, const std::vector<double> & pr) const; // E(n)
     double ms_of(int32_t n, const std::vector<double> & pd) const;     // T(n)
     double prob_r(int32_t k) const;   // r[k]
     double prob_d(int32_t k) const;   // d[k]
     double verify_ms(int32_t w) const;
+    double verify_se(int32_t w) const;                // s.e. of verify_ms(w)
+    double verify_se_diff(int32_t w1, int32_t w2) const;
     double draft_ms(int32_t s) const;
-    void   add_rebuild(double x, double t_ref); // a rebuild sample: window time over the width's usual time t_ref
+    bool   w1_measured() const;       // width 1 (no draft) has enough steady windows of its own
+    void   add_penalty(double x, double t_ref); // a switch's extra time over its settling windows
     void   reset_shift();
     void   regime_change(const char * why);
     void   set_width(int32_t n, int32_t len);
@@ -169,14 +193,17 @@ private:
 
     std::vector<pos_est> r;    // [k], k = 1..n_max + 1 (index 0 unused)
     std::vector<pos_est> d;
-    curve verify;              // key: verify width w = drafted + 1, 1..n_max + 1
-    curve draft;               // key: draft steps, 1..n_max + 1
+    std::vector<rkey> vkeys;   // [w]: verify windows of width w = drafted + 1, 1..n_max + 1 (index 0 unused)
+    std::vector<rkey> dkeys;   // [s]: draft calls of s steps, 1..n_max + 1 (index 0 unused)
+    mutable line vfit;         // over widths >= 2 (width 1, a single token, takes other kernels on a device)
+    mutable line dfit;
+    mutable bool fits_ok = false;
 
     int32_t n_cur     = 0;
     int32_t n_home    = 0;     // width to return to after a probe
     bool    probing   = false;
     int32_t left      = 0;     // windows left in the current block
-    bool    switched  = false; // the width changed within a request: the next window's time includes a graph rebuild
+    bool    switched  = false; // the width changed within a request: the next window rebuilds the verify graph
     bool    first     = true;  // the first window of a request
     bool    warm      = false; // the slot has served a request (its history is worth starting from)
     int64_t windows   = 0;
@@ -184,14 +211,34 @@ private:
     int64_t regimes   = 0;
     int64_t shifts    = 0;
     int64_t decisions_since_regime = 0;
+    int64_t regime_at = 0;     // the window of the last cost regime change
     const char * last_regime = "none";
 
-    double  rebuild   = 0.0;   // measured cost of a width change, ms (a signed mean; clamped at 0 where used)
-    int32_t rebuild_n = 0;
-    double  rebuild_first[3] = { 0.0, 0.0, 0.0 }; // the first samples (a robust start)
-    int32_t rebuild_run = 0;   // consecutive rebuild samples far from the estimate
-    int32_t prev_key  = -1;    // the previous window's verify width (a different one rebuilds the graph)
-    bool    shape_lost = false;// the previous window ran in a shared batch: this one rebuilds the graph
+    // steady state: windows at the same verify width since it last changed (a request start, a move, a capped or
+    // stopped draft, a shared batch), and draft calls of the same steps in a row; the first SETTLE windows after a
+    // change are not time samples, they measure the switch's penalty
+    int32_t prev_key   = -1;
+    int32_t prev_steps = -1;
+    int32_t run_v      = 0;
+    int32_t run_d      = 0;
+    bool    shape_lost = false; // the previous window ran in a shared batch
+    bool    ep_on      = false; // a switch's settling windows are being measured
+    double  ep_sum     = 0.0;
+    int32_t ep_n       = 0;
+
+    int32_t req_windows = 0;       // windows of this request so far
+    int32_t n_requests  = 0;       // requests the slot has finished
+    // the last move within this request: going straight back pays its penalty again (see best_move)
+    int32_t last_from   = -1;
+    int32_t last_at     = 0;
+    double  amort(int32_t n) const;  // a switch to n: its penalty spread over AMORT windows, as a share of their time
+    bool    is_cold() const;         // the slot's first request, or just after a cost regime change: learn quickly
+
+    double  penalty   = 0.0;   // a switch's extra time over its settling windows, ms (signed mean; clamped at use)
+    int32_t penalty_n = 0;
+    double  penalty_first[3] = { 0.0, 0.0, 0.0 };
+    int32_t penalty_run = 0;   // consecutive penalty samples far from the estimate
+
     // the shift tests on the first position (CUSUM down and up): sums, and the samples since each last stood at 0
     double  cus_dn = 0.0, cus_up = 0.0;
     int32_t cus_dn_n = 0, cus_up_n = 0;
@@ -201,10 +248,6 @@ private:
     mutable std::vector<double> pr_cur;
     mutable std::vector<double> pd_cur;
     mutable bool probs_ok = false;
-
-    // regime detection: the current width's time against its value once settled (ref_v at verify width ref_key)
-    int32_t ref_key   = -1;
-    double  ref_v     = 0.0;
 
     // the window of the last usable time sample: without recent ones the length holds (see decide)
     int64_t last_cost_at = std::numeric_limits<int64_t>::min() / 2;

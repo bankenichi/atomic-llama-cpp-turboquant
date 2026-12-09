@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <random>
@@ -363,12 +364,30 @@ void test_off_and_back() {
                 const scenario & s = (i < 200 || i >= 400) ? good : bad;
                 const auto plan = ctl.plan(1 << 20, true);
                 int tokens; double ms;
-                ctl.observe(sm.run(s, plan, tokens, ms));
+                const auto wnd = sm.run(s, plan, tokens, ms);
+                ctl.observe(wnd);
+                {
+                    static const char * oab = getenv("TEST_SPEC_AUTO_OAB");
+                    static int n_sh = 0, n_one = 0;
+                    if (oab && atoi(oab) == c * 100 + seed && i >= 400) {
+                        n_sh  += plan.n_req > plan.n_verify && plan.n_verify == 0 && wnd.shadow >= 0;
+                        n_one += plan.n_req > plan.n_verify && plan.n_verify == 0 && wnd.shadow > 0;
+                        if (i % 40 == 39) {
+                            fprintf(stderr, "[oab shadows at width 0 since 400: %d, accepted %d; width %d, acc1 %.2f]\n",
+                                    n_sh, n_one, ctl.width(), ctl.expected_tokens(1) - 1.0);
+                        }
+                    }
+                }
                 if (i >= 200 && i < 400 && off_at == 999 && ctl.width() == 0) {
                     off_at = i - 200 + 1;
                 }
                 if (i == 399) {
                     width_399 = ctl.width();
+                }
+                // TEST_SPEC_AUTO_OAB=<case*100+seed>: the controller's estimates along the run (stderr)
+                static const char * oab = getenv("TEST_SPEC_AUTO_OAB");
+                if (oab && atoi(oab) == c * 100 + seed && (i == 199 || i == 399 || i == 450 || i == 520 || i == 599)) {
+                    fprintf(stderr, "[oab %d %d] %s\n", c * 100 + seed, i, ctl.describe().c_str());
                 }
                 if (i >= 400 && back_at == 999 && ctl.width() >= 1) {
                     back_at = i - 400 + 1;
@@ -780,6 +799,15 @@ struct replay_costs {
     double draft[8];    // [s], s = 1..7: ms of a draft call of s steps
     double rebuild_ms;  // a verify window whose width differs from the previous one rebuilds the graph
     double noise;       // relative s.d. of the times
+    // what the GPU showed besides (the measured runs of round 2): the windows after a change of verify width cost more
+    // than the first one's rebuild alone (warm-up: each next one `settle` times the extra of the one before), and now
+    // and then a window or a draft call is far slower (the server's queue, the host)
+    double settle      = 0.0;  // the extra of the j-th window after a change: rebuild_ms * settle^(j-1)
+    double p_out       = 0.0;  // probability that a window's verify time is an outlier (x 1.5-4)
+    double p_out_draft = 0.0;  // probability that a draft call is an outlier (x 2-8)
+    // a window without a draft while a draft head is loaded costs this much more than the no-draft run's (round 2's
+    // auto runs measured 40.2 and 45.3 ms at width 0 on the incumbent against 38.1 for a run without the head)
+    double head0       = 0.0;
 };
 
 // fitted as above (the last width and step extrapolated)
@@ -789,8 +817,25 @@ static replay_costs incumbent_costs(double rebuild) {
 }
 
 static replay_costs student_costs(double rebuild) {
+    if (getenv("ABL_FLATSTU")) {
+        return { "student", { 0, 9.12, 12.6, 12.6, 12.6, 12.6, 12.6, 12.6 },
+                 { 0, 1.21, 2.61, 3.63, 4.62, 5.63, 6.57, 7.5 }, rebuild, 0.03 };
+    }
     return { "student", { 0, 9.12, 12.53, 13.38, 12.64, 11.90, 12.49, 12.54 },
              { 0, 1.21, 2.61, 3.63, 4.62, 5.63, 6.57, 7.5 }, rebuild, 0.03 };
+}
+
+// the same costs as the GPU delivers them to the controller (round 2's GPU runs): +-10 % noise per window, 3 % of the
+// windows and 3 % of the draft calls far slower, the first window after a change of verify width up to ~10 ms slower
+// and the next ones a quarter of the extra of the one before
+static replay_costs gpu_like(replay_costs c, double rebuild) {
+    c.rebuild_ms  = rebuild;
+    c.noise       = 0.10;
+    c.settle      = getenv("ABL_SETTLE") ? atof(getenv("ABL_SETTLE")) : 0.25;
+    c.p_out       = 0.03;
+    c.p_out_draft = 0.03;
+    c.head0       = 0.06;
+    return c;
 }
 
 // a policy: the controller, a fixed length, or the per-request oracle
@@ -798,12 +843,14 @@ struct policy {
     virtual ~policy() = default;
     virtual void on_request(int /*i*/) {}
     virtual common_spec_auto_plan plan(int limit) = 0;
+    virtual bool has_head() const { return true; }
     virtual void observe(const common_spec_auto_window &) {}
 };
 
 struct fixed_policy : policy {
     int n;
     explicit fixed_policy(int n) : n(n) {}
+    bool has_head() const override { return n > 0; } // n = 0: the run without a draft head
     common_spec_auto_plan plan(int limit) override {
         common_spec_auto_plan p;
         p.n_verify = p.n_req = std::max(0, std::min(n, limit));
@@ -846,10 +893,16 @@ struct auto_policy : policy {
 
 struct replay_stats {
     double tokens = 0.0, ms = 0.0;
+    double extra = 0.0;       // ms spent in the windows after verify-width changes beyond their settled time
+    double extra_req = 0.0;   // ... of it, in the first windows of requests (every policy pays those)
+    double shadow_ms = 0.0;   // ms of shadow draft steps
     std::vector<double> win_by_n = std::vector<double>(8, 0.0);
     void add(const replay_stats & o) {
         tokens += o.tokens;
         ms     += o.ms;
+        extra     += o.extra;
+        extra_req += o.extra_req;
+        shadow_ms += o.shadow_ms;
         for (size_t i = 0; i < win_by_n.size(); ++i) { win_by_n[i] += o.win_by_n[i]; }
     }
     double rate() const { return ms > 0.0 ? 1000.0 * tokens / ms : 0.0; } // tok/s
@@ -861,12 +914,18 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
                            uint32_t seed) {
     replay_stats st;
     int prev_width = -1;
+    int since      = 0; // windows at the current verify width since it changed (1: the first)
+    int req_since  = -1; // since, while the width has not changed since the request started
     for (int i = first; i < last; ++i) {
         std::mt19937 rng(seed * 7919u + (uint32_t) i);
+        std::mt19937 rng_t(seed * 104729u + (uint32_t) i); // the times' own stream (policies draw differently)
         auto u = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); };
-        auto jitter = [&] { return std::max(0.5, 1.0 + std::normal_distribution<double>(0.0, c.noise)(rng)); };
+        auto ut = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng_t); };
+        auto jitter = [&] { return std::max(0.5, 1.0 + std::normal_distribution<double>(0.0, c.noise)(rng_t)); };
         pol.on_request(i);
         int remaining = prof[i].tokens - 1;
+        const double tok0 = st.tokens, ms0 = st.ms;
+        int hist[8] = {};
         while (remaining > 0) {
             const auto plan = pol.plan(remaining - 1);
             common_spec_auto_window w;
@@ -883,17 +942,43 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
                 w.shadow = u() < prof[i].p[plan.n_verify] ? 1 : 0;
             }
             const int width = w.n_verified + 1;
-            w.t_draft_ms = plan.n_req > 0 ? c.draft[plan.n_req] * jitter() : 0.0;
-            double t_v = c.verify[width] * jitter();
-            if (width != prev_width) {
-                t_v += c.rebuild_ms; // a new verify shape (the first window of every request too: after the prompt)
+            w.t_draft_ms = 0.0;
+            if (plan.n_req > 0) {
+                w.t_draft_ms = c.draft[plan.n_req] * jitter();
+                if (c.p_out_draft > 0.0 && ut() < c.p_out_draft) {
+                    w.t_draft_ms *= 2.0 + 6.0 * ut();
+                }
+            }
+            double t_v = c.verify[width] * jitter() * (width == 1 && pol.has_head() ? 1.0 + c.head0 : 1.0);
+            if (c.p_out > 0.0 && ut() < c.p_out) {
+                t_v *= 1.5 + 2.5 * ut();
+            }
+            // a new verify shape (the first window of every request too: after the prompt), then its warm-up
+            const bool req_start = prev_width < 0;
+            since = width != prev_width ? 1 : since + 1;
+            if (since == 1) {
+                t_v += c.rebuild_ms;
+                st.extra += c.rebuild_ms;
+                st.extra_req += req_start ? c.rebuild_ms : 0.0;
+                req_since = req_start ? 1 : req_since;
+            } else if (c.settle > 0.0 && since <= 6) {
+                const double x = c.rebuild_ms * std::pow(c.settle, since - 1);
+                t_v += x;
+                st.extra += x;
+                st.extra_req += req_since == since - 1 ? x : 0.0;
+                req_since = req_since == since - 1 ? since : -1;
+            }
+            if (plan.n_req > plan.n_verify) {
+                st.shadow_ms += c.draft[plan.n_req] - c.draft[plan.n_verify];
             }
             prev_width = width;
             w.t_window_ms = w.t_draft_ms + t_v;
             // TEST_SPEC_AUTO_TRACE=<seed>: the controller's window lengths of that seed on stderr, "request:length[s]"
             // (s: a shadow draft), to see how it moves request by request
             static const char * trace = getenv("TEST_SPEC_AUTO_TRACE");
-            if (trace && seed == (uint32_t) atoi(trace) && dynamic_cast<auto_policy *>(&pol)) {
+            static const char * trace_case = getenv("TEST_SPEC_AUTO_CASE");
+            if (trace && seed == (uint32_t) atoi(trace) && dynamic_cast<auto_policy *>(&pol) &&
+                (!trace_case || strcmp(trace_case, c.name) == 0)) {
                 fprintf(stderr, "%d:%d%s ", i, plan.n_verify, plan.n_req > plan.n_verify ? "s" : "");
             }
             const int produced = std::min(acc + 1, remaining);
@@ -901,9 +986,27 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
             st.tokens += produced;
             st.ms     += w.t_window_ms;
             st.win_by_n[std::min(plan.n_verify, 7)] += 1.0;
+            hist[std::min(plan.n_verify, 7)]++;
             pol.observe(w);
         }
+        // TEST_SPEC_AUTO_REQ=<seed>: every policy's tok/s per request of that seed and its windows by length (stderr)
+        static const char * reqs = getenv("TEST_SPEC_AUTO_REQ");
+        if (reqs && seed == (uint32_t) atoi(reqs)) {
+            auto * fp = dynamic_cast<fixed_policy *>(&pol);
+            fprintf(stderr, "[%s %s req %2d] %7.2f tok/s |", c.name,
+                    dynamic_cast<auto_policy *>(&pol) ? "auto " : (dynamic_cast<oracle_policy *>(&pol) ? "orac " : (fp && fp->n == 4 ? "n4   " : (fp && fp->n == 1 ? "n1   " : "fixed"))),
+                    i, 1000.0 * (st.tokens - tok0) / std::max(1e-9, st.ms - ms0));
+            for (int k = 0; k < 8; ++k) { if (hist[k]) fprintf(stderr, " %d:%d", k, hist[k]); }
+            fprintf(stderr, "\n");
+        }
         prev_width = -1; // the prompt of the next request runs at another shape
+        // TEST_SPEC_AUTO_DESC=<seed>: the controller's estimates at the end of every request of that seed (stderr)
+        static const char * desc = getenv("TEST_SPEC_AUTO_DESC");
+        if (desc && seed == (uint32_t) atoi(desc)) {
+            if (auto * ap = dynamic_cast<auto_policy *>(&pol)) {
+                fprintf(stderr, "[%s request %d] %s\n", c.name, i, ap->ctl.describe().c_str());
+            }
+        }
     }
     return st;
 }
@@ -928,6 +1031,8 @@ static common_spec_auto_params replay_params(int cap, int s) {
     p.n_min = 0;
     p.n_max = cap;
     p.seed  = 0x5eedu + (uint32_t) s;
+    if (const char * ns = getenv("ABL_NSTART")) { p.n_start = atoi(ns); }
+    if (const char * mg = getenv("ABL_MG")) { p.min_gain = (float) atof(mg); }
     return p;
 }
 
@@ -944,9 +1049,10 @@ static std::vector<request_profile> scaled(const request_profile * prof, int sca
 // / best fixed must reach it (0: not gated); max_sw: switches per 1000 windows must stay at or below it (0: not gated)
 static double replay_case(const char * label, const request_profile * prof, const replay_costs & c, int cap,
                           double gate, double max_sw = 0.0) {
-    printf("replay %-30s (rebuild %4.1f ms), token-weighted tok/s over %d seeds:", label, c.rebuild_ms, REPLAY_SEEDS);
+    printf("replay %-38s (rebuild %4.1f ms), token-weighted tok/s over %d seeds:", label, c.rebuild_ms, REPLAY_SEEDS);
     double best_fixed = 0.0;
     int    best_n     = 0;
+    double best_extra = 0.0;
     for (int n = 0; n <= cap; ++n) {
         const auto st = replay_seeds([&](int) { return std::unique_ptr<policy>(new fixed_policy(n)); }, prof, 0,
                                      N_PROFILES, c);
@@ -954,6 +1060,7 @@ static double replay_case(const char * label, const request_profile * prof, cons
         if (st.rate() > best_fixed) {
             best_fixed = st.rate();
             best_n     = n;
+            best_extra = st.ms > 0.0 ? st.extra / st.ms : 0.0;
         }
     }
     const auto orc = replay_seeds([&](int) { return std::unique_ptr<policy>(new oracle_policy(prof, &c, cap)); }, prof,
@@ -975,6 +1082,8 @@ static double replay_case(const char * label, const request_profile * prof, cons
     for (int n = 0; n <= cap; ++n) {
         printf(" %d:%.2f", n, au.win_by_n[n] / std::max(1.0, tot));
     }
+    printf("; switch extra %.2f %% of the time (request starts %.2f %%; best fixed %.2f %%), shadow steps %.2f %%",
+           100.0 * au.extra / au.ms, 100.0 * au.extra_req / au.ms, 100.0 * best_extra, 100.0 * au.shadow_ms / au.ms);
     printf("; %.1f switches per request (%.1f per 1000 windows), %.2f shifts per request, rebuild measured %.1f ms",
            switches / (REPLAY_SEEDS * N_PROFILES), sw_k, shifts / (REPLAY_SEEDS * N_PROFILES), rebuild / REPLAY_SEEDS);
     if (gate > 0.0) {
@@ -1017,7 +1126,7 @@ static void replay_regime(const char * label, const request_profile * pa, const 
             best_n     = n;
         }
     }
-    printf("replay %-30s second half: auto %.2f tok/s = %.1f %% of the best fixed n%d (%.2f); gate %.1f %%: margin "
+    printf("replay %-38s second half: auto %.2f tok/s = %.1f %% of the best fixed n%d (%.2f); gate %.1f %%: margin "
            "%+.1f points\n", label, au_b.rate(), 100.0 * au_b.rate() / best_fixed, best_n, best_fixed, 100.0 * gate,
            100.0 * (au_b.rate() / best_fixed - gate));
     CHECK(au_b.rate() >= gate * best_fixed, "replay %s: second half %.2f < %.3f x %.2f", label, au_b.rate(), gate,
@@ -1029,28 +1138,31 @@ static void replay_regime(const char * label, const request_profile * pa, const 
 static const double LONG_MAX_SW = 30.0;
 
 static void test_replay() {
-    // the gate: the measured setups with a moderate rebuild cost
-    replay_case("incumbent, cap 4",         INCUMBENT_PROFILES, incumbent_costs(5.0), 4, 0.985);
-    replay_case("student, cap 6",           STUDENT_PROFILES,   student_costs(1.0),   6, 0.985);
-    // how the result depends on what a width change costs (not gated: the rebuild cost is measured on the GPU)
-    replay_case("incumbent, cap 4",         INCUMBENT_PROFILES, incumbent_costs(0.0), 4, 0.0);
-    replay_case("incumbent, cap 4",         INCUMBENT_PROFILES, incumbent_costs(20.0), 4, 0.0);
-    replay_case("incumbent, cap 6",         INCUMBENT_PROFILES, incumbent_costs(5.0), 6, 0.0);
-    replay_case("student, cap 6",           STUDENT_PROFILES,   student_costs(0.0),   6, 0.0);
-    replay_case("student, cap 6",           STUDENT_PROFILES,   student_costs(4.0),   6, 0.0);
-    // long stationary requests (each 10 times longer, ~400-700 windows): the request estimate saturates, near ties
-    // must not churn
+    // the gate: the measured setups with the costs as the GPU delivers them to the controller (noise, outliers, the
+    // windows after a width change slower; round 2 passed the clean replay and missed on the GPU)
+    const auto inc_gpu = gpu_like(incumbent_costs(0.0), 10.0);
+    const auto stu_gpu = gpu_like(student_costs(0.0), 10.0);
+    replay_case("incumbent, cap 4, GPU-like",  INCUMBENT_PROFILES, inc_gpu, 4, 0.985);
+    replay_case("student, cap 6, GPU-like",    STUDENT_PROFILES,   stu_gpu, 6, 0.985);
+    // the clean replay of round 2 (exact costs, 3 % noise)
+    replay_case("incumbent, cap 4",            INCUMBENT_PROFILES, incumbent_costs(5.0), 4, 0.985);
+    replay_case("student, cap 6",              STUDENT_PROFILES,   student_costs(1.0),   6, 0.985);
+    // how the result depends on what a width change costs (not gated)
+    replay_case("incumbent, cap 4, GPU-like",  INCUMBENT_PROFILES, gpu_like(incumbent_costs(0.0), 5.0),  4, 0.0);
+    replay_case("incumbent, cap 4, GPU-like",  INCUMBENT_PROFILES, gpu_like(incumbent_costs(0.0), 20.0), 4, 0.0);
+    replay_case("incumbent, cap 6, GPU-like",  INCUMBENT_PROFILES, inc_gpu, 6, 0.0);
+    replay_case("student, cap 6, GPU-like",    STUDENT_PROFILES,   gpu_like(student_costs(0.0), 4.0),  6, 0.0);
+    replay_case("student, cap 6, GPU-like",    STUDENT_PROFILES,   gpu_like(student_costs(0.0), 20.0), 6, 0.0);
+    // long stationary requests (each 10 times longer, ~400-700 windows): near ties must not churn
     {
         const auto inc10 = scaled(INCUMBENT_PROFILES, 10);
         const auto stu10 = scaled(STUDENT_PROFILES, 10);
-        replay_case("incumbent, cap 4, 10x long",  inc10.data(), incumbent_costs(5.0), 4, 0.985, LONG_MAX_SW);
-        replay_case("student, cap 6, 10x long",    stu10.data(), student_costs(1.0),   6, 0.985, LONG_MAX_SW);
+        replay_case("incumbent, cap 4, 10x long, GPU-like", inc10.data(), inc_gpu, 4, 0.985, LONG_MAX_SW);
+        replay_case("student, cap 6, 10x long, GPU-like",   stu10.data(), stu_gpu, 6, 0.985, LONG_MAX_SW);
     }
     // regime changes both ways on one slot
-    replay_regime("incumbent -> student",   INCUMBENT_PROFILES, incumbent_costs(5.0), STUDENT_PROFILES,
-                  student_costs(1.0), 6, 0.98);
-    replay_regime("student -> incumbent",   STUDENT_PROFILES, student_costs(1.0), INCUMBENT_PROFILES,
-                  incumbent_costs(5.0), 6, 0.98);
+    replay_regime("incumbent -> student, GPU-like", INCUMBENT_PROFILES, inc_gpu, STUDENT_PROFILES, stu_gpu, 6, 0.98);
+    replay_regime("student -> incumbent, GPU-like", STUDENT_PROFILES, stu_gpu, INCUMBENT_PROFILES, inc_gpu, 6, 0.98);
 }
 
 } // namespace

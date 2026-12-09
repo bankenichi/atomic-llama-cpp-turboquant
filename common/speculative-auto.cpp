@@ -5,10 +5,16 @@
 #include <cstdio>
 #include <limits>
 
-// acceptance: the slot's long-run estimate follows all its windows slowly; a request's own estimate is the mean of its
-// first samples, then a moving average over ~ALPHA_REQ^-1 samples: long enough that near ties between two widths do
-// not flip on noise in a long request (at 1/24 they did), while jumps are left to the shift test below
+//
+// acceptance
+//
+
+// the slot's long-run estimate follows all its windows slowly; a request's own estimate is the mean of its first
+// samples, then a moving average over ~ALPHA_REQ^-1 samples: long enough that near ties between two widths do not flip
+// on noise in a long request, while jumps are left to the shift test below
 static constexpr double ALPHA_ACC   = 0.03;
+// where a request starts: the slot's history over more requests (a single low-acceptance request must not set it)
+static constexpr double ALPHA_LONG = 0.005;
 static constexpr double ALPHA_REQ   = 1.0 / 48;
 // a text change within a request: two one-sided CUSUM tests on the first position's acceptance, each summing (while
 // positive) the log-likelihood ratio of p0 -/+ SHIFT_STEP against p0, the request's estimate before the sample; either
@@ -22,6 +28,7 @@ static constexpr double  SHIFT_STEP   = 0.35;
 static constexpr double  SHIFT_H      = 7.0;
 static constexpr int32_t SHIFT_MIN    = 8;
 static constexpr int64_t SHIFT_RECENT = 6;
+static constexpr int32_t SHIFT_RESTART_N = 4;
 // in the blend: the prior counts as PRIOR_W windows, the slot's history as at most K_SLOT, the request as at most W_REQ
 static constexpr double PRIOR_W     = 2.0;
 static constexpr double K_SLOT      = 4.0;
@@ -31,25 +38,84 @@ static constexpr double PRIOR_R1    = 0.5;   // the first position
 static constexpr double PRIOR_RATIO = 0.6;   // each next position, relative to the one before
 
 // a request's start width: the slot's best among the widths whose positions it has seen START_SAMPLES times or more
-// each and whose verify time it has measured START_TIMES times or more (a lucky handful of windows does not count)
+// each and whose time it can predict from two widths measured (a lucky handful of windows does not count)
 static constexpr int32_t START_SAMPLES = 8;
-static constexpr int32_t START_TIMES   = 3;
 
-static constexpr double ALPHA_COST  = 0.15;  // times: ~6 windows of memory (wall times are far less noisy)
-static constexpr double COST_JUMP   = 1.3;   // the current width's time moved by this factor: a cost regime change
-static constexpr double  OUTLIER     = 1.3;  // a time sample this factor away from a settled estimate is an outlier
-static constexpr int32_t OUTLIER_RUN = 3;    // ... unless this many come in a row
+//
+// costs
+//
 
-// the rebuild estimate starts from its first samples robustly: the first alone counts for at most REBUILD_FIRST of the
-// width's window time, then the smaller of two, then the median of three; after that a moving average (signed, so
-// noise does not bias it up) without the samples whose window is an outlier (see curve::admit)
-static constexpr double REBUILD_FIRST = 0.25;
+// Window times as a GPU delivers them are noisy (+-10 % per window), have outliers (a queue stall, a slow draft call),
+// and the windows after a change of the verify width are slower than the settled ones (the graph rebuild, then
+// warm-up). So: the first SETTLE windows after any change of the verify width (a request's start, a move, a draft
+// capped or stopped early, a shared batch) are not time samples; they measure the switch's penalty. The draft call
+// counts from its second window at the same number of steps
+static constexpr int32_t SETTLE   = 3;
+static constexpr int32_t SETTLE_D = 1;
+// each key's location: median start, then Huber steps (HUBER scales) at rate ALPHA_COST (~66 samples of memory: with
+// 10 % noise its standard error is ~1.2 %); a sample more than FAR away is left out unless FAR_RUN in a row (the same
+// way): then the cost changed and the key restarts from them
+static constexpr double  ALPHA_COST = 0.03;
+static constexpr double  HUBER      = 1.5;
+static constexpr double  FAR        = 0.3;
+static constexpr int32_t FAR_RUN    = 3;
+static constexpr double  N_EFF_MAX  = (2.0 - ALPHA_COST) / ALPHA_COST;
+// The times across widths are pooled: verify time = a + b w over the widths >= 2, draft time = c0 + c1 s, b and c1 >=
+// 0, weighted by each key's samples. A width rarely used is then predicted from all the windows, not from a few probes.
+// With one key measured: the verify time grows by SLOPE_PRIOR per width (between a flat device and host-bound experts),
+// the draft time is proportional to the steps; either with a standard error of SINGLE_SE of the value per key away.
+// Width 1 (no draft: a single token, other kernels on a device, and the draft head loaded) has its own estimate once
+// it has W1_MIN steady windows; before that the line's value stands in (on a device it is the higher one) with a
+// relative standard error of W1_SE
+static constexpr double  SLOPE_PRIOR = 0.25;
+static constexpr double  SINGLE_SE   = 0.25;
+static constexpr int32_t W1_MIN      = 8;
+static constexpr double  W1_SE       = 0.15;
+// Each width's own steady samples pull its time away from the line: the estimate is the samples' location and the
+// line's value weighted n_eff : K_SHRINK. A width used a lot is judged on its own windows (a device's times need not
+// grow with the width: kernels change with the batch), one used rarely on the line. The line's own error at a width
+// counts its misfit: how far the measured widths sit from it beyond their noise
+static constexpr double  K_SHRINK    = 8.0;
+// with no time sample at all: a draft step costs this
+static constexpr double  PRIOR_DRAFT_MS = 1.0;
 
+// the switch penalty (the settling windows' time over the settled estimate) starts robustly: the first sample counts
+// for at most PENALTY_FIRST of a settling window's time each, then the smaller of two, then the median of three; then
+// a signed moving average without the samples whose settling time is more than OUTLIER from the expected one (unless
+// OUTLIER_RUN in a row)
+static constexpr double  PENALTY_FIRST = 0.25;
+static constexpr double  OUTLIER       = 1.3;
+static constexpr int32_t OUTLIER_RUN   = 3;
+
+//
+// decisions
+//
+
+// a move needs a predicted gain above Z standard errors of that gain (acceptance and cost estimates) plus the switch
+// penalty spread over AMORT windows (about a request) plus min_gain. Width 0 needs clear evidence: Z_ZERO, and at
+// least ZERO_MIN samples of the first position in the request; leaving it needs little (Z_FROM_ZERO)
+static constexpr double  Z_MOVE      = 1.0;
+static constexpr double  Z_ACC       = 0.5; // the share of the acceptance's standard error in a move's test
+// exploration: a width whose point estimate wins but whose test fails for want of its own samples (fewer than
+// EXPLORE_MIN) is probed, at most once per EXPLORE_GAP windows; a stale neighbour is probed only when it is near (its
+// point estimate within NEAR_STALE of the current width's)
+static constexpr int32_t EXPLORE_MIN = 5;
+static constexpr int64_t EXPLORE_GAP = 48;
+static constexpr double  NEAR_STALE  = 0.05;
+static constexpr double  Z_ZERO      = 2.0;
+static constexpr double  Z_FROM_ZERO = 0.5;
+static constexpr int32_t ZERO_MIN    = 16;
+static constexpr double  AMORT       = 48.0;
+// the cold phase (a slot's first request, and the COLD_REGIME windows after a cost regime change): decisions every
+// COLD_BLOCK windows and more shadow drafts, so the slot finds its width within its first request
+static constexpr int32_t COLD_BLOCK  = 2;
+static constexpr int64_t COLD_REGIME = 64;
+// a request starts at 0 only when the slot ended the last one there and 0 is ahead of every other width by this
+static constexpr double  ZERO_START  = 0.05;
 // the up-move adds this many standard errors of the next position's acceptance (see rate_up)
 static constexpr double UP_BONUS_SE = 0.5;
-
-// the block after a move: long enough that the move's graph rebuild costs at most this share of it, at most MAX_BLOCK
-static constexpr double REBUILD_SHARE = 0.03;
+// the block after a move: long enough that the switch penalty costs at most this share of it, at most MAX_BLOCK
+static constexpr double REBUILD_SHARE = 1.0;
 static constexpr double MAX_BLOCK     = 32.0;
 
 // shadow drafts: frequent while the next position has little evidence and the next length is within SHADOW_NEAR of
@@ -58,92 +124,154 @@ static constexpr double MAX_BLOCK     = 32.0;
 // SHADOW_BUDGET0 of the time
 static constexpr double SHADOW_HALF    = 2.0;
 static constexpr double SHADOW_FLOOR   = 0.05;
-static constexpr double SHADOW_BUDGET  = 0.01;
+static constexpr double SHADOW_BUDGET  = 0.005;
 static constexpr double SHADOW_FLOOR0  = 0.25;
 static constexpr double SHADOW_BUDGET0 = 0.05;
 static constexpr double SHADOW_NEAR    = 0.95;
 
-// with no time sample at all: a draft step costs this
-static constexpr double PRIOR_DRAFT_MS = 1.0;
-
 //
-// curve
+// rkey
 //
 
-void common_spec_auto::curve::init(int32_t n_keys, double slope, bool prop) {
-    v.assign(n_keys, 0.0);
-    n.assign(n_keys, 0);
-    at.assign(n_keys, std::numeric_limits<int64_t>::min() / 2);
-    run.assign(n_keys, 0);
-    prior_slope  = slope;
-    proportional = prop;
+static double median_of(const double * x, int32_t n, double * tmp) {
+    std::copy(x, x + n, tmp);
+    std::sort(tmp, tmp + n);
+    return n % 2 ? tmp[n / 2] : 0.5 * (tmp[n / 2 - 1] + tmp[n / 2]);
 }
 
-bool common_spec_auto::curve::admit(int32_t key, double y) {
-    // A window slowed by unrelated work (the server's queue, a skipped step) is far from a settled value and alone:
-    // it is left out. Values far from it OUTLIER_RUN times in a row are a real change and count from then on. The
-    // width measured continuously would otherwise collect such windows and its rarely probed neighbours would not,
-    // which biases the comparison.
-    if (key < 0 || key >= (int32_t) v.size() || n[key] < 3) {
-        return true;
-    }
-    const double ratio = y / v[key];
-    if (ratio <= OUTLIER && ratio >= 1.0 / OUTLIER) {
-        run[key] = 0;
-        return true;
-    }
-    return ++run[key] >= OUTLIER_RUN;
-}
-
-void common_spec_auto::curve::add(int32_t key, double y, double alpha) {
-    if (key < 0 || key >= (int32_t) v.size()) {
-        return;
-    }
-    n[key]++;
-    const double a = std::max(alpha, 1.0 / n[key]);
-    v[key] += a * (y - v[key]);
-}
-
-double common_spec_auto::curve::eval(int32_t key) const {
-    if (key >= 0 && key < (int32_t) n.size() && n[key] >= 2) {
-        return v[key];
-    }
-    // weighted least squares over the keys with samples, value = a + b*key with b >= 0 (a wider verify or more draft
-    // steps never cost less)
-    double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
-    int32_t n_keys = 0;
-    int32_t k_one  = -1;
-    for (int32_t k = 0; k < (int32_t) n.size(); ++k) {
-        if (n[k] == 0) {
-            continue;
+bool common_spec_auto::rkey::add(double y, int64_t now) {
+    at = now;
+    double tmp[5];
+    if (n < 5) {
+        buf[n++] = y;
+        m = median_of(buf, n, tmp);
+        if (n >= 3) {
+            double dev[5];
+            for (int32_t i = 0; i < n; ++i) {
+                dev[i] = std::fabs(buf[i] - m);
+            }
+            s = std::max(1.4826 * median_of(dev, n, tmp), 0.02 * std::fabs(m));
+        } else {
+            s = 0.1 * std::fabs(m);
         }
-        const double w = std::min<int32_t>(n[k], 16);
-        sw  += w;
-        sx  += w * k;
-        sy  += w * v[k];
-        sxx += w * k * k;
-        sxy += w * k * v[k];
-        n_keys++;
-        k_one = k;
+        far_n = 0;
+        return false;
     }
-    if (n_keys == 0) {
+    const double r = y - m;
+    if (std::fabs(r) > FAR * std::fabs(m)) {
+        // far: left out, unless a run of them (on the same side) shows a real change
+        if (far_n > 0 && (far[0] > m) != (y > m)) {
+            far_n = 0;
+        }
+        far[far_n++] = y;
+        if (far_n >= FAR_RUN) {
+            double f[FAR_RUN];
+            std::copy(far, far + FAR_RUN, f);
+            n     = 0;
+            far_n = 0;
+            for (int32_t i = 0; i < FAR_RUN; ++i) {
+                add(f[i], now);
+            }
+            return true;
+        }
+        return false;
+    }
+    far_n = 0;
+    n++;
+    const double a = std::max(ALPHA_COST, 1.0 / n);
+    const double c = HUBER * std::max(s, 0.02 * std::fabs(m));
+    m += a * std::clamp(r, -c, c);
+    // the scale: 1.2533 E|r| is the standard deviation of a normal sample; |r| capped so outliers do not inflate it
+    s += a * (1.2533 * std::min(std::fabs(r), 3.0 * s) - s);
+    s  = std::max(s, 0.01 * std::fabs(m));
+    return false;
+}
+
+double common_spec_auto::rkey::n_eff() const {
+    return std::min<double>(n, N_EFF_MAX);
+}
+
+//
+// line
+//
+
+double common_spec_auto::line::eval(double x) const {
+    if (keys == 0) {
         return std::numeric_limits<double>::quiet_NaN();
     }
-    if (n_keys == 1) {
-        const double y0 = v[k_one];
-        if (proportional) {
-            return k_one > 0 ? y0 * key / k_one : y0;
-        }
-        return y0 * std::max(0.3, 1.0 + prior_slope * (key - k_one));
+    if (keys == 1) {
+        return prop ? ym * x / std::max(1e-9, xm) : ym * std::max(0.3, 1.0 + SLOPE_PRIOR * (x - xm));
     }
-    const double mx  = sx / sw;
-    const double my  = sy / sw;
-    const double var = sxx / sw - mx * mx;
-    double b = var > 1e-12 ? (sxy / sw - mx * my) / var : 0.0;
-    b = std::max(0.0, b);
-    const double a = my - b * mx;
-    return std::max(1e-3, a + b * key);
+    return std::max(1e-3, ym + b * (x - xm));
 }
+
+double common_spec_auto::line::se_at(double x) const {
+    const double s = s_rel * std::fabs(ym);
+    if (keys == 1) {
+        return s / std::sqrt(std::max(1.0, sw)) + SINGLE_SE * std::fabs(ym) * std::fabs(x - xm);
+    }
+    return s * std::sqrt(1.0 / std::max(1.0, sw) + (x - xm) * (x - xm) / std::max(1e-9, sxx));
+}
+
+double common_spec_auto::line::se_diff(double x1, double x2) const {
+    if (keys == 1) {
+        return SINGLE_SE * std::fabs(ym) * std::fabs(x1 - x2);
+    }
+    return s_rel * std::fabs(ym) * std::fabs(x1 - x2) / std::sqrt(std::max(1e-9, sxx));
+}
+
+void common_spec_auto::fit(const std::vector<rkey> & k, int32_t lo, bool prop, line & out) const {
+    out      = line{};
+    out.prop = prop;
+    double sw = 0.0, sx = 0.0, sy = 0.0, srel = 0.0;
+    for (int32_t i = lo; i < (int32_t) k.size(); ++i) {
+        if (k[i].n <= 0) {
+            continue;
+        }
+        const double w = k[i].n_eff();
+        sw   += w;
+        sx   += w * i;
+        sy   += w * k[i].m;
+        srel += w * k[i].s / std::max(1e-6, std::fabs(k[i].m));
+        out.keys++;
+    }
+    if (out.keys == 0) {
+        return;
+    }
+    out.sw    = sw;
+    out.xm    = sx / sw;
+    out.ym    = sy / sw;
+    out.s_rel = std::clamp(srel / sw, 0.01, 1.0);
+    double sxx = 0.0, sxy = 0.0;
+    for (int32_t i = lo; i < (int32_t) k.size(); ++i) {
+        if (k[i].n <= 0) {
+            continue;
+        }
+        const double w = k[i].n_eff();
+        sxx += w * (i - out.xm) * (i - out.xm);
+        sxy += w * (i - out.xm) * (k[i].m - out.ym);
+    }
+    out.sxx = sxx;
+    out.b   = out.keys >= 2 && sxx > 1e-9 ? std::max(0.0, sxy / sxx) : 0.0;
+    // misfit: the keys' spread around the line beyond what their noise explains
+    if (out.keys >= 2) {
+        double rss = 0.0, noise = 0.0;
+        for (int32_t i = lo; i < (int32_t) k.size(); ++i) {
+            if (k[i].n <= 0) {
+                continue;
+            }
+            const double w = k[i].n_eff();
+            const double e = k[i].m - (out.ym + out.b * (i - out.xm));
+            rss   += w * e * e;
+            noise += k[i].s * k[i].s;
+        }
+        out.misfit = std::sqrt(std::max(0.0, (rss - noise) / sw));
+    }
+}
+
+//
+// ema, pos_est
+//
 
 void common_spec_auto::ema::add(double x, double alpha) {
     n++;
@@ -151,12 +279,9 @@ void common_spec_auto::ema::add(double x, double alpha) {
     v += a * (x - v);
 }
 
-//
-// pos_est
-//
-
 void common_spec_auto::pos_est::add(double x, int64_t now) {
     slot.add(x, ALPHA_ACC);
+    slot_long.add(x, ALPHA_LONG);
     req_n++;
     const double a = std::max(ALPHA_REQ, 1.0 / req_n);
     req_v += a * (x - req_v);
@@ -197,8 +322,8 @@ common_spec_auto::common_spec_auto(const common_spec_auto_params & p) : params(p
 
     r.assign(params.n_max + 2, {});
     d.assign(params.n_max + 2, {});
-    verify.init(params.n_max + 2, 0.25, false); // key: verify width, 1 .. n_max + 1
-    draft .init(params.n_max + 2, 0.0,  true);  // key: draft steps,  1 .. n_max + 1
+    vkeys.assign(params.n_max + 2, {}); // verify width, 1 .. n_max + 1
+    dkeys.assign(params.n_max + 2, {}); // draft steps,  1 .. n_max + 1
 
     n_cur = params.n_start >= 0 ? params.n_start : 1;
     n_cur = std::clamp(n_cur, params.n_min, params.n_max);
@@ -210,20 +335,113 @@ double common_spec_auto::epsilon() const {
 }
 
 double common_spec_auto::rebuild_ms() const {
-    return std::max(0.0, rebuild);
+    return std::max(0.0, penalty);
+}
+
+void common_spec_auto::ensure_fits() const {
+    if (!fits_ok) {
+        fit(vkeys, 2, false, vfit);
+        fit(dkeys, 1, true,  dfit);
+        // a draft line through the measured steps must not predict a negative fixed cost: then proportional
+        if (dfit.keys >= 2 && dfit.ym - dfit.b * dfit.xm < 0.0) {
+            double sxy = 0.0, sxx = 0.0;
+            for (int32_t i = 1; i < (int32_t) dkeys.size(); ++i) {
+                if (dkeys[i].n > 0) {
+                    sxy += dkeys[i].n_eff() * i * dkeys[i].m;
+                    sxx += dkeys[i].n_eff() * i * i;
+                }
+            }
+            const double c1 = sxx > 0.0 ? sxy / sxx : 0.0;
+            dfit.b  = c1;
+            dfit.ym = c1 * dfit.xm; // value = c1 x
+        }
+        fits_ok = true;
+    }
+}
+
+bool common_spec_auto::w1_measured() const {
+    return vkeys[1].n >= W1_MIN;
 }
 
 double common_spec_auto::verify_ms(int32_t w) const {
-    const double t = verify.eval(w);
-    return std::isnan(t) ? 1.0 : t;
+    ensure_fits();
+    if (w >= 2) {
+        if (vfit.keys > 0) {
+            const double v = vfit.eval(w);
+            if (w < (int32_t) vkeys.size() && vkeys[w].n > 0) {
+                const double wt = vkeys[w].n_eff() / (vkeys[w].n_eff() + K_SHRINK);
+                return wt * vkeys[w].m + (1.0 - wt) * v;
+            }
+            return v;
+        }
+        if (vkeys[1].n > 0) {
+            return vkeys[1].m * (1.0 + SLOPE_PRIOR * (w - 1));
+        }
+        return 1.0;
+    }
+    if (w1_measured()) {
+        return vfit.keys > 0 ? std::min(vkeys[1].m, vfit.eval(2)) : vkeys[1].m;
+    }
+    if (vfit.keys > 0) {
+        return std::max(0.3 * vfit.eval(2), vfit.eval(1));
+    }
+    return vkeys[1].n > 0 ? vkeys[1].m : 1.0;
+}
+
+double common_spec_auto::verify_se(int32_t w) const {
+    ensure_fits();
+    if (w <= 1) {
+        return w1_measured() ? vkeys[1].s / std::sqrt(vkeys[1].n_eff()) : W1_SE * verify_ms(1);
+    }
+    if (vfit.keys == 0) {
+        return SINGLE_SE * verify_ms(w);
+    }
+    const double se_line = vfit.se_at(w);
+    const double var_line = se_line * se_line + vfit.misfit * vfit.misfit;
+    if (w < (int32_t) vkeys.size() && vkeys[w].n > 0) {
+        const double ne  = vkeys[w].n_eff();
+        const double wt  = ne / (ne + K_SHRINK);
+        const double own = vkeys[w].s * vkeys[w].s / ne;
+        return std::sqrt(wt * wt * own + (1.0 - wt) * (1.0 - wt) * var_line);
+    }
+    return std::sqrt(var_line);
+}
+
+double common_spec_auto::verify_se_diff(int32_t w1, int32_t w2) const {
+    if (w1 == w2) {
+        return 0.0;
+    }
+    ensure_fits();
+    // two widths judged mostly on the line share its level: only the slope's error and their own parts differ
+    if (std::min(w1, w2) >= 2 && vfit.keys >= 2) {
+        auto own_wt = [&](int32_t w) {
+            return w < (int32_t) vkeys.size() && vkeys[w].n > 0 ? vkeys[w].n_eff() / (vkeys[w].n_eff() + K_SHRINK) : 0.0;
+        };
+        const double a1 = own_wt(w1), a2 = own_wt(w2);
+        const double line_part = (1.0 - std::max(a1, a2)) * vfit.se_diff(w1, w2);
+        const double s1 = verify_se(w1), s2 = verify_se(w2);
+        return std::sqrt(line_part * line_part + a1 * s1 * a1 * s1 + a2 * s2 * a2 * s2 +
+                         (1.0 - a1) * (1.0 - a1) * vfit.misfit * vfit.misfit +
+                         (1.0 - a2) * (1.0 - a2) * vfit.misfit * vfit.misfit);
+    }
+    const double s1 = verify_se(w1), s2 = verify_se(w2);
+    return std::sqrt(s1 * s1 + s2 * s2);
 }
 
 double common_spec_auto::draft_ms(int32_t s) const {
     if (s <= 0) {
         return 0.0;
     }
-    const double t = draft.eval(s);
-    return std::isnan(t) ? PRIOR_DRAFT_MS * s : t;
+    ensure_fits();
+    if (dfit.keys > 0) {
+        double v = std::max(1e-3, dfit.eval(s));
+        if (s < (int32_t) dkeys.size() && dkeys[s].n > 0) {
+            const double wt = dkeys[s].n_eff() / (dkeys[s].n_eff() + K_SHRINK);
+            v = wt * dkeys[s].m + (1.0 - wt) * v;
+        }
+        return v;
+    }
+    return PRIOR_DRAFT_MS * s;
 }
 
 common_spec_auto_plan common_spec_auto::plan(int32_t limit, bool shadow_ok) {
@@ -233,11 +451,19 @@ common_spec_auto_plan common_spec_auto::plan(int32_t limit, bool shadow_ok) {
 
     // one more token than verified: shows whether the next position would be accepted
     if (shadow_ok && res.n_verify == n_cur && n_cur < params.n_max && n_cur + 1 <= limit) {
-        const double floor  = n_cur == 0 ? SHADOW_FLOOR0  : SHADOW_FLOOR;
-        const double budget = n_cur == 0 ? SHADOW_BUDGET0 : SHADOW_BUDGET;
+        // in the cold phase (see is_cold) the next position is worth more samples: the width-0 budget
+        const double floor  = n_cur == 0 ? SHADOW_FLOOR0 : SHADOW_FLOOR;
+        const double budget = n_cur == 0 || is_cold() ? SHADOW_BUDGET0 : SHADOW_BUDGET;
         const double step   = std::max(1e-3, draft_ms(n_cur + 1) - draft_ms(n_cur));
         const double cap    = budget * expected_ms(n_cur) / step;
-        const bool   near   = rate_up() >= SHADOW_NEAR * rate(n_cur);
+        bool near = rate_up() >= SHADOW_NEAR * rate(n_cur);
+        if (near && warm && r[n_cur + 1].slot.n >= START_SAMPLES) {
+            // the slot's long run says whether the next length is ever competitive here
+            std::vector<double> pr, pd;
+            fill_probs(true, pr, pd);
+            const double tu = ms_of(n_cur + 1, pd), tc = ms_of(n_cur, pd);
+            near = tu > 0.0 && tc > 0.0 && tokens_of(n_cur + 1, pr) / tu >= SHADOW_NEAR * tokens_of(n_cur, pr) / tc;
+        }
         const double want   = near ? SHADOW_HALF / (SHADOW_HALF + r[n_cur + 1].evidence()) : 0.0;
         const double p      = std::min(std::max(want, floor), cap);
         if (std::uniform_real_distribution<double>(0.0, 1.0)(rng) < p) {
@@ -253,11 +479,11 @@ void common_spec_auto::fill_probs(bool slot_only, std::vector<double> & pr, std:
     pd.assign(n_pos, 1.0);
     for (int32_t k = 1; k < n_pos; ++k) {
         // unseen: the drafter continues as at the last position
-        const double vd = slot_only && d[k].slot.n > 0 ? d[k].slot.v : d[k].value(pd[k - 1]);
+        const double vd = slot_only && d[k].slot.n > 0 ? d[k].slot_long.v : d[k].value(pd[k - 1]);
         pd[k] = std::min(pd[k - 1], vd);
         // unseen: the prior (a share of the position before); never above the position before or the drafting
         const double prior = k == 1 ? PRIOR_R1 : pr[k - 1] * PRIOR_RATIO;
-        const double vr    = slot_only && r[k].slot.n > 0 ? r[k].slot.v : r[k].value(prior);
+        const double vr    = slot_only && r[k].slot.n > 0 ? r[k].slot_long.v : r[k].value(prior);
         pr[k] = std::max(0.0, std::min({ vr, pr[k - 1], pd[k] }));
     }
 }
@@ -331,8 +557,7 @@ double common_spec_auto::rate_up() const {
     // The acceptance one position past the current length is sampled sparsely here (shadow drafts) and densely once
     // the length moves there, so a low estimate persists and a high one is corrected at once: judged at face value it
     // reads low on average (by about half a standard error in the synthetic tests). It is judged with half a standard
-    // error added (at most up to the position before it), so an uncertain next length gets tried and then measured
-    // directly; at an exact tie this leans towards the longer length.
+    // error added (at most up to the position before it).
     const int32_t k = n_cur + 1;
     const double  t = expected_ms(k);
     if (t <= 0.0) {
@@ -345,78 +570,136 @@ double common_spec_auto::rate_up() const {
     return (expected_tokens(k) + bonus) / t;
 }
 
+double common_spec_auto::gain_se(int32_t m) const {
+    const int32_t n = n_cur;
+    if (m == n) {
+        return 0.0;
+    }
+    ensure_probs();
+    const int32_t lo = std::min(m, n);
+    const int32_t hi = std::min<int32_t>(std::max(m, n), (int32_t) pr_cur.size() - 1);
+    // acceptance: the tokens accepted at positions lo+1 .. hi per window, X = sum_k 1[accepted >= k]; nested events,
+    // so E[1_j 1_k] = r[max(j, k)] and Var X = sum_j sum_k r[max(j, k)] - (sum_k r[k])^2; its mean is known from about
+    // the evidence of position hi (the least sampled of them)
+    double sp = 0.0, s2 = 0.0;
+    for (int32_t j = lo + 1; j <= hi; ++j) {
+        sp += pr_cur[j];
+        for (int32_t k = lo + 1; k <= hi; ++k) {
+            s2 += pr_cur[std::max(j, k)];
+        }
+    }
+    const double var_x = std::max(0.0, s2 - sp * sp);
+    const double ev    = r[hi].evidence() + PRIOR_W;
+    const double u_e   = std::sqrt(var_x / ev) / std::max(1e-9, expected_tokens(lo));
+    // costs: the difference of the two widths' verify and draft times
+    ensure_fits();
+    const double sv = verify_se_diff(m + 1, n + 1);
+    double sd = 0.0;
+    if (lo == 0) {
+        sd = dfit.keys > 0 ? dfit.se_at(hi) : SINGLE_SE * draft_ms(hi);
+    } else {
+        sd = dfit.keys > 0 ? dfit.se_diff(m, n) : SINGLE_SE * draft_ms(hi) * (hi - lo);
+    }
+    const double u_t = std::sqrt(sv * sv + sd * sd) / std::max(1e-9, expected_ms(n));
+    // width 0 is judged on its whole uncertainty; other moves on their cost's and a share of their acceptance's
+    const double za = m == 0 || n == 0 ? 1.0 : Z_ACC;
+    return std::sqrt(za * za * u_e * u_e + u_t * u_t);
+}
+
 int32_t common_spec_auto::block_len(int32_t n) const {
-    // a block long enough that the graph rebuild of a move costs at most REBUILD_SHARE of its time: where a rebuild is
-    // dear against a window, the width changes less often
+    // a block long enough that the switch penalty costs at most REBUILD_SHARE of its time: where a switch is dear
+    // against a window, the width changes less often
     const double t = std::max(1e-3, expected_ms(n));
     const double b = std::ceil(rebuild_ms() / (REBUILD_SHARE * t));
     return (int32_t) std::clamp<double>(b, params.block, MAX_BLOCK);
 }
 
-double common_spec_auto::rate_over_block(int32_t n, bool up) const {
-    // a move pays one graph rebuild, spread over the block it then runs for
-    const double b = block_len(n);
-    const double t = expected_ms(n);
-    const double e = up ? rate_up() * t : expected_tokens(n);
-    return b * e / (b * t + rebuild_ms());
-}
-
 int32_t common_spec_auto::best_measured() const {
     // judged on the slot's own estimates: between requests there is no request evidence, and the prior would only pull
-    // the well-measured slot values down. Only widths measured well count: a few lucky windows at a width (a probe, a
-    // move at the end of a request) would otherwise start the next request there
+    // the well-measured slot values down. Only widths measured well count (each position seen START_SAMPLES times,
+    // the time predicted from two measured widths or measured itself)
     std::vector<double> pr, pd;
     fill_probs(true, pr, pd);
+    ensure_fits();
     int32_t best   = -1;
     double  best_r = -1.0;
     for (int32_t n = params.n_min; n <= params.n_max; ++n) {
-        if (n + 1 >= (int32_t) verify.n.size() || verify.n[n + 1] < START_TIMES) {
-            continue;
+        bool ok = n == 0 ? w1_measured() : (vfit.keys >= 2 || vkeys[n + 1].n >= 3);
+        for (int32_t k = 1; k <= n && ok; ++k) {
+            ok = r[k].slot.n >= START_SAMPLES;
         }
-        bool seen = true;
-        for (int32_t k = 1; k <= n && seen; ++k) {
-            seen = r[k].slot.n >= START_SAMPLES;
-        }
-        if (!seen) {
+        if (!ok) {
             continue;
         }
         const double t = ms_of(n, pd);
         const double v = t > 0.0 ? tokens_of(n, pr) / t : 0.0;
+        if (n == 0) {
+            // a new text: 0 only when the slot ended its last request there, and ahead of every other width clearly
+            continue;
+        }
         if (v > best_r) {
             best_r = v;
             best   = n;
         }
     }
+    if (n_cur == 0 && params.n_min == 0 && w1_measured()) {
+        const double t0 = ms_of(0, pd);
+        const double v0 = t0 > 0.0 ? 1.0 / t0 : 0.0;
+        if (best < 0 || v0 > best_r * (1.0 + ZERO_START)) {
+            return 0;
+        }
+    }
+    if (best >= 0 && n_cur != best && n_cur > 0) {
+        // hysteresis: the current width stays unless the best is ahead by min_gain
+        bool ok = vfit.keys >= 2 || vkeys[n_cur + 1].n >= 3;
+        for (int32_t k = 1; k <= n_cur && ok; ++k) {
+            ok = r[k].slot.n >= START_SAMPLES;
+        }
+        if (ok) {
+            const double t = ms_of(n_cur, pd);
+            const double v = t > 0.0 ? tokens_of(n_cur, pr) / t : 0.0;
+            if (best_r <= v * (1.0 + params.min_gain)) {
+                return n_cur;
+            }
+        }
+    }
     return best;
 }
 
-void common_spec_auto::add_rebuild(double x, double t_ref) {
-    // x: the window's verify time over the width's usual time (signed)
-    if (rebuild_n < 3) {
-        rebuild_first[rebuild_n++] = x;
-        if (rebuild_n == 1) {
-            rebuild = std::min(x, REBUILD_FIRST * t_ref);
-        } else if (rebuild_n == 2) {
-            rebuild = std::min(rebuild_first[0], rebuild_first[1]);
+void common_spec_auto::add_penalty(double x, double t_ref) {
+    // x: the settling windows' verify time over the settled estimate (signed); t_ref: the settled time of one window
+    if (penalty_n < 3) {
+        penalty_first[penalty_n++] = x;
+        if (penalty_n == 1) {
+            penalty = std::min(x, PENALTY_FIRST * SETTLE * t_ref);
+        } else if (penalty_n == 2) {
+            penalty = std::min(penalty_first[0], penalty_first[1]);
         } else {
-            const double a = rebuild_first[0], b = rebuild_first[1], c = rebuild_first[2];
-            rebuild = std::max(std::min(a, b), std::min(std::max(a, b), c)); // the median
+            const double a = penalty_first[0], b = penalty_first[1], c = penalty_first[2];
+            penalty = std::max(std::min(a, b), std::min(std::max(a, b), c)); // the median
         }
         return;
     }
-    // a sample whose window is far from the expected one (usual time + rebuild) is an outlier unless it repeats
-    const double expect = t_ref + rebuild_ms();
-    const double ratio  = (t_ref + x) / std::max(1e-3, expect);
+    const double expect = SETTLE * t_ref + rebuild_ms();
+    const double ratio  = (SETTLE * t_ref + x) / std::max(1e-3, expect);
     if (ratio > OUTLIER || ratio < 1.0 / OUTLIER) {
-        if (++rebuild_run < OUTLIER_RUN) {
+        if (++penalty_run < OUTLIER_RUN) {
             return;
         }
     } else {
-        rebuild_run = 0;
+        penalty_run = 0;
     }
-    rebuild_n++;
-    const double a = std::max(0.2, 1.0 / rebuild_n);
-    rebuild += a * (x - rebuild);
+    penalty_n++;
+    const double a = std::max(0.2, 1.0 / penalty_n);
+    penalty += a * (x - penalty);
+}
+
+bool common_spec_auto::is_cold() const {
+    return !warm || n_requests == 0 || (regimes > 0 && windows - regime_at < COLD_REGIME);
+}
+
+double common_spec_auto::amort(int32_t n) const {
+    return rebuild_ms() / (AMORT * std::max(1e-3, expected_ms(n)));
 }
 
 void common_spec_auto::reset_shift() {
@@ -427,12 +710,16 @@ void common_spec_auto::reset_shift() {
 
 void common_spec_auto::regime_change(const char * why) {
     last_regime = why;
+    regime_at   = windows;
     regimes++;
     decisions_since_regime = 0;
 }
 
 void common_spec_auto::set_width(int32_t n, int32_t len) {
     if (n != n_cur) {
+        if (!probing) {
+            last_from = n_cur;
+        }
         n_cur    = n;
         switched = true;
         switches++;
@@ -446,10 +733,17 @@ void common_spec_auto::on_request() {
         n_cur = n_home;
         switches++;
     }
+    if (req_windows > 0) {
+        n_requests++;
+    }
+    req_windows = 0;
+    last_from   = -1;
     first      = true;
     probing    = false;
     prev_key   = -1; // the request's first window follows the prompt, at another shape
+    prev_steps = -1;
     shape_lost = false;
+    ep_on      = false;
     probs_ok   = false;
     reset_shift();
     for (auto & e : r) { e.new_request(); }
@@ -470,6 +764,7 @@ void common_spec_auto::on_request() {
 
 void common_spec_auto::observe(const common_spec_auto_window & w) {
     windows++;
+    req_windows++;
     probs_ok = false;
 
     const int32_t plan_verify = std::max(0, w.n_verify);
@@ -524,67 +819,70 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
             for (auto & e : d) { e.restart(windows); }
             r[1].req_v = m;
             r[1].fast  = m;
-            r[1].req_n = std::clamp<int32_t>(cnt, 1, (int32_t) W_REQ);
+            // worth at most SHIFT_RESTART_N samples: the stretch since the test last stood at 0 can reach back into
+            // the old text, and the new samples must take over quickly
+            r[1].req_n = std::clamp<int32_t>(cnt, 1, SHIFT_RESTART_N);
             shifts++;
             left = std::min(left, 1); // decide at once
             reset_shift();
         }
     }
 
-    // times: the first window of a request (prompt catch-up in its draft) does not count; a window whose verify width
-    // differs from the previous window's (a move, a draft capped by the token budget or stopped early), or that
-    // follows a shared batch, measures the graph rebuild instead
+    // times. The verify width of this window, and whether it changed (a request's first window, a move, a draft capped
+    // by the token budget or stopped early, a window after a shared batch): the first SETTLE windows after a change
+    // are not time samples but measure the switch's penalty (not at a request's start: the prompt rebuilds anyway)
     const int32_t key     = w.n_verified + 1;
-    const bool    rebuilt = switched || shape_lost || (prev_key >= 0 && key != prev_key);
+    const int32_t steps   = w.n_req > 0 ? (w.n_drafted < w.n_req ? w.n_drafted + 1 : w.n_req) : 0;
+    const bool    changed = first || switched || shape_lost || key != prev_key;
+    run_v = changed ? 1 : run_v + 1;
+    run_d = (first || steps != prev_steps) ? 1 : run_d + 1;
+    if (changed) {
+        ep_on  = !first && key < (int32_t) vkeys.size();
+        ep_sum = 0.0;
+        ep_n   = 0;
+    }
     prev_key   = key;
+    prev_steps = steps;
     shape_lost = !w.cost_ok;
-    if (w.cost_ok && w.t_window_ms > 0.0 && !first) {
+
+    const bool timed = w.cost_ok && w.t_window_ms > 0.0;
+    if (timed && !first) {
         const double t_v = w.t_window_ms - std::max(0.0, w.t_draft_ms);
-        if (t_v > 0.0) {
-            last_cost_at = windows; // a usable time (a rebuild sample too)
-        }
-        if (rebuilt) {
-            if (t_v > 0.0 && key < (int32_t) verify.v.size() && verify.n[key] >= 3) {
-                add_rebuild(t_v - verify.v[key], verify.v[key]);
-            }
-        } else {
-            if (t_v > 0.0 && key < (int32_t) verify.v.size() && verify.admit(key, t_v)) {
-                verify.add(key, t_v, ALPHA_COST);
-                verify.at[key] = windows;
-                // the current width's time against its value when it had settled: when it moved by COST_JUMP, every
-                // width's time probably moved (a longer context, another load on the device, a warmer cache), and by
-                // how much depends on the width. The others then count as unmeasured: they are extrapolated from this
-                // one until measured, and the neighbours are measured at the next decisions
-                if (key == n_cur + 1 && verify.n[key] >= 3) {
-                    if (key != ref_key) {
-                        ref_key = key;
-                        ref_v   = verify.v[key];
-                    } else {
-                        const double ratio = verify.v[key] / ref_v;
-                        if (ratio > COST_JUMP || ratio < 1.0 / COST_JUMP) {
-                            for (int32_t k = 0; k < (int32_t) verify.v.size(); ++k) {
-                                if (k != key) {
-                                    verify.n[k]  = 0;
-                                    verify.at[k] = std::numeric_limits<int64_t>::min() / 2;
-                                }
-                            }
-                            ref_v = verify.v[key];
-                            // the rebuild cost moved with the times: it is measured afresh (robust start again)
-                            rebuild_n   = 0;
-                            rebuild_run = 0;
-                            regime_change("cost");
+        if (t_v > 0.0 && key < (int32_t) vkeys.size()) {
+            last_cost_at = windows; // a usable time (a settling one too)
+            if (run_v > SETTLE) {
+                const bool restarted = vkeys[key].add(t_v, windows);
+                fits_ok = false;
+                if (restarted && key == n_cur + 1 && !probing) {
+                    // the current width's time moved for good (a longer context, another load on the device): every
+                    // other width's estimate is stale, the draft times and the switch penalty too; measured afresh
+                    for (int32_t k = 1; k < (int32_t) vkeys.size(); ++k) {
+                        if (k != key) {
+                            vkeys[k].reset();
                         }
                     }
+                    // the draft calls run on the same device: measured afresh too
+                    for (auto & dk : dkeys) {
+                        dk.reset();
+                    }
+                    penalty_n   = 0;
+                    penalty_run = 0;
+                    regime_change("cost");
                 }
-            }
-            if (w.t_draft_ms > 0.0 && w.n_req > 0) {
-                const int32_t steps = w.n_drafted < w.n_req ? w.n_drafted + 1 : w.n_req;
-                if (steps < (int32_t) draft.v.size() && draft.admit(steps, w.t_draft_ms)) {
-                    draft.add(steps, w.t_draft_ms, ALPHA_COST);
-                    draft.at[steps] = windows;
+            } else if (ep_on) {
+                ep_sum += t_v - verify_ms(key);
+                if (++ep_n == SETTLE) {
+                    add_penalty(ep_sum, verify_ms(key));
+                    ep_on = false;
                 }
             }
         }
+        if (w.t_draft_ms > 0.0 && steps > 0 && run_d > SETTLE_D && steps < (int32_t) dkeys.size()) {
+            dkeys[steps].add(w.t_draft_ms, windows);
+            fits_ok = false;
+        }
+    } else if (!timed) {
+        ep_on = false; // a settling window without a usable time: the episode is incomplete
     }
     switched = false;
     first    = false;
@@ -594,47 +892,86 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
     }
 }
 
-int32_t common_spec_auto::best_move(bool known_only) const {
-    // the best move over the next block, a rebuild paid: any shorter length (its positions are all measured), or one
-    // longer (judged optimistically, see rate_up); known_only: only to widths whose verify time was measured
-    auto ok = [&](int32_t m) {
-        return m >= params.n_min && m <= params.n_max && (!known_only || verify.known(m + 1));
-    };
+int32_t common_spec_auto::best_move(bool known_only, int32_t * explore) const {
+    if (explore) {
+        *explore = -1;
+    }
+    const double r_cur = rate(n_cur);
+    if (r_cur <= 0.0) {
+        return n_cur;
+    }
     int32_t target = n_cur;
-    double  best   = rate(n_cur) * (1.0 + params.min_gain);
-    for (int32_t m = params.n_min; m < n_cur; ++m) {
-        if (!ok(m)) {
-            continue;
+    double  best   = 0.0;
+    double  best_x = 0.0; // the best point estimate among the widths worth exploring
+    auto consider = [&](int32_t m) {
+        if (m < params.n_min || m > params.n_max || m == n_cur) {
+            return;
         }
-        const double v = rate_over_block(m, false);
-        if (v > best) {
-            best   = v;
+        if (known_only && vkeys[m + 1].n == 0) {
+            return;
+        }
+        // width 0 needs sustained low acceptance in this request
+        if (m == 0 && r[1].req_n < ZERO_MIN) {
+            return;
+        }
+        const bool   up = m == n_cur + 1;
+        const double g  = (up ? rate_up() : rate(m)) / r_cur - 1.0;
+        const double z  = m == 0 ? Z_ZERO : (n_cur == 0 ? Z_FROM_ZERO : Z_MOVE);
+        const double pi = amort(m);
+        // straight back to the width this request just left: that move's penalty is paid again
+        const double rev = m == last_from ? pi : 0.0;
+        const double gp = g - pi - rev - params.min_gain; // the point estimate's net gain
+        const double score = gp - z * gain_se(m);
+        if (score > best) {
+            best   = score;
             target = m;
         }
-    }
-    if (ok(n_cur + 1)) {
-        const double v = rate_over_block(n_cur + 1, true);
-        if (v > best) {
-            best   = v;
-            target = n_cur + 1;
+        // wins on the point estimate, fails the test, and its time rests mostly on the line: measure it
+        if (explore && m > 0 && score <= 0.0 && gp > best_x && vkeys[m + 1].n < EXPLORE_MIN &&
+            windows - vkeys[m + 1].at > EXPLORE_GAP) {
+            best_x   = gp;
+            *explore = m;
         }
+    };
+    for (int32_t m = params.n_min; m < n_cur; ++m) {
+        consider(m);
     }
+    consider(n_cur + 1);
     return target;
 }
 
 void common_spec_auto::decide() {
     decisions_since_regime++;
 
+    auto probe = [&](int32_t nb, int32_t home) {
+        probing = true;
+        n_home  = home;
+        set_width(nb, SETTLE + params.probe); // long enough to get past the settling windows
+    };
+
+    const bool cold = is_cold();
+    auto blk = [&](int32_t n) { return cold ? std::min(block_len(n), COLD_BLOCK) : block_len(n); };
     if (probing) {
+        // the probe's width stays when its point estimate beats home's by more than the way back would cost (a
+        // return is a switch too; staying needs none): a probe that finds a better width is the move. Width 0 stays
+        // only on clear evidence (see best_move)
         probing = false;
-        set_width(n_home, block_len(n_home));
+        const int32_t here  = n_cur;
+        const double  r_here = rate(here);
+        const double  r_home = rate(n_home);
+        const double  back   = amort(n_home);
+        bool stay = r_here > r_home * (1.0 + back + params.min_gain);
+        if (here == 0) {
+            stay = stay && r[1].req_n >= ZERO_MIN && r_here > r_home * (1.0 + Z_ZERO * W1_SE);
+        }
+        set_width(stay ? here : n_home, blk(stay ? here : n_home));
         return;
     }
 
     // no usable time lately (the slot shares every batch with other slots or prompts): a probe would measure nothing.
     // The acceptance is still measured, so the width may move among the widths whose times are known (a slot at width
     // 0 resumes drafting this way); with none known it holds
-    if (windows - last_cost_at > 4 * (int64_t) (params.block + params.probe)) {
+    if (windows - last_cost_at > 4 * (int64_t) (params.block + SETTLE + params.probe)) {
         const int32_t target = best_move(true);
         set_width(target, target == n_cur ? params.block : block_len(target));
         return;
@@ -642,36 +979,46 @@ void common_spec_auto::decide() {
 
     auto in_range = [&](int32_t n) { return n >= params.n_min && n <= params.n_max; };
 
-    // a neighbour whose verify time was never measured: measure it before moving. A longer one need not be once two
-    // widths are measured: the line through them predicts it, and a move there measures it (and is undone if wrong)
-    int32_t n_known = 0;
-    for (int32_t k = 0; k < (int32_t) verify.n.size(); ++k) {
-        n_known += verify.known(k) ? 1 : 0;
-    }
-    for (int32_t nb : { n_cur + 1, n_cur - 1 }) {
-        if (nb == n_cur + 1 && n_known >= 2) {
-            continue;
+    // the verify line needs two widths >= 2: measure a neighbour first (the longer one first)
+    ensure_fits();
+    if (vfit.keys < 2) {
+        for (int32_t nb : { n_cur + 1, n_cur - 1 }) {
+            if (in_range(nb) && nb >= 1 && vkeys[nb + 1].n == 0) {
+                probe(nb, n_cur);
+                return;
+            }
         }
-        if (in_range(nb) && !verify.known(nb + 1)) {
-            probing = true;
-            n_home  = n_cur;
-            set_width(nb, params.probe);
+    }
+
+    int32_t explore = -1;
+    const int32_t target = best_move(false, &explore);
+    if (target == n_cur && explore >= 0) {
+        probe(explore, n_cur);
+        return;
+    }
+    // width 0 with its time unmeasured: the line's value stands in, which on a device is the higher one; when 0 would
+    // win at the optimistic end of that estimate and the request's acceptance has been low for a while, measure it
+    if (target == n_cur && params.n_min == 0 && n_cur >= 1 && !w1_measured() && r[1].req_n >= ZERO_MIN &&
+        windows - vkeys[1].at > EXPLORE_GAP) {
+        const double r0_opt = 1.0 / std::max(1e-3, verify_ms(1) * (1.0 - Z_ZERO * W1_SE));
+        if (r0_opt > rate(n_cur) * (1.0 + params.min_gain)) {
+            probe(0, n_cur);
             return;
         }
     }
 
-    const int32_t target = best_move(false);
-
-    // probe a neighbour of the target: an old estimate first (a never measured one counts as old: this measures the
-    // longer neighbour of the target, the frontier, before the line through the measured widths has to predict it,
-    // which a step in the verify time between narrow widths makes unreliable), else at random
+    // probe a neighbour of the target that is near (its predicted rate within NEAR_STALE of the target's): one not
+    // measured lately first, else now and then at random. The line predicts it meanwhile; this keeps the keys that
+    // matter fresh, and a far neighbour costs a switch penalty twice for nothing
+    const double r_target = rate(target);
+    auto near = [&](int32_t nb) { return rate(nb) >= (1.0 - NEAR_STALE) * r_target; };
     int32_t pick = -1;
     int64_t oldest = std::numeric_limits<int64_t>::max();
     for (int32_t nb : { target - 1, target + 1 }) {
-        if (!in_range(nb)) {
+        if (!in_range(nb) || !near(nb)) {
             continue;
         }
-        const int64_t at = verify.at[nb + 1];
+        const int64_t at = vkeys[nb + 1].at;
         if (windows - at > params.stale && at < oldest) {
             oldest = at;
             pick   = nb;
@@ -681,7 +1028,7 @@ void common_spec_auto::decide() {
         int32_t cand[2];
         int32_t n_cand = 0;
         for (int32_t nb : { target - 1, target + 1 }) {
-            if (in_range(nb)) {
+            if (in_range(nb) && near(nb)) {
                 cand[n_cand++] = nb;
             }
         }
@@ -690,20 +1037,19 @@ void common_spec_auto::decide() {
         }
     }
     if (pick >= 0) {
-        probing = true;
-        n_home  = target;
-        set_width(pick, params.probe);
+        probe(pick, target);
         return;
     }
-    set_width(target, block_len(target));
+    set_width(target, blk(target));
 }
 
 std::string common_spec_auto::describe() const {
     std::string s;
-    char buf[200];
-    snprintf(buf, sizeof(buf), "width %d%s, %lld windows, %lld switches, rebuild %.1f ms, %lld regime changes (last: "
-             "%s), %lld shifts, probe probability %.3f |", n_cur, probing ? " (probe)" : "", (long long) windows,
-             (long long) switches, rebuild_ms(), (long long) regimes, last_regime, (long long) shifts, epsilon());
+    char buf[240];
+    snprintf(buf, sizeof(buf), "width %d%s, %lld windows, %lld switches, switch penalty %.1f ms, %lld regime changes "
+             "(last: %s), %lld shifts, probe probability %.3f |", n_cur, probing ? " (probe)" : "",
+             (long long) windows, (long long) switches, rebuild_ms(), (long long) regimes, last_regime,
+             (long long) shifts, epsilon());
     s += buf;
     s += " acc/pos";
     for (int32_t k = 1; k <= params.n_max + 1 && k < (int32_t) r.size(); ++k) {
@@ -715,21 +1061,34 @@ std::string common_spec_auto::describe() const {
         snprintf(buf, sizeof(buf), r[k].slot.n > 0 ? " %.2f" : " -", r[k].slot.v);
         s += buf;
     }
+    s += ") (request";
+    for (int32_t k = 1; k <= params.n_max + 1 && k < (int32_t) r.size(); ++k) {
+        snprintf(buf, sizeof(buf), r[k].req_n > 0 ? " %.2f/%d" : " -", r[k].req_v, r[k].req_n);
+        s += buf;
+    }
     s += ") | drafted/pos";
     for (int32_t k = 1; k <= params.n_max + 1 && k < (int32_t) d.size(); ++k) {
         snprintf(buf, sizeof(buf), d[k].evidence() > 0 ? " %.2f" : " (%.2f)", prob_d(k));
         s += buf;
     }
+    // the fitted times; per key in brackets: its own steady samples and location
     s += " | verify ms/width";
     for (int32_t w = 1; w <= params.n_max + 1; ++w) {
-        const double t = verify.eval(w);
-        snprintf(buf, sizeof(buf), verify.known(w) ? " %.1f" : " (%.1f)", std::isnan(t) ? 0.0 : t);
+        snprintf(buf, sizeof(buf), " %.1f", verify_ms(w));
         s += buf;
+        if (vkeys[w].n > 0) {
+            snprintf(buf, sizeof(buf), "[%d:%.1f]", vkeys[w].n, vkeys[w].m);
+            s += buf;
+        }
     }
     s += " | draft ms/steps";
     for (int32_t k = 1; k <= params.n_max + 1; ++k) {
-        snprintf(buf, sizeof(buf), draft.known(k) ? " %.2f" : " (%.2f)", draft_ms(k));
+        snprintf(buf, sizeof(buf), " %.2f", draft_ms(k));
         s += buf;
+        if (dkeys[k].n > 0) {
+            snprintf(buf, sizeof(buf), "[%d:%.2f]", dkeys[k].n, dkeys[k].m);
+            s += buf;
+        }
     }
     s += " | tok/s by length";
     for (int32_t n = params.n_min; n <= params.n_max; ++n) {
