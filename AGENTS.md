@@ -116,6 +116,11 @@ changes, require:
   driver placed it in shared system memory"), and Windows' per-process GPU memory
   counters show memory moved there later (`docs/development/flash-next-runtime-2612.md`).
 - `--n-cpu-moe` is the primary capacity/performance control for MoE models.
+- Flash-Next (`qwen4exp`) with host-placed experts on a machine whose RAM cannot also
+  hold the n-gram table: `--lazy-mode stream` reads the table's rows from the file
+  through a bounded row cache and loads the other weights into memory (pinned in a
+  CUDA build); outputs are bit-identical to the mapped table
+  (`docs/development/lazy-stream.md`). Its statistics are info lines (`-lv 4`).
 - MTP may be break-even on a CPU-memory-bound target; preserve it for capability
   and GPU-resident configurations, but do not claim universal speedup.
 - `--reasoning off` is useful for clients that do not want thinking output.
@@ -137,6 +142,8 @@ changes, require:
   Bonsai profiles, quality gates, rejected settings, and confirmation medians.
 - `docs/development/packed-factor-experts.md` — binary-factor experts (`S1_32`):
   file format, the type id and its collision rule, kernels, switches, tools, tests.
+- `docs/development/lazy-stream.md` — `--lazy-mode stream`: tables read row by row from
+  the file (row cache, read threads, the stage that keeps outputs bit-identical).
 - `NOTICE.md` — lineage and attribution.
 
 ## Conventions

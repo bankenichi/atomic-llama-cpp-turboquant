@@ -44,6 +44,20 @@ Use this when mmap startup/RAM behavior matters but CPU expert transfers still
 need DMA. Compare it with `--no-mmap` plus expert prefetch; do not assume combining
 both switches is faster.
 
+## Streamed n-gram table
+
+`--lazy-mode stream` keeps Flash-Next's n-gram embedding table out of memory: its rows
+are read from the file on demand (unbuffered, parallel) through a bounded LRU row cache
+(`--lazy-cache-mib`, default 256), and the other weights are loaded into memory unless
+`--load-mode` is given, so host-placed experts stay resident (pinned in a CUDA build)
+instead of competing with mapped table pages. Outputs are bit-identical to the mapped
+table. `--lazy-stats N` logs the hit rate and the read volume and time every N seconds
+(info lines, `-lv 4`). Details: `docs/development/lazy-stream.md`.
+
+```powershell
+llama-server -m <model> -ot "blk\.(...)\.ffn_(gate|up|down)_exps\.weight=CPU" -lzm stream --lazy-cache-mib 1024 --lazy-stats 60 -lv 4
+```
+
 ## TurboQuant KV
 
 Turbo KV types are selected with the normal cache-type arguments:
