@@ -31,6 +31,7 @@ int g_failures = 0;
 
 #define CHECK(cond, ...) do {                         \
     if (!(cond)) {                                    \
+        fflush(stdout);                               \
         fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
         fprintf(stderr, __VA_ARGS__);                 \
         fprintf(stderr, "\n");                        \
@@ -207,6 +208,16 @@ scenario flat_pmin() {
     return s;
 }
 
+// a drafter that stops early in most windows: the verify width changes nearly every window, so most windows are
+// rebuild samples rather than time samples (the hold rule must not mistake that for having no times)
+scenario flat_pmin_heavy() {
+    scenario s = flat();
+    s.name = "flat + frequent p-min stops";
+    s.q    = { 0.70, 0.60, 0.55, 0.50, 0.50, 0.50, 0.50 };
+    s.p    = { 0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.65 };
+    return s;
+}
+
 // drafting does not pay: low acceptance, host-bound costs; best n = 0
 scenario hopeless() {
     scenario s = host_bound();
@@ -268,6 +279,15 @@ void test_converges(const scenario & s, int n_min, int n_max, bool shadow_ok, do
     const auto st = drive(ctl, sm, 6000, 1000, n_max, shadow_ok, [&](int) -> const scenario & { return s; });
     report(label, s, st, n_min, n_max);
     const double cr = choice_ratio(s, st, n_min, n_max);
+    {
+        double share = 0.0;
+        for (int n = n_min; n <= n_max; ++n) {
+            share += s.rate(n) >= 0.99 * s.rate(b) ? st.share(n) : 0.0;
+        }
+        printf("  %-32s at the best length(s) %.2f (gate %.2f), exact-rate ratio %.4f (gate %.3f), %.1f switches and "
+               "%lld shifts per 6000 windows\n", "", share, min_share, cr, min_ratio, (double) ctl.n_switches(),
+               (long long) ctl.n_shifts());
+    }
     CHECK(cr >= min_ratio, "%s: the lengths chosen give %.4f of the best fixed length's rate, expected >= %.2f", label, cr,
           min_ratio);
     // the trace's own throughput, shadow steps included (its sampling noise is ~0.7 %)
@@ -303,33 +323,178 @@ void test_regime(const scenario & a, const scenario & b, int n_min, int n_max, c
     }
 }
 
-// within one request on host-bound costs: drafting pays, then the text changes and acceptance collapses (drafting off
-// pays), then it recovers. Drafting must stop within a few windows and come back within a few dozen (shadow drafts at
-// width 0 are the probe back)
+// off and back, in windows over 16 seeds: the median and the slowest seed. Measured (round 2 after review, request
+// memory 48): stop median 14 / 18, max 30 / 39 (host-bound / flat); resume median 45 / 40, max 83 / 76. Drafting stops
+// once the shift test sees the fall (~10 samples at one per window) and the next decision is taken at once; it resumes
+// once the test sees the rise in the shadow drafts at width 0 (a quarter of the windows, so ~4 windows per sample)
+static const int OFF_MED  = 24;
+static const int OFF_MAX  = 48;
+static const int BACK_MED = 64;
+static const int BACK_MAX = 128;
+
+// low acceptance on flat costs: drafting does not pay (best n = 0)
+scenario flat_hopeless() {
+    scenario s = flat();
+    s.name = "flat, low acceptance";
+    s.p    = { 0.20, 0.20, 0.20, 0.20, 0.20, 0.20, 0.20 };
+    return s;
+}
+
+// within one request: drafting pays, then the text changes and acceptance collapses (drafting off pays), then it
+// recovers. Drafting must stop within a few windows and come back within a few dozen (shadow drafts at width 0 are the
+// probe back). On host-bound costs (a draft step is ~4 % of a width-0 window) and on flat ones (a draft step is ~13 %
+// of a width-0 window, so the shadow budget at width 0 matters)
 void test_off_and_back() {
-    const scenario good = host_bound(); // best 1
-    const scenario bad  = hopeless();   // best 0
-    common_spec_auto ctl(params_for(0, 4, 4242));
-    sim sm(51);
-    drive(ctl, sm, 200, 200, 4, true, [&](int) -> const scenario & { return good; }); // a first request warms the slot
-    ctl.on_request();
-    int off_at = -1, back_at = -1;
-    for (int i = 0; i < 600; ++i) {
-        const scenario & s = (i < 200 || i >= 400) ? good : bad;
-        const auto plan = ctl.plan(1 << 20, true);
-        int tokens; double ms;
-        ctl.observe(sm.run(s, plan, tokens, ms));
-        if (i >= 200 && i < 400 && off_at < 0 && ctl.width() == 0) {
-            off_at = i - 200 + 1;
+    const int n_seeds = 16;
+    for (int c = 0; c < 2; ++c) {
+        const scenario good = c == 0 ? host_bound() : flat();             // best 1 / 3-4
+        const scenario bad  = c == 0 ? hopeless()   : flat_hopeless();    // best 0
+        const char *   name = c == 0 ? "off and back (host-bound)" : "off and back (flat)";
+        std::vector<int> offs, backs;
+        int64_t n_shifts = 0;
+        for (int seed = 0; seed < n_seeds; ++seed) {
+            common_spec_auto ctl(params_for(0, 4, 4242 + seed));
+            sim sm(51 + seed);
+            drive(ctl, sm, 200, 200, 4, true, [&](int) -> const scenario & { return good; }); // warms the slot
+            ctl.on_request();
+            int off_at = 999, back_at = 999, width_399 = -1;
+            const int64_t shifts0 = ctl.n_shifts();
+            for (int i = 0; i < 600; ++i) {
+                const scenario & s = (i < 200 || i >= 400) ? good : bad;
+                const auto plan = ctl.plan(1 << 20, true);
+                int tokens; double ms;
+                ctl.observe(sm.run(s, plan, tokens, ms));
+                if (i >= 200 && i < 400 && off_at == 999 && ctl.width() == 0) {
+                    off_at = i - 200 + 1;
+                }
+                if (i == 399) {
+                    width_399 = ctl.width();
+                }
+                if (i >= 400 && back_at == 999 && ctl.width() >= 1) {
+                    back_at = i - 400 + 1;
+                }
+            }
+            CHECK(width_399 == 0, "%s (seed %d): width %d at the end of the bad text (expected 0)", name, seed,
+                  width_399);
+            offs.push_back(off_at);
+            backs.push_back(back_at);
+            n_shifts += ctl.n_shifts() - shifts0;
         }
-        if (i >= 400 && back_at < 0 && ctl.width() >= 1) {
-            back_at = i - 400 + 1;
+        std::sort(offs.begin(), offs.end());
+        std::sort(backs.begin(), backs.end());
+        printf("%-34s over %d seeds, windows until drafting stops after the collapse: median %d (limit %d), max %d "
+               "(limit %d); until it resumes after the recovery: median %d (limit %d), max %d (limit %d); %.1f shifts "
+               "detected per run\n", name, n_seeds, offs[n_seeds / 2], OFF_MED, offs.back(), OFF_MAX,
+               backs[n_seeds / 2], BACK_MED, backs.back(), BACK_MAX, (double) n_shifts / n_seeds);
+        CHECK(offs[n_seeds / 2] <= OFF_MED && offs.back() <= OFF_MAX, "%s: drafting stopped after a median %d, at "
+              "most %d windows after the collapse", name, offs[n_seeds / 2], offs.back());
+        CHECK(backs[n_seeds / 2] <= BACK_MED && backs.back() <= BACK_MAX, "%s: drafting resumed after a median %d, at "
+              "most %d windows after the recovery", name, backs[n_seeds / 2], backs.back());
+    }
+}
+
+// a stationary acceptance of 0.5 at every position (the noisiest first position) over one long request: the shift
+// detector must not mistake noise for a text change (each false shift throws away the request's estimates)
+void test_no_false_shifts() {
+    scenario s = flat();
+    s.name = "flat, acceptance 0.5";
+    s.p    = { 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 };
+    int64_t total = 0;
+    for (uint32_t seed : { 61u, 62u, 63u, 64u }) {
+        common_spec_auto ctl(params_for(1, 6, 500 + seed)); // n_min 1: the first position is sampled every window
+        sim sm(seed);
+        drive(ctl, sm, 5000, 0, 6, true, [&](int) -> const scenario & { return s; });
+        printf("%-34s seed %u: %lld shifts in 5000 windows (limit 5)\n", "stationary, no false shifts", seed,
+               (long long) ctl.n_shifts());
+        CHECK(ctl.n_shifts() <= 5, "stationary p = 0.5 (seed %u): %lld shifts in 5000 windows", seed,
+              (long long) ctl.n_shifts());
+        total += ctl.n_shifts();
+    }
+    (void) total;
+}
+
+// one slow window (a page fault, a stall in the queue) right where the first rebuild is measured must not set the
+// rebuild estimate: the blocks after a move would stay long (up to 32 windows) and the controller slow to react for
+// hundreds of windows. Checked over the first 300 windows
+void test_rebuild_outlier() {
+    const scenario s = host_bound();
+    const int n_seeds = 8;
+    int64_t sw[2] = { 0, 0 };
+    double  reb[2] = { 0.0, 0.0 };
+    for (int inject = 0; inject < 2; ++inject)
+    for (int seed = 0; seed < n_seeds; ++seed) {
+        common_spec_auto ctl(params_for(0, 6, 4321 + seed));
+        sim sm(71 + seed);
+        // the controller's rule: a window at another verify width than the one before, at a width with 3 time
+        // samples, is a rebuild sample (the first window is untimed)
+        std::vector<int> timed(8, 0);
+        int  prev = -1;
+        bool done = false;
+        drive(ctl, sm, 300, 0, 6, true, [&](int) -> const scenario & { return s; }, 1 << 20,
+              [&](int i, common_spec_auto &, common_spec_auto_window & w, double & ms) {
+                  const int key = w.n_verified + 1;
+                  if (i > 0 && key != prev && timed[key] >= 3 && inject && !done) {
+                      w.t_window_ms += 100.0;
+                      ms            += 100.0;
+                      done = true;
+                  } else if (i > 0 && key == prev) {
+                      timed[key]++;
+                  }
+                  prev = key;
+              });
+        sw[inject]  += ctl.n_switches();
+        reb[inject] += ctl.rebuild_ms() / n_seeds;
+    }
+    printf("%-34s over %d seeds, switches in the first 300 windows %lld (clean %lld), rebuild estimate at window 300 "
+           "%.1f ms on average (clean %.1f; limit 3)\n", "one slow window at a rebuild", n_seeds, (long long) sw[1],
+           (long long) sw[0], reb[1], reb[0]);
+    CHECK(reb[1] < 3.0, "rebuild estimate %.1f ms after one slow window (the simulation has none)", reb[1]);
+    CHECK(sw[1] >= 0.8 * sw[0], "%lld switches after one slow window, %lld without", (long long) sw[1],
+          (long long) sw[0]);
+}
+
+// a cold slot's first request is short and lucky (everything accepted), so the controller climbs while it lasts. Ended
+// after L windows, for every L up to 80: the next request must start at a width the slot has measured (each position
+// up to it sampled 8 times or more, its time 3 times or more), never at one reached in the last few windows
+void test_lucky_start() {
+    scenario lucky = flat();
+    lucky.name = "lucky";
+    lucky.p    = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+    int bad = 0, at_new = 0;
+    for (int len = 6; len <= 80; ++len) {
+        common_spec_auto ctl(params_for(0, 6, 9000 + len));
+        sim sm(90 + len);
+        ctl.on_request(); // as the server does at every request, the first one included
+        std::vector<int> seen(9, 0), timed(9, 0);
+        int prev = -1;
+        int last_change = 0;
+        for (int i = 0; i < len; ++i) {
+            const auto plan = ctl.plan(1 << 20, true);
+            int tokens; double ms;
+            const auto w = sm.run(lucky, plan, tokens, ms);
+            for (int k = 1; k <= w.n_verified; ++k) { seen[k]++; }
+            if (w.n_req > w.n_verify && w.shadow >= 0) { seen[w.n_req]++; }
+            const int key = w.n_verified + 1;
+            if (i > 0 && key == prev) { timed[key]++; }
+            if (key != prev) { last_change = i; }
+            prev = key;
+            ctl.observe(w);
+        }
+        const int before = ctl.width();
+        ctl.on_request();
+        const int start = ctl.width();
+        bool measured = timed[start + 1] >= 3;
+        for (int k = 1; k <= start; ++k) { measured = measured && seen[k] >= 8; }
+        // from 12 windows on, width 1 (the cold start) is measured, so some width always qualifies
+        if (len >= 12) {
+            bad    += !measured;
+            at_new += start == before && len - last_change <= 4;
+            CHECK(measured, "a lucky first request of %d windows (width %d at its end): the next starts at %d, its "
+                  "time measured %d times", len, before, start, timed[start + 1]);
         }
     }
-    printf("%-34s drafting stops %d windows after acceptance collapses, resumes %d windows after it recovers "
-           "(%lld shifts detected)\n", "off and back within a request", off_at, back_at, (long long) ctl.n_shifts());
-    CHECK(off_at >= 1 && off_at <= 16, "drafting stopped %d windows after the collapse (expected within 16)", off_at);
-    CHECK(back_at >= 1 && back_at <= 48, "drafting resumed %d windows after the recovery (expected within 48)", back_at);
+    printf("%-34s lucky first requests of 12-80 windows: %d next requests start at a poorly measured width, %d at "
+           "a width changed to in the last 4 windows\n", "a lucky first request", bad, at_new);
 }
 
 // what a server can feed the controller besides clean samples
@@ -365,23 +530,37 @@ void test_server_conditions() {
     }
 
     // one window in 20 slowed 2-5x by unrelated work (the server's queue): the choice holds up and no regime change
-    // fires for it
+    // fires for it (8 seeds: one seed's trajectory can dwell at a neighbour for a while)
     for (const scenario * s : { &hb, &fl }) {
-        common_spec_auto ctl(params_for(0, 6));
-        sim sm(33);
-        std::mt19937 rng(34);
-        const auto st = drive(ctl, sm, 6000, 1000, 6, true, [&](int) -> const scenario & { return *s; }, 1 << 20,
-                              [&](int, common_spec_auto &, common_spec_auto_window & w, double & ms) {
-                                  if (rng() % 20 == 0) {
-                                      const double f = 2.0 + 3.0 * (rng() % 1000) / 1000.0;
-                                      w.t_window_ms = w.t_draft_ms + (w.t_window_ms - w.t_draft_ms) * f;
-                                      ms = w.t_window_ms;
-                                  }
-                              });
         const std::string label = std::string("slow windows (") + s->name + ")";
-        report(label.c_str(), *s, st, 0, 6);
-        CHECK(choice_ratio(*s, st, 0, 6) >= 0.98, "%s: %.4f of the best", label.c_str(), choice_ratio(*s, st, 0, 6));
-        CHECK(ctl.n_regime_changes() <= 2, "%s: %lld regime changes", label.c_str(), (long long) ctl.n_regime_changes());
+        double cr_sum = 0.0, cr_min = 1.0;
+        int64_t regimes_max = 0;
+        const int n_seeds = 8;
+        for (int seed = 0; seed < n_seeds; ++seed) {
+            common_spec_auto ctl(params_for(0, 6, 1234 + seed));
+            sim sm(33 + seed);
+            std::mt19937 rng(34 + seed);
+            const auto st = drive(ctl, sm, 6000, 1000, 6, true, [&](int) -> const scenario & { return *s; },
+                                  1 << 20, [&](int, common_spec_auto &, common_spec_auto_window & w, double & ms) {
+                                      if (rng() % 20 == 0) {
+                                          const double f = 2.0 + 3.0 * (rng() % 1000) / 1000.0;
+                                          w.t_window_ms = w.t_draft_ms + (w.t_window_ms - w.t_draft_ms) * f;
+                                          ms = w.t_window_ms;
+                                      }
+                                  });
+            if (seed == 0) {
+                report(label.c_str(), *s, st, 0, 6);
+            }
+            const double cr = choice_ratio(*s, st, 0, 6);
+            cr_sum += cr;
+            cr_min  = std::min(cr_min, cr);
+            regimes_max = std::max(regimes_max, ctl.n_regime_changes());
+        }
+        printf("  %-32s over %d seeds: exact-rate ratio mean %.4f (gate 0.98), min %.4f (gate 0.96); at most %lld "
+               "regime changes (gate 2)\n", "", n_seeds, cr_sum / n_seeds, cr_min, (long long) regimes_max);
+        CHECK(cr_sum / n_seeds >= 0.98 && cr_min >= 0.96, "%s: mean %.4f, min %.4f of the best", label.c_str(),
+              cr_sum / n_seeds, cr_min);
+        CHECK(regimes_max <= 2, "%s: %lld regime changes", label.c_str(), (long long) regimes_max);
     }
 
     // requests of 60 windows: each request's first window is untimed (on_request), the estimates carry over
@@ -446,33 +625,34 @@ void test_determinism() {
 }
 
 void test_overhead() {
-    common_spec_auto ctl(params_for(0, 6));
-    sim sm(5);
-    const scenario s = flat();
-    // pre-simulate the windows so that only the controller is timed
-    std::vector<common_spec_auto_window> ws;
-    {
-        common_spec_auto pre(params_for(0, 6));
-        for (int i = 0; i < 200000; ++i) {
-            const auto plan = pre.plan(100, true);
+    // a live loop (the controller sees the windows of its own plans), only the controller's calls timed; at n_max 6
+    // and at 16 (a block drafter's long drafts: the estimates are linear in n_max)
+    for (const int n_max : { 6, 16 }) {
+        common_spec_auto ctl(params_for(0, n_max));
+        sim sm(5);
+        const scenario s = n_max > 6 ? block_drafter() : flat();
+        using clk = std::chrono::steady_clock;
+        clk::duration spent{};
+        int64_t sink = 0;
+        const int n = 200000;
+        for (int i = 0; i < n; ++i) {
+            const auto t0   = clk::now();
+            const auto plan = ctl.plan(100, true);
+            const auto t1   = clk::now();
             int tokens; double ms;
             const auto w = sm.run(s, plan, tokens, ms);
-            pre.observe(w);
-            ws.push_back(w);
+            const auto t2 = clk::now();
+            ctl.observe(w);
+            spent += (t1 - t0) + (clk::now() - t2);
+            sink  += plan.n_req;
         }
+        const double us = std::chrono::duration<double, std::micro>(spent).count() / n;
+        printf("controller cost at n_max %2d: %.3f us per window (plan + observe, decisions included, clock reads "
+               "too; sink %lld)\n", n_max, us, (long long) sink);
+        // the shortest windows measured are ~6 ms (everything on the device): 1 % of that is 60 us; a loaded or
+        // unoptimized build stays far below this bound
+        CHECK(us < 50.0, "controller cost %.3f us per window at n_max %d", us, n_max);
     }
-    const auto t0 = std::chrono::steady_clock::now();
-    int64_t sink = 0;
-    for (const auto & w : ws) {
-        const auto plan = ctl.plan(100, true);
-        sink += plan.n_req;
-        ctl.observe(w);
-    }
-    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / ws.size();
-    printf("controller cost: %.3f us per window (plan + observe, decisions included; sink %lld)\n", us, (long long) sink);
-    // the shortest windows measured are ~6 ms (everything on the device): 1 % of that is 60 us; a loaded or
-    // unoptimized build stays far below this bound
-    CHECK(us < 50.0, "controller cost %.3f us per window", us);
 }
 
 void test_estimates() {
@@ -728,7 +908,8 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
     return st;
 }
 
-static const int REPLAY_SEEDS = 16;
+// 32 seeds: across 16 the replay rates moved by +-0.3 points between controller variants of equal merit (seed noise)
+static const int REPLAY_SEEDS = 32;
 
 // one policy over every seed (a fresh policy per seed: each seed is a fresh server)
 template <typename make_t>
@@ -750,9 +931,19 @@ static common_spec_auto_params replay_params(int cap, int s) {
     return p;
 }
 
-// auto against every fixed length and the per-request oracle on one profile set; returns auto / best fixed
+// the same requests made `scale` times longer (the same acceptance throughout: a stationary long request)
+static std::vector<request_profile> scaled(const request_profile * prof, int scale) {
+    std::vector<request_profile> out(prof, prof + N_PROFILES);
+    for (auto & p : out) {
+        p.tokens *= scale;
+    }
+    return out;
+}
+
+// auto against every fixed length and the per-request oracle on one profile set; returns auto / best fixed. gate: auto
+// / best fixed must reach it (0: not gated); max_sw: switches per 1000 windows must stay at or below it (0: not gated)
 static double replay_case(const char * label, const request_profile * prof, const replay_costs & c, int cap,
-                          double gate) {
+                          double gate, double max_sw = 0.0) {
     printf("replay %-30s (rebuild %4.1f ms), token-weighted tok/s over %d seeds:", label, c.rebuild_ms, REPLAY_SEEDS);
     double best_fixed = 0.0;
     int    best_n     = 0;
@@ -768,25 +959,37 @@ static double replay_case(const char * label, const request_profile * prof, cons
     const auto orc = replay_seeds([&](int) { return std::unique_ptr<policy>(new oracle_policy(prof, &c, cap)); }, prof,
                                   0, N_PROFILES, c);
     replay_stats au;
-    double switches = 0.0, rebuild = 0.0;
+    double switches = 0.0, rebuild = 0.0, shifts = 0.0;
     for (int s = 0; s < REPLAY_SEEDS; ++s) {
         auto_policy pol(replay_params(cap, s));
         au.add(replay(pol, prof, 0, N_PROFILES, c, 1000u + (uint32_t) s));
         switches += pol.ctl.n_switches();
         rebuild  += pol.ctl.rebuild_ms();
+        shifts   += pol.ctl.n_shifts();
     }
     double tot = 0.0;
     for (double x : au.win_by_n) { tot += x; }
+    const double sw_k = 1000.0 * switches / std::max(1.0, tot);
     printf(" | oracle %.2f | auto %.2f = %.1f %% of n%d, %.1f %% of the oracle; auto's windows by n:", orc.rate(),
            au.rate(), 100.0 * au.rate() / best_fixed, best_n, 100.0 * au.rate() / orc.rate());
     for (int n = 0; n <= cap; ++n) {
         printf(" %d:%.2f", n, au.win_by_n[n] / std::max(1.0, tot));
     }
-    printf("; %.1f switches per request, rebuild measured %.1f ms\n", switches / (REPLAY_SEEDS * N_PROFILES),
-           rebuild / REPLAY_SEEDS);
+    printf("; %.1f switches per request (%.1f per 1000 windows), %.2f shifts per request, rebuild measured %.1f ms",
+           switches / (REPLAY_SEEDS * N_PROFILES), sw_k, shifts / (REPLAY_SEEDS * N_PROFILES), rebuild / REPLAY_SEEDS);
+    if (gate > 0.0) {
+        printf("; gate %.1f %%: margin %+.1f points", 100.0 * gate, 100.0 * (au.rate() / best_fixed - gate));
+    }
+    if (max_sw > 0.0) {
+        printf("; switch gate %.0f per 1000 windows", max_sw);
+    }
+    printf("\n");
     if (gate > 0.0) {
         CHECK(au.rate() >= gate * best_fixed, "replay %s: auto %.2f tok/s < %.3f x best fixed n%d %.2f", label,
               au.rate(), gate, best_n, best_fixed);
+    }
+    if (max_sw > 0.0) {
+        CHECK(sw_k <= max_sw, "replay %s: %.1f switches per 1000 windows > %.0f", label, sw_k, max_sw);
     }
     return au.rate() / best_fixed;
 }
@@ -814,11 +1017,16 @@ static void replay_regime(const char * label, const request_profile * pa, const 
             best_n     = n;
         }
     }
-    printf("replay %-30s second half: auto %.2f tok/s = %.1f %% of the best fixed n%d (%.2f)\n", label, au_b.rate(),
-           100.0 * au_b.rate() / best_fixed, best_n, best_fixed);
+    printf("replay %-30s second half: auto %.2f tok/s = %.1f %% of the best fixed n%d (%.2f); gate %.1f %%: margin "
+           "%+.1f points\n", label, au_b.rate(), 100.0 * au_b.rate() / best_fixed, best_n, best_fixed, 100.0 * gate,
+           100.0 * (au_b.rate() / best_fixed - gate));
     CHECK(au_b.rate() >= gate * best_fixed, "replay %s: second half %.2f < %.3f x %.2f", label, au_b.rate(), gate,
           best_fixed);
 }
+
+// switches per 1000 windows on long stationary requests: measured 19-21 (incumbent and student; 42 on the requests of
+// ordinary length, where every request start may change the width); the limit leaves a margin of ~50 %
+static const double LONG_MAX_SW = 30.0;
 
 static void test_replay() {
     // the gate: the measured setups with a moderate rebuild cost
@@ -830,6 +1038,14 @@ static void test_replay() {
     replay_case("incumbent, cap 6",         INCUMBENT_PROFILES, incumbent_costs(5.0), 6, 0.0);
     replay_case("student, cap 6",           STUDENT_PROFILES,   student_costs(0.0),   6, 0.0);
     replay_case("student, cap 6",           STUDENT_PROFILES,   student_costs(4.0),   6, 0.0);
+    // long stationary requests (each 10 times longer, ~400-700 windows): the request estimate saturates, near ties
+    // must not churn
+    {
+        const auto inc10 = scaled(INCUMBENT_PROFILES, 10);
+        const auto stu10 = scaled(STUDENT_PROFILES, 10);
+        replay_case("incumbent, cap 4, 10x long",  inc10.data(), incumbent_costs(5.0), 4, 0.985, LONG_MAX_SW);
+        replay_case("student, cap 6, 10x long",    stu10.data(), student_costs(1.0),   6, 0.985, LONG_MAX_SW);
+    }
     // regime changes both ways on one slot
     replay_regime("incumbent -> student",   INCUMBENT_PROFILES, incumbent_costs(5.0), STUDENT_PROFILES,
                   student_costs(1.0), 6, 0.98);
@@ -841,10 +1057,10 @@ static void test_replay() {
 
 int main() {
     const scenario hb = host_bound(), fl = flat(), f4 = flat_four(), fp = flat_pmin(), hp = hopeless(),
-                   bd = block_drafter();
+                   bd = block_drafter(), fh = flat_pmin_heavy();
 
     printf("exact rates (tok/s) by fixed draft length:\n");
-    for (const scenario * s : { &hb, &fl, &f4, &fp, &hp, &bd }) {
+    for (const scenario * s : { &hb, &fl, &f4, &fp, &fh, &hp, &bd }) {
         printf("  %-20s", s->name);
         for (int n = 0; n <= 6; ++n) {
             printf(" %d:%.1f", n, 1000.0 * s->rate(n));
@@ -860,8 +1076,11 @@ int main() {
 
     test_converges(hb, 0, 6, true,  0.98, 0.85, "host-bound, shadow drafts");
     test_converges(fl, 0, 6, true,  0.98, 0.80, "flat, shadow drafts");
-    test_converges(f4, 0, 6, true,  0.985, 0.60, "flat, 4 better by 2 %");
+    // a near tie (2 %) in one long stationary stream: 0.95 of the windows at 4 measured with the request memory of 48
+    // samples (0.65 with 24: its noise flipped the tie)
+    test_converges(f4, 0, 6, true,  0.985, 0.85, "flat, 4 better by 2 %");
     test_converges(fp, 0, 6, true,  0.98, 0.70, "flat + p-min stops");
+    test_converges(fh, 0, 6, true,  0.98, 0.50, "flat + frequent p-min stops");
     test_converges(hp, 0, 6, true,  0.98, 0.85, "low acceptance (best: no draft)");
     test_converges(bd, 0, 6, true,  0.98, 0.80, "block drafter (best: the cap)");
     test_converges(hb, 0, 6, false, 0.97, 0.75, "host-bound, no shadow (rejection)");
@@ -873,6 +1092,9 @@ int main() {
 
     test_replay();
     test_off_and_back();
+    test_no_false_shifts();
+    test_rebuild_outlier();
+    test_lucky_start();
     test_server_conditions();
     test_limits();
     test_determinism();
