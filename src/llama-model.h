@@ -1148,6 +1148,10 @@ struct llama_model {
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
+    // this model has a TENSOR_READ_STREAM tensor whose graph stages its rows (--lazy-mode stream streams it);
+    // decided from the hyperparameters, before the tensors are created, because the load mode depends on it
+    virtual bool streams_lazy_tensors() const { return false; }
+
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
     virtual void load_stats  (llama_model_loader & ml) = 0;

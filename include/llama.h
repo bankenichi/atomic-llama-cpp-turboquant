@@ -361,11 +361,6 @@ extern "C" {
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
 
-        // LLAMA_LAZY_MODE_STREAM: bytes of the row cache of each streamed tensor (0: no cache), and the seconds
-        // between read statistics lines in the log (0: a summary when the model is freed)
-        uint64_t lazy_cache_size;
-        int32_t  lazy_stats_interval;
-
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
 
@@ -390,6 +385,12 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // LLAMA_LAZY_MODE_STREAM: bytes of the row cache of each streamed tensor (0: no cache), and the seconds
+        // between read statistics lines in the log (0: a summary when the model is freed); at the end of the
+        // struct so that the fields before them keep their offsets
+        uint64_t lazy_cache_size;
+        int32_t  lazy_stats_interval;
     };
 
     struct llama_sampler_seq_config {

@@ -3189,6 +3189,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
+    // the n-gram embedding table (build_inp_ple stages its rows)
+    bool streams_lazy_tensors() const override { return hparams.ple_n_heads > 0; }
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:

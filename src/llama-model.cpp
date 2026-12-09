@@ -1941,9 +1941,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // only a model whose graph stages the rows of its lazy tensors streams them; for any other model stream mode is
+    // auto, including auto's resolution for devices without mmap below
+    if (ml.lazy.mode == LLAMA_LAZY_MODE_STREAM && !streams_lazy_tensors()) {
+        LLAMA_LOG_WARN("%s: this model has no tensor that can be streamed, --lazy-mode stream is handled as auto\n", __func__);
+        ml.lazy.mode = LLAMA_LAZY_MODE_AUTO;
+    }
+
     // a streamed table is there to keep the host weights resident: without an explicit load mode they are read into
     // memory instead of mapped, so the host-placed experts are not file pages that the OS evicts under pressure (in a
-    // CUDA build they land in pinned host buffers). An explicit --load-mode is kept.
+    // CUDA build they land in pinned host buffers). Decided here, before the tensors are created, because the buffer
+    // types depend on it (no pinned host buffer with mmap). An explicit --load-mode is kept.
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && ml.lazy.mode == LLAMA_LAZY_MODE_STREAM) {
         ml.use_mmap = false;
         LLAMA_LOG_INFO("%s: lazy mode stream: the other weights are loaded into memory, not mapped\n", __func__);
@@ -2097,6 +2105,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         ggml_row_size(st.tensor->type, st.tensor->ne[0]), st.tensor->ne[1], cfg);
             }
             streamed.emplace(st.tensor, std::move(stream));
+
+            // mmap+mlock locks each file's mapping from its start to the end of its last loaded tensor (grow_to):
+            // a streamed range below another tensor of the same file would be locked, that is read into memory
+            if (use_mlock && ml.use_mmap) {
+                for (const auto & [name, w] : ml.weights_map) {
+                    if (w.idx == st.idx && w.offs > st.offs && name != ggml_get_name(st.tensor)) {
+                        LLAMA_LOG_WARN("%s: --load-mode mmap+mlock locks the file range of the streamed %s, which lies "
+                                "before other tensors of its file; use --load-mode mlock to keep it out of memory\n",
+                                __func__, ggml_get_name(st.tensor));
+                        break;
+                    }
+                }
+            }
+        }
+        if (ml.check_tensors) {
+            LLAMA_LOG_WARN("%s: --check-tensors does not validate streamed tensors (they are not loaded)\n", __func__);
         }
     }
 
@@ -3817,8 +3841,6 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
-        /*.lazy_cache_size             =*/ 256ull*1024*1024,
-        /*.lazy_stats_interval         =*/ 0,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
@@ -3830,6 +3852,8 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.lazy_cache_size             =*/ 256ull*1024*1024,
+        /*.lazy_stats_interval         =*/ 0,
     };
 
     return result;

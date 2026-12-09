@@ -20,6 +20,8 @@
 llama_model_saver::llama_model_saver(const struct llama_model * model) :
         gguf_ctx(gguf_init_empty()), model(model), llm_kv(model->arch) {
     GGML_ASSERT(llama_arch_supports_save(model->arch));
+    // a streamed tensor (--lazy-mode stream) has no data in memory to write
+    GGML_ASSERT(model->streamed.empty() && "a model with streamed tensors cannot be saved; load it without --lazy-mode stream");
 }
 
 llama_model_saver::~llama_model_saver() {

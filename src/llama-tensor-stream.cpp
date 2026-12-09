@@ -114,48 +114,28 @@ struct stream_file {
             throw std::runtime_error(format("failed to open %s: %s", path.c_str(), strerror(errno)));
         }
         HANDLE base = (HANDLE) _get_osfhandle(_fileno(fp));
-        const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-        // unbuffered: the rows never enter the system file cache, so the reads are what the drive does
-        unbuffered = true;
-        for (int i = 0; i < n_slots; ++i) {
-            HANDLE h = ReOpenFile(base, GENERIC_READ, share, FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS);
-            if (h == INVALID_HANDLE_VALUE) {
-                if (i == 0) {
-                    LLAMA_LOG_WARN("%s: cannot open %s for unbuffered reads (%s), reading it buffered\n",
-                                   "llama_tensor_stream", path.c_str(), win32_error(GetLastError()).c_str());
-                }
+        // unbuffered: the rows never enter the system file cache, so the reads are what the drive does. A volume
+        // can accept the flag at open and refuse the reads (as some do with O_DIRECT), so one block is read before
+        // relying on it; otherwise the first lookup, inside a decode, would abort.
+        std::string why;
+        unbuffered = open_handles(base, n_slots, FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS, why);
+        if (unbuffered) {
+            query_alignment();
+            if (!probe(why)) {
+                close_handles();
                 unbuffered = false;
-                break;
             }
-            handles.push_back(h);
         }
         if (!unbuffered) {
-            close_handles();
-            for (int i = 0; i < n_slots; ++i) {
-                HANDLE h = ReOpenFile(base, GENERIC_READ, share, FILE_FLAG_RANDOM_ACCESS);
-                if (h == INVALID_HANDLE_VALUE) {
-                    const std::string err = win32_error(GetLastError());
-                    close_handles();
-                    fclose(fp);
-                    throw std::runtime_error(format("failed to reopen %s: %s", path.c_str(), err.c_str()));
-                }
-                handles.push_back(h);
+            LLAMA_LOG_WARN("%s: unbuffered reads of %s are not available (%s), reading it buffered\n",
+                           "llama_tensor_stream", path.c_str(), why.c_str());
+            alignment = STREAM_MIN_ALIGNMENT;
+            if (!open_handles(base, n_slots, FILE_FLAG_RANDOM_ACCESS, why)) {
+                fclose(fp);
+                throw std::runtime_error(format("failed to reopen %s: %s", path.c_str(), why.c_str()));
             }
         }
-#if defined(NTDDI_VERSION) && defined(NTDDI_WIN8) && (NTDDI_VERSION >= NTDDI_WIN8)
-        FILE_STORAGE_INFO info{};
-        if (GetFileInformationByHandleEx(handles[0], FileStorageInfo, &info, (DWORD) sizeof(info))) {
-            const size_t a = std::max<size_t>({
-                (size_t) info.LogicalBytesPerSector,
-                (size_t) info.PhysicalBytesPerSectorForAtomicity,
-                (size_t) info.PhysicalBytesPerSectorForPerformance,
-                (size_t) info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity });
-            if (a > alignment && (a & (a - 1)) == 0 && a <= (64u << 10)) {
-                alignment = a;
-            }
-        }
-#endif
 #else
         GGML_UNUSED(n_slots);
 #if defined(__linux__) && defined(O_DIRECT)
@@ -206,6 +186,52 @@ struct stream_file {
             CloseHandle(h);
         }
         handles.clear();
+    }
+
+    // one handle per slot, reopened from base with these flags; on failure none is left open
+    bool open_handles(HANDLE base, int n_slots, DWORD flags, std::string & why) {
+        const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        for (int i = 0; i < n_slots; ++i) {
+            HANDLE h = ReOpenFile(base, GENERIC_READ, share, flags);
+            if (h == INVALID_HANDLE_VALUE) {
+                why = format("opening handle %d of %d: %s", i + 1, n_slots, win32_error(GetLastError()).c_str());
+                close_handles();
+                return false;
+            }
+            handles.push_back(h);
+        }
+        return true;
+    }
+
+    // the volume's sector size, when larger than the default block
+    void query_alignment() {
+#if defined(NTDDI_VERSION) && defined(NTDDI_WIN8) && (NTDDI_VERSION >= NTDDI_WIN8)
+        FILE_STORAGE_INFO info{};
+        if (GetFileInformationByHandleEx(handles[0], FileStorageInfo, &info, (DWORD) sizeof(info))) {
+            const size_t a = std::max<size_t>({
+                (size_t) info.LogicalBytesPerSector,
+                (size_t) info.PhysicalBytesPerSectorForAtomicity,
+                (size_t) info.PhysicalBytesPerSectorForPerformance,
+                (size_t) info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity });
+            if (a > alignment && (a & (a - 1)) == 0 && a <= (64u << 10)) {
+                alignment = a;
+            }
+        }
+#endif
+    }
+
+    // read the first block through every handle
+    bool probe(std::string & why) const {
+        aligned_ptr buf = aligned_alloc_bytes(alignment, alignment);
+        for (int i = 0; i < (int) handles.size(); ++i) {
+            size_t got = 0;
+            std::string err;
+            if (!read_at(i, buf.get(), alignment, 0, got, err)) {
+                why = format("a test read failed: %s", err.c_str());
+                return false;
+            }
+        }
+        return true;
     }
 #endif
 
@@ -381,11 +407,12 @@ struct llama_tensor_stream::impl {
     std::mutex          err_mutex;
     std::string         err;
 
-    // the pool: n_threads - 1 helpers, the calling thread is slot 0
-    std::vector<std::thread> helpers;
-    std::mutex               pool_mutex;
-    std::condition_variable  cv_work;
-    std::condition_variable  cv_done;
+    // the pool: n_threads - 1 helpers, the calling thread is slot 0; each helper waits on its own variable, so a call
+    // wakes only the helpers it needs (a decode step with a few missed rows does not wake all of them)
+    std::vector<std::thread>                   helpers;
+    std::mutex                                 pool_mutex;
+    std::unique_ptr<std::condition_variable[]> cv_slot;
+    std::condition_variable                    cv_done;
     uint64_t                 generation = 0;
     int                      n_active   = 0; // helpers serving the current call (slots 1..n_active)
     int                      n_running  = 0; // of those, still working
@@ -399,7 +426,14 @@ struct llama_tensor_stream::impl {
         if (n_threads <= 0) {
             n_threads = STREAM_DEFAULT_THREADS;
             if (const char * env = getenv("LLAMA_LAZY_STREAM_THREADS")) {
-                n_threads = atoi(env);
+                char * end = nullptr;
+                const long v = strtol(env, &end, 10);
+                if (end == env || *end != '\0' || v < 1 || v > STREAM_MAX_THREADS) {
+                    LLAMA_LOG_WARN("%s: LLAMA_LAZY_STREAM_THREADS=%s is not a number from 1 to %d, using %d read threads\n",
+                                   "llama_tensor_stream", env, STREAM_MAX_THREADS, n_threads);
+                } else {
+                    n_threads = (int) v;
+                }
             }
         }
         n_threads = std::max(1, std::min(n_threads, STREAM_MAX_THREADS));
@@ -414,8 +448,15 @@ struct llama_tensor_stream::impl {
 
         cache.init(row_size, cfg.cache_size / (row_size + STREAM_CACHE_ROW_OVERHEAD));
 
-        for (int i = 1; i < n_threads; ++i) {
-            helpers.emplace_back([this, i] { helper(i); });
+        cv_slot.reset(new std::condition_variable[n_threads]);
+        try {
+            for (int i = 1; i < n_threads; ++i) {
+                helpers.emplace_back([this, i] { helper(i); });
+            }
+        } catch (...) {
+            // the destructor does not run for a throwing constructor: the started helpers are joined here
+            stop_helpers();
+            throw;
         }
 
         t_last_log_us = ggml_time_us();
@@ -429,17 +470,24 @@ struct llama_tensor_stream::impl {
     }
 
     ~impl() {
+        stop_helpers();
+        if (st.n_calls > 0) {
+            log_stats("summary", st, stats{}, 0);
+        }
+    }
+
+    void stop_helpers() {
         {
             std::lock_guard<std::mutex> lk(pool_mutex);
             quit = true;
         }
-        cv_work.notify_all();
+        for (int i = 0; i < n_threads; ++i) {
+            cv_slot[i].notify_one();
+        }
         for (auto & t : helpers) {
             t.join();
         }
-        if (st.n_calls > 0) {
-            log_stats("summary", st, stats{}, 0);
-        }
+        helpers.clear();
     }
 
     void helper(int slot) {
@@ -447,7 +495,7 @@ struct llama_tensor_stream::impl {
         for (;;) {
             {
                 std::unique_lock<std::mutex> lk(pool_mutex);
-                cv_work.wait(lk, [&] { return quit || (generation != seen && slot <= n_active); });
+                cv_slot[slot].wait(lk, [&] { return quit || (generation != seen && slot <= n_active); });
                 if (quit) {
                     return;
                 }
@@ -551,7 +599,9 @@ struct llama_tensor_stream::impl {
                     n_running = n_help;
                     ++generation;
                 }
-                cv_work.notify_all();
+                for (int i = 1; i <= n_help; ++i) {
+                    cv_slot[i].notify_one();
+                }
             }
             work(0);
             if (n_help > 0) {
