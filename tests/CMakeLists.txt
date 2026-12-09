@@ -347,6 +347,10 @@ set_tests_properties(test-factored-model PROPERTIES FIXTURES_REQUIRED factored-m
 # the MTP heads' next-step state under masked extraction (the draft-mtp context's): the output rows, not the first rows
 llama_build_and_test(test-mtp-nextn-rows.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")
 set_tests_properties(test-mtp-nextn-rows PROPERTIES FIXTURES_REQUIRED factored-models)
+# qwen4exp's n-gram table streamed from the file (--lazy-mode stream) against the mapped table: logits and n-gram
+# embeddings bit for bit, on a copy with the table at the end of the file and one with it quantized in its own shard
+llama_build_and_test(test-lazy-stream.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")
+set_tests_properties(test-lazy-stream PROPERTIES FIXTURES_REQUIRED factored-models)
 
 # Qwen3.5 files with the merged qkv+gate projection (the converter's output since upstream #32102) against the same model
 # with separate tensors, on a batch of several tokens
