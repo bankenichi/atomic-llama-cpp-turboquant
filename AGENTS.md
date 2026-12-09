@@ -120,9 +120,15 @@ changes, require:
   hold the n-gram table: `--lazy-mode stream` reads the table's rows from the file
   through a bounded row cache and loads the other weights into memory (pinned in a
   CUDA build); outputs are bit-identical to the lazily mapped table
-  (`docs/development/lazy-stream.md`). Its statistics are info lines (`-lv 4`).
+  (`docs/development/lazy-stream.md`). Its statistics are info lines (`-lv 4`). A
+  prompt's next ubatch's rows are read ahead while the current one computes
+  (`LLAMA_LAZY_STREAM_PREFETCH=0` turns that off).
 - MTP may be break-even on a CPU-memory-bound target; preserve it for capability
   and GPU-resident configurations, but do not claim universal speedup.
+- `--spec-draft-auto` (server, off by default) picks the draft length of every
+  verify window from measured acceptance and window times, up to
+  `--spec-draft-n-max`; greedy texts can then differ between runs at near-ties
+  (`docs/development/spec-auto-and-stream-prefetch.md`).
 - `--reasoning off` is useful for clients that do not want thinking output.
 
 ## Documentation map
@@ -144,6 +150,8 @@ changes, require:
   file format, the type id and its collision rule, kernels, switches, tools, tests.
 - `docs/development/lazy-stream.md` — `--lazy-mode stream`: tables read row by row from
   the file (row cache, read threads, the stage that keeps outputs bit-identical).
+- `docs/development/spec-auto-and-stream-prefetch.md` — `--spec-draft-auto` (the
+  per-window draft-length controller) and the streamed table's read ahead.
 - `NOTICE.md` — lineage and attribution.
 
 ## Conventions

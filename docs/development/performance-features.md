@@ -52,7 +52,9 @@ are read from the file on demand (unbuffered, parallel) through a bounded LRU ro
 `--load-mode` is given, so host-placed experts stay resident (pinned in a CUDA build)
 instead of competing with mapped table pages. Outputs are bit-identical to the lazily mapped
 table. `--lazy-stats N` logs the hit rate and the read volume and time every N seconds
-(info lines, `-lv 4`). Details: `docs/development/lazy-stream.md`.
+(info lines, `-lv 4`). Details: `docs/development/lazy-stream.md`. While a prompt's ubatch
+computes, the next ubatch's rows are read ahead into the cache (`LLAMA_LAZY_STREAM_PREFETCH=0`
+turns it off; details: `docs/development/spec-auto-and-stream-prefetch.md`).
 
 ```powershell
 llama-server -m <model> -ot "blk\.(...)\.ffn_(gate|up|down)_exps\.weight=CPU" -lzm stream --lazy-cache-mib 1024 --lazy-stats 60 -lv 4
@@ -83,6 +85,16 @@ Current CLI:
 ```text
 --spec-type draft-mtp --spec-draft-n-max 2
 --spec-type draft-dspark --model-draft dspark.gguf --spec-draft-n-max 4
+```
+
+`--spec-draft-auto` (server, off by default) picks the draft length of every verify
+window between `--spec-draft-n-min` and min(`--spec-draft-auto-max`, `--spec-draft-n-max`)
+from measured acceptance per position and window times; set `--spec-draft-n-max` to the
+widest window worth trying (buffers are sized for it). Details:
+[`spec-auto-and-stream-prefetch.md`](spec-auto-and-stream-prefetch.md).
+
+```text
+--spec-type draft-mtp --spec-draft-n-max 6 --spec-draft-auto
 ```
 
 Removed names such as `--draft-max`, `--draft-block-size`, `--mtp-head`,
