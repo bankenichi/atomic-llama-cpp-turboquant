@@ -119,7 +119,7 @@ changes, require:
 - Flash-Next (`qwen4exp`) with host-placed experts on a machine whose RAM cannot also
   hold the n-gram table: `--lazy-mode stream` reads the table's rows from the file
   through a bounded row cache and loads the other weights into memory (pinned in a
-  CUDA build); outputs are bit-identical to the mapped table
+  CUDA build); outputs are bit-identical to the lazily mapped table
   (`docs/development/lazy-stream.md`). Its statistics are info lines (`-lv 4`).
 - MTP may be break-even on a CPU-memory-bound target; preserve it for capability
   and GPU-resident configurations, but do not claim universal speedup.

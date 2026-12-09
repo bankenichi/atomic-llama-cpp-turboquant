@@ -50,7 +50,7 @@ both switches is faster.
 are read from the file on demand (unbuffered, parallel) through a bounded LRU row cache
 (`--lazy-cache-mib`, default 256), and the other weights are loaded into memory unless
 `--load-mode` is given, so host-placed experts stay resident (pinned in a CUDA build)
-instead of competing with mapped table pages. Outputs are bit-identical to the mapped
+instead of competing with mapped table pages. Outputs are bit-identical to the lazily mapped
 table. `--lazy-stats N` logs the hit rate and the read volume and time every N seconds
 (info lines, `-lv 4`). Details: `docs/development/lazy-stream.md`.
 
