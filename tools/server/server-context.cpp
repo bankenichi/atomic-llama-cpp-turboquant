@@ -393,10 +393,24 @@ struct server_slot {
         return (ggml_time_us() - t0) / 1000.0;
     }
 
+    // before a draft call: catch up, the time counted in the window's draft time; false when it failed
+    bool spec_catch_up_before_draft() {
+        const double t_cu = spec_catch_up();
+        if (spec_auto && spec_auto_win.active) {
+            spec_auto_win.t_catch_up = t_cu;
+        }
+        return !spec_lag_broken;
+    }
+
     // a new request's prompt reuses the first n_past positions: the draft context catches up those it skipped (the
     // rest is dropped with the target's), so a request that does not continue the last one costs nothing here
     void spec_lag_at_launch(int32_t n_past) {
         if (spec_lag_from < 0) {
+            return;
+        }
+        if (task && task->tokens.has_media()) {
+            // draft-simple rebuilds its context for a media request in its own position domain (begin())
+            spec_lag_from = -1;
             return;
         }
         if (n_past > spec_lag_from) {
@@ -1097,6 +1111,7 @@ struct server_slot {
         mem.seq_cp(id, other.id, -1, -1);
 
         other.prompt = prompt.clone();
+        other.spec_lag_from = spec_lag_from; // the copied draft sequence reaches as far as this one's
     }
 
     void copy_state_to(server_slot & other) const {
@@ -4359,16 +4374,10 @@ private:
                         if (use_ckpt_tgt) {
                             GGML_ASSERT(!slot.spec_ckpt.empty());
                         }
+                    } else if (n_req > 0 && slot.spec_lag_from >= 0 && !slot.spec_catch_up_before_draft()) {
+                        // the draft context could not catch up: no draft (and none for the rest of the request)
                     } else if (n_req > 0) {
                         GGML_ASSERT(slot.spec_i_batch.empty());
-
-                        // a draft context left behind while the slot did not draft catches up first
-                        if (slot.spec_lag_from >= 0) {
-                            const double t_cu = slot.spec_catch_up();
-                            if (slot.spec_auto && slot.spec_auto_win.active) {
-                                slot.spec_auto_win.t_catch_up = t_cu;
-                            }
-                        }
 
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
@@ -5432,7 +5441,7 @@ private:
             // model failure without making that model's stale memory cacheable.
             const auto mark_seq = [&](llama_seq_id seq_id) {
                 if (seq_id >= 0 && seq_id < (llama_seq_id) slots.size()) {
-                    if (common_speculative_state_is_coherent(spec.get(), seq_id)) {
+                    if (common_speculative_state_is_coherent(spec.get(), seq_id) && !slots[seq_id].spec_lag_broken) {
                         slots[seq_id].spec_context_state.mark_synchronized();
                     } else {
                         slots[seq_id].spec_context_state.invalidate();

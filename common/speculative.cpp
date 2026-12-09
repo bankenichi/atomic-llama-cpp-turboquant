@@ -2198,8 +2198,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         if (ring.empty()) {
-            ring.assign(n_seq, std::vector<float>((size_t) rebuild_keep * n_embd_enc, 0.0f));
-            ring_pos.assign(n_seq, std::vector<llama_pos>(rebuild_keep, -1));
+            ring.resize(n_seq);
+            ring_pos.resize(n_seq);
+        }
+        if (ring[seq_id].empty()) {
+            ring[seq_id].assign((size_t) rebuild_keep * n_embd_enc, 0.0f);
+            ring_pos[seq_id].assign(rebuild_keep, -1);
         }
         const size_t slot = (size_t) (pos % rebuild_keep);
         std::memcpy(ring[seq_id].data() + slot * n_embd_enc, row, (size_t) n_embd_enc * sizeof(float));
@@ -2207,7 +2211,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void ring_clear(llama_seq_id seq_id) {
-        if (seq_id >= 0 && seq_id < (llama_seq_id) ring_pos.size()) {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) ring_pos.size() && !ring_pos[seq_id].empty()) {
             std::fill(ring_pos[seq_id].begin(), ring_pos[seq_id].end(), -1);
         }
     }
@@ -2510,7 +2514,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const llama_pos keep0 = state.origin + plan.discard;   // first target position retained
             const llama_pos keep  = state.next - plan.discard;
             llama_pos have = 0;
-            while (have < keep && !ring_pos.empty()) {
+            while (have < keep && seq_id < (llama_seq_id) ring_pos.size() && !ring_pos[seq_id].empty()) {
                 const llama_pos pos = keep0 + keep - 1 - have;
                 if (ring_pos[seq_id][(size_t) (pos % rebuild_keep)] != pos) {
                     break;
@@ -2538,7 +2542,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     SPC_ERR("%s failed to rebuild private draft window of sequence %d\n",
                             common_speculative_type_to_str(type).c_str(), (int) seq_id);
                     llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
-                    state = { first + off, 0 };
+                    state = { keep0 + keep, 0 }; // empty, at the frontier: the next injection starts afresh
                     return false;
                 }
             }
@@ -2809,7 +2813,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             return false;
                         }
                         windows[seq_id].next = window_plan.local_end;
-                        for (int32_t i = 0; i < n_inject; ++i) {
+                        for (int32_t i = std::max<int32_t>(0, n_inject - rebuild_keep); i < n_inject; ++i) {
                             ring_put(seq_id, target_begin + i, media.pooled.data() + (size_t) (pos_off + i) * n_embd_enc);
                         }
                     }
@@ -2852,7 +2856,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     return false;
                 }
                 windows[seq_id].next = window_plan.local_end;
-                for (int32_t i = 0; i < n_chunk; ++i) {
+                for (int32_t i = std::max<int32_t>(0, n_chunk - rebuild_keep); i < n_chunk; ++i) {
                     ring_put(seq_id, target_begin + i, features_buf.data() + (size_t) i * n_embd_enc);
                 }
                 if (is_lilicorr) {

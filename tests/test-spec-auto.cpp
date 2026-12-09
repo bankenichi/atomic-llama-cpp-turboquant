@@ -449,7 +449,7 @@ void test_off_and_back() {
 // drafting in most windows of the last three requests
 void test_quit_across_requests() {
     const scenario good = dear(), bad = dear_hopeless();
-    const int n_seeds = 8, req = 100, n_bad = 0, n_req = 12;
+    const int n_seeds = 8, req = 100, n_req = 12;
     int ok = 0;
     std::vector<int> resumed;
     for (int seed = 0; seed < n_seeds; ++seed) {
@@ -461,13 +461,13 @@ void test_quit_across_requests() {
         int resume_at = -1, drafted_late = 0, total_late = 0;
         for (int r = 0; r < n_req; ++r) {
             ctl.on_request();
-            const scenario & s = r < n_bad ? bad : good;
+            const scenario & s = good;
             for (int i = 0; i < req; ++i) {
                 const auto plan = ctl.plan(1 << 20, true);
                 int tokens; double ms;
                 ctl.observe(sm.run(s, plan, tokens, ms));
-                if (r >= n_bad && resume_at < 0 && plan.n_verify >= 1) {
-                    resume_at = (r - n_bad) * req + i;
+                if (resume_at < 0 && plan.n_verify >= 1) {
+                    resume_at = r * req + i;
                 }
                 if (r >= n_req - 3) {
                     drafted_late += plan.n_verify >= 1;

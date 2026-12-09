@@ -366,7 +366,13 @@ def test_draft_auto_continued_prompt():
     first = {"prompt": "Once upon a time there was a little girl who", "temperature": 0.0, "top_k": 1,
              "n_predict": 160, "ignore_eos": True}
 
-    def run() -> list:
+    import os
+    import tempfile
+
+    def run(log: bool) -> list:
+        if log:
+            fd, server.log_path = tempfile.mkstemp(suffix=".log")
+            os.close(fd)
         server.start()
         res = server.make_request("POST", "/completion", data=first)
         assert res.status_code == 200
@@ -375,25 +381,39 @@ def test_draft_auto_continued_prompt():
             "n_predict": 60, "ignore_eos": True, "return_tokens": True})
         assert res.status_code == 200
         assert res.body["timings"]["prompt_n"] < 60  # most of the last prompt and answer (~170 tokens) reused
+        if log:
+            _wait_log(server.log_path, "spec auto: windows by draft length:", 2)
         server.stop()
         return res.body["tokens"]
 
     server.model_draft = None
     server.spec_type = None
-    reference = run()
+    reference = run(False)
     create_server()
     server.spec_draft_n_min = None
     server.spec_draft_auto = True
-    assert run() == reference
+    assert run(True) == reference
+    with open(server.log_path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    os.remove(server.log_path)
+    lines = [line for line in text.splitlines() if "spec auto: windows by draft length:" in line]
+    assert len(lines) == 2, lines
+    assert _lag_counts(lines[0])[0] > 0, lines   # the first request ended with the draft model left behind
+    assert _lag_counts(lines[1])[1] > 0, lines   # ... and the second caught up what it reused
+    assert "catch-up failed" not in text
 
 
 def test_draft_auto_parallel_slots():
     # two slots generating at once share their batches: a slot left behind catches up before its rows are fed with
     # the other's (the bounded catch-up); both requests complete
     global server
+    import os
+    import tempfile
     server.n_slots = 2
     server.spec_draft_n_min = None
     server.spec_draft_auto = True
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
     server.start()
     tasks = []
     for prompt in ["I believe the meaning of life is", "Once upon a time there was a little girl who"]:
@@ -403,6 +423,12 @@ def test_draft_auto_parallel_slots():
         for res in parallel_function_calls(tasks):
             assert res.status_code == 200
             assert res.body["tokens_predicted"] == 200
+    _wait_log(server.log_path, "spec auto: windows by draft length:", 4)
+    server.stop()
+    with open(server.log_path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    os.remove(server.log_path)
+    assert "catch-up failed" not in text
 
 
 def test_draft_auto_ctx_shift():
