@@ -45,13 +45,18 @@ callback and recomputes the attention. `build_attn()` (and `qwen35`) tagged the 
 `Kcur-<il>` and the callback got the projection before RoPE under that name. With four tokens at positions 0-3 the
 error is small, just over the bound. Removing only that line made the fork's test pass.
 
-The fix (`cb_tag()`): the tag is a `GGML_OP_VIEW` node over the whole tensor, named `k_cache_in-<il>`, added only when
+The fix (`cb_tag()`): the tag is a `GGML_OP_VIEW` node over the whole tensor, named `k_cache_in-<il>`, made only when
 an eval callback is set, so inference graphs are unchanged (no extra node between a RoPE and its cache write, which a
-backend may fuse). `ggml_view_tensor()` does not work for this: it makes an op-less tensor, which the graph keeps as a
-leaf without a backend (`ggml-alloc.c`: `GGML_ASSERT(buffer_id >= 0)`). `llama-kv-mean-center` writes a byte-identical
-bias file before and after the change (stories15M, 4 x 128 tokens) and now sees exactly one tag per layer (before, the
-`(reshaped)` views of the renamed tensor matched its prefix too). `test-kv-mean-center` checks that every layer's
-post-RoPE K still carries `Kcur-<il>` with the tag present (before the fix: 2 of 4).
+backend may fuse). The cache writes read the view in place of the tensor: a view that is a graph output keeps its
+source allocated to the end of the graph (`ggml-alloc.c` frees a view's source after the view's own consumers), which
+in the first version of this fix cost one K tensor per layer in every run with an eval callback (imatrix, eval-callback
+and the like; found by the review). With the view consumed, `llama-kv-mean-center` reserves the same compute buffer as
+`main` (16.40 MiB on stories15M). `ggml_view_tensor()` does not work for the tag: it makes an op-less tensor, which the
+graph keeps as a leaf without a backend (`ggml-alloc.c`: `GGML_ASSERT(buffer_id >= 0)`). `llama-kv-mean-center` writes
+a byte-identical bias file before and after the change (stories15M, 4 x 128 tokens); it parses the exact name
+`k_cache_in-<il>`, so it saw one tag per layer before and after. `test-kv-mean-center` now matches names exactly as
+the tool does and checks that every layer's post-RoPE K still carries `Kcur-<il>` with the tag present (`main`'s
+library: 0 of 2 with an F16 cache).
 
 ## CI
 
@@ -93,6 +98,23 @@ the open part.
 A practical note for vision with Gemma 4: on these requests the turbo4/turbo2 cache took the target from margins of
 7.6 nats to 0.09 after an image (text-only counting kept 3.6). A higher-precision V cache is the first thing to try
 when a Gemma 4 vision answer looks off.
+
+## Review
+
+An independent review (Claude Sonnet 5.5, read-only,
+[`reviews/2026-12-defect-sweep--claude-sonnet-5.5.md`](reviews/2026-12-defect-sweep--claude-sonnet-5.5.md), committed
+unedited) of `332742de2..7567eb262` approved with two should-fix items and no must-fix. Outcomes:
+
+| Item | Outcome |
+|---|---|
+| 1 the docs said the tool saw duplicate tags before | Corrected: the tool parses the exact name and always saw one per layer; only the test's prefix probe saw the `(reshaped)` views. The probe now matches names exactly, as the tool does |
+| 2 the terminal tag view keeps each layer's K allocated to the end of the graph whenever an eval callback is set | Fixed: `cb_tag()` returns the view and the cache writes read it, so it is not a graph output; `llama-kv-mean-center` reserves the same compute buffer as `main` and writes the same bias file |
+| 3 the CPU-test step took 15 min on the first run (4.5-6.5 before) | Partly a cold compiler cache for the new object set; the next runs' step time is in the round's report. Accepted: it is the price of running the 16 tests that ran nowhere |
+| 4 duplicated ccache version and sha256; no download timeout | `--max-time 300`; the comment says to update both with the action's pin |
+| 5, 6, 10 the ccache step's security, `install: detect`, the other doc statements | Checked correct by the review; nothing to do |
+| 7 a shared CPU build is no longer tested | The workflow comment says what rests on the shared CUDA build (the DLLs' exports for the packaged tools); the 88 shared tests run in the static build |
+| 8 "18 tests" in a commit subject | Explained above; published history is not rewritten |
+| 9 the new probe is loosely coupled | Exact name matching, and the tag count is checked against the model's layer count |
 
 ## Tests (this branch)
 
