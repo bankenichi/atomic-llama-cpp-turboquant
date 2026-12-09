@@ -323,7 +323,11 @@ jobs:
       - name: CPU tests (ctest of a CPU-only build, no GPU on the runner)
         # after the upload, so a failing test still leaves the binaries of the run. The CUDA build's executables
         # import nvcuda.dll, which only the NVIDIA driver installs, so on this runner they do not start at all
-        # (0xc0000135): the tests run from a CPU-only build of the same tree with the same options.
+        # (0xc0000135): the tests run from a CPU-only build of the same tree with the same options, except that
+        # it is static. A Windows shared build leaves out every test that calls functions llama.dll does not
+        # export (test-chat, test-fp8, test-sampling, test-kv-cache, the grammar and tokenizer tests and more,
+        # see tests/CMakeLists.txt); the static build has all of them and every test of the shared build. A
+        # shared CPU build ran here before, so those tests ran nowhere and broke unnoticed.
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
@@ -338,6 +342,7 @@ jobs:
           cmake -S . -B build-cpu -G "Ninja Multi-Config" ^
             "-DCMAKE_MAKE_PROGRAM=%NINJA%" ^
             "-DPython3_EXECUTABLE=%PYEXE%" ^
+            -DBUILD_SHARED_LIBS=OFF ^
             -DGGML_CUDA=OFF ^
             -DGGML_NATIVE=OFF ^
             -DLLAMA_CURL=OFF ^

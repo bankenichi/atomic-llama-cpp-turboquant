@@ -85,7 +85,10 @@ CUDA can fail against bleeding-edge MSVC. Use Visual Studio 2022 v143. CI is the
 workflow `.github/workflows/windows-cuda.yml` on a Windows 2022 runner: CUDA 12.8 with
 Pascal `sm_61` and Blackwell `sm_120` code generation. It publishes nothing; each run
 uploads a workflow artifact (kept 14 days) with the main tools, the CUDA runtime and cuBLAS
-DLLs and the MSVC runtime DLLs, and runs the CPU test subset of `ctest`.
+DLLs and the MSVC runtime DLLs, and runs the CPU test subset of `ctest` from a static
+CPU-only build (`-DBUILD_SHARED_LIBS=OFF`): a Windows shared build leaves out the tests that
+call functions `llama.dll` does not export (test-chat, test-fp8, test-sampling, the grammar
+and tokenizer tests and others), so run a static build when you need all of them locally.
 
 ```powershell
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120a
