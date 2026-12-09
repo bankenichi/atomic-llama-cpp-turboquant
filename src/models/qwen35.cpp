@@ -847,7 +847,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         }
         ggml_build_forward_expand(gf, Vcur);
         ggml_build_forward_expand(gf, Kcur);
-        cb_tag(Kcur, "k_cache_in", il);
+        Kcur = cb_tag(Kcur, "k_cache_in", il);
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
         return;
@@ -1242,7 +1242,7 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         ggml_build_forward_expand(gf, Qcur);
         ggml_build_forward_expand(gf, Vcur);
         ggml_build_forward_expand(gf, Kcur);
-        cb_tag(Kcur, "k_cache_in", il);
+        Kcur = cb_tag(Kcur, "k_cache_in", il);
         ggml_build_forward_expand(gf, kvc->cpy_k(ctx0, Kcur, k_idxs, il));
         ggml_build_forward_expand(gf, kvc->cpy_v(ctx0, Vcur, v_idxs, il));
 

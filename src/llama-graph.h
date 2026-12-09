@@ -1305,10 +1305,11 @@ struct llm_graph_context {
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
 
-    // names a no-op view of cur "<name>-<il>" for an eval callback (cparams.cb_eval), so a tool can find a tensor by an
-    // extra name while cur keeps the one the model gave it (cb() renames: tagging cur itself took "Kcur-<il>" away from
-    // the post-RoPE K). Adds nothing to the graph when no eval callback is set.
-    void cb_tag(ggml_tensor * cur, const char * name, int il) const;
+    // with an eval callback (cparams.cb_eval): a no-op view of cur named "<name>-<il>", so a tool can find the tensor by
+    // an extra name while cur keeps the one the model gave it (cb() renames: tagging cur itself took "Kcur-<il>" away
+    // from the post-RoPE K). Use the result in place of cur, so the view has a consumer: a view that is a graph output
+    // keeps its source allocated to the end of the graph. Without an eval callback: cur itself, the graph unchanged.
+    ggml_tensor * cb_tag(ggml_tensor * cur, const char * name, int il) const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {

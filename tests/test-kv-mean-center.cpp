@@ -406,15 +406,29 @@ struct k_rot_probe {
     int n_kcur_rope = 0; // tensors named "Kcur-<il>" that are the model's post-RoPE K
 };
 
+// "<prefix><digits>" exactly, as tools/kv-mean-center parses its tag (views of a tagged tensor carry a suffix)
+static bool name_is_layer_tag(const char * name, const char * prefix) {
+    const size_t n = strlen(prefix);
+    if (strncmp(name, prefix, n) != 0 || name[n] == '\0') {
+        return false;
+    }
+    for (const char * c = name + n; *c; ++c) {
+        if (*c < '0' || *c > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool k_rot_probe_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * probe = (k_rot_probe *) user_data;
-    if (strncmp(t->name, "Kcur-", 5) == 0) {
+    if (name_is_layer_tag(t->name, "Kcur-")) {
         if (!ask && t->op == GGML_OP_ROPE) {
             probe->n_kcur_rope++;
         }
         return true;
     }
-    if (strncmp(t->name, "k_cache_in-", 11) != 0) {
+    if (!name_is_layer_tag(t->name, "k_cache_in-")) {
         return false;
     }
     if (!ask) {
@@ -449,6 +463,7 @@ static void test_k_rot_detection_model() {
         // used to rename it, so an eval callback asking for "Kcur-<il>" got the projection before RoPE: test-fp8-kv)
         LOG_INF("%s: post-RoPE Kcur seen %d of %d layers\n", __func__, probe.n_kcur_rope, probe.n_seen);
         TEST_ASSERT(probe.n_kcur_rope == probe.n_seen);
+        TEST_ASSERT(probe.n_seen == llama_model_n_layer(model.get())); // one tag per layer (one ubatch)
     }
 
     LOG_INF("%s: OK\n", __func__);
