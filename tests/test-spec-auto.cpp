@@ -328,14 +328,16 @@ void test_regime(const scenario & a, const scenario & b, int n_min, int n_max, c
 // (round 3: clear evidence only): the shift test sees the fall after ~10 samples of the first position (one per window
 // at width >= 1, up to ~20 for an unlucky run), its restart keeps at most 4 of them, width 0 then needs ZERO_MIN = 16
 // samples in the request and two standard errors, and the next decision comes within a block: ~10 + 12 + 4, i.e. a
-// median under ~30 and a tail to ~20 + 12 + 4 + the test's margin. Measured: median 27 / 31, max 45 / 49 (host-bound /
-// flat). Resuming rests on the shadow drafts at width 0 (a quarter of the windows): ~8-10 samples for the shift test,
-// i.e. ~40 windows, more when the first samples after the recovery are unlucky (the slowest seed: 7 accepted of its
-// first 12 against 0.76; no stale estimate involved). Measured: median 62 / 48, max 115 / 106
+// median under ~30 and a tail to ~20 + 12 + 4 + the test's margin. Measured: median 27 / 30, max 41 / 37 (host-bound /
+// flat). Resuming rests on the shadow drafts at width 0 (as many as 3 % of the time allows, at most 40 % of the
+// windows: 40 % with host-bound costs, ~30 % on flat ones, where a draft step is a larger share of a window): the shift
+// test needs ~8-10 samples, i.e. ~25-35 windows, more when the first samples after the recovery are unlucky (a slow
+// seed of round 3: 7 accepted of its first 12 against 0.76; no stale estimate involved). Measured: median 30 / 49, max
+// 69 / 128; the limits leave a margin over the flat case's ~30 % sampling
 static const int OFF_MED  = 36;
 static const int OFF_MAX  = 64;
 static const int BACK_MED = 72;
-static const int BACK_MAX = 128;
+static const int BACK_MAX = 160;
 
 // low acceptance on flat costs: drafting does not pay (best n = 0)
 scenario flat_hopeless() {
@@ -508,6 +510,36 @@ void test_lucky_start() {
     }
     printf("%-34s lucky first requests of 12-80 windows: %d next requests start at a poorly measured width, %d at "
            "a width changed to in the last 4 windows\n", "a lucky first request", bad, at_new);
+}
+
+// the device's costs drift (a longer context, clocks, other load): every verify time rises by 20 % over 6000 windows.
+// Widths not measured lately must not be priced at their old level (they would look cheaper than the current one and
+// draw moves that are then undone): the choice must still follow the best width, without extra churn
+void test_drift() {
+    for (const scenario & base : { host_bound(), flat() }) {
+        std::vector<scenario> steps;
+        for (int k = 0; k <= 10; ++k) {
+            scenario s = base;
+            const double f = 1.0 + 0.02 * k;
+            const auto v = base.verify;
+            s.verify = [v, f](int w) { return v(w) * f; };
+            steps.push_back(s);
+        }
+        common_spec_auto ctl(params_for(0, 6, 777));
+        common_spec_auto ref(params_for(0, 6, 777));
+        sim sm(78), sr(78);
+        const auto st = drive(ctl, sm, 6000, 1000, 6, true, [&](int i) -> const scenario & { return steps[i / 600]; });
+        const auto st0 = drive(ref, sr, 6000, 1000, 6, true, [&](int) -> const scenario & { return base; });
+        // the exact rates of the drifting scenario at its middle (the best width does not move with a common scale)
+        const double cr = choice_ratio(steps[5], st, 0, 6);
+        printf("%-34s %s: exact-rate ratio %.4f (limit 0.98), %lld switches (without drift %lld), %lld regime changes\n",
+               "costs drifting up 20 %", base.name, cr, (long long) ctl.n_switches(), (long long) ref.n_switches(),
+               (long long) ctl.n_regime_changes());
+        CHECK(cr >= 0.98, "drift (%s): %.4f of the best", base.name, cr);
+        CHECK(ctl.n_switches() <= ref.n_switches() * 3 / 2 + 10, "drift (%s): %lld switches against %lld without",
+              base.name, (long long) ctl.n_switches(), (long long) ref.n_switches());
+        (void) st0;
+    }
 }
 
 // what a server can feed the controller besides clean samples
@@ -1125,9 +1157,9 @@ static void replay_regime(const char * label, const request_profile * pa, const 
           best_fixed);
 }
 
-// switches per 1000 windows on long stationary requests: measured 19-21 (incumbent and student; 42 on the requests of
-// ordinary length, where every request start may change the width); the limit leaves a margin of ~50 %
-static const double LONG_MAX_SW = 30.0;
+// switches per 1000 windows on long stationary requests: measured 7.8 / 9.5 (incumbent / student; round 3 after its
+// review: a probe keeps its width only on the move's test), was 19-21; the limit leaves ~50 %
+static const double LONG_MAX_SW = 15.0;
 
 static void test_replay() {
     // the gate: the measured setups with the costs as the GPU delivers them to the controller (noise, outliers, the
@@ -1191,7 +1223,9 @@ int main() {
     // a near tie (2 %) in one long stationary stream: 0.95 of the windows at 4 measured with the request memory of 48
     // samples (0.65 with 24: its noise flipped the tie)
     test_converges(f4, 0, 6, true,  0.985, 0.85, "flat, 4 better by 2 %");
-    test_converges(fp, 0, 6, true,  0.98, 0.70, "flat + p-min stops");
+    // widths 3, 4 and 5 lie within 1.1 % (155.2 / 155.5 / 153.8 tok/s): which of them is chosen is a near tie, and
+    // width 5 falls just outside the 1 % band; the exact-rate ratio binds (99.4 % measured in round 3)
+    test_converges(fp, 0, 6, true,  0.98, 0.55, "flat + p-min stops");
     test_converges(fh, 0, 6, true,  0.98, 0.50, "flat + frequent p-min stops");
     test_converges(hp, 0, 6, true,  0.98, 0.85, "low acceptance (best: no draft)");
     test_converges(bd, 0, 6, true,  0.98, 0.80, "block drafter (best: the cap)");
@@ -1208,6 +1242,7 @@ int main() {
     test_rebuild_outlier();
     test_lucky_start();
     test_server_conditions();
+    test_drift();
     test_limits();
     test_determinism();
     test_estimates();

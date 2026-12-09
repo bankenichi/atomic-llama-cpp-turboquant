@@ -12,6 +12,15 @@
 // and chooses the length n that maximizes E(n) / T(n), the expected tokens per window over its expected time:
 //   E(n) = 1 + sum_{k<=n} r[k]
 //   T(n) = sum_j P(the drafter produces j tokens) * (draft time of its steps + verify time of width j + 1)
+//          + P(two successive windows differ in width) * switch penalty   (a drafter that stops early)
+//
+// Times as a GPU delivers them are noisy, have outliers, and the windows right after a change of the verify width are
+// slower (graph rebuild, warm-up). So a window's time is a sample only once settled (the first 3 windows after any
+// change measure the switch penalty instead), each width keeps a robust running value (median start, clipped steps, a
+// run of 5 far samples restarts it), and the widths are pooled: monotone lines (verify = a + b w over widths >= 2,
+// draft = c0 + c1 s) are the prior, each width shrunk toward its own samples by their weight (which fades for a width
+// not measured lately). A rarely used width is judged on the line, a busy one on its own windows (a device's times
+// need not grow with the width).
 //
 // Acceptance depends on the text, times on the hardware. So each acceptance estimate blends three parts: a
 // conservative prior (two windows' worth), the slot's long-run estimate (all its requests; worth at most 4 windows),
@@ -22,22 +31,21 @@
 // are kept for the slot.
 //
 // Width changes:
-//   - a request starts at the best width the slot has measured well (every position up to it seen 8 times or more in
-//     the slot, its time 3 times or more; a cold slot at width 1): the first window of a request rebuilds the verify
-//     graph anyway (the prompt's last ubatch had another shape), so this costs nothing;
-//   - within a request, every block of 4 windows, the width may drop to any shorter length, or grow by one, when the
-//     move's predicted rate over the next block beats staying by min_gain after paying the graph rebuild that a width
-//     change costs (measured: a window at another verify shape than the one before, against that width's usual time;
-//     robust start, outliers left out);
-//   - an unmeasured neighbour is measured by a probe block before any move (a longer one only while fewer than two
-//     widths are measured); after a decision, a neighbour of the chosen width whose time is stale or was never
-//     measured (the longer one after a move up: the frontier) is probed, and now and then one at random;
+//   - a request starts at the best width on the slot's long-run estimates among the widths measured well (every
+//     position up to it seen 8 times or more, its time measured or predicted from two measured widths; a cold slot at
+//     width 1): the first window of a request rebuilds the verify graph anyway, so this costs nothing;
+//   - within a request, every block of 4 windows (2 in the cold phase: the first request, and after a cost regime
+//     change), the width may drop to any shorter length or grow by one when the predicted gain beats z standard
+//     errors of that gain (cost and acceptance estimates), the switch penalty spread over 48 windows and min_gain;
+//     width 0 only on clear evidence (16 samples of the first position in the request, two standard errors);
+//   - probes run past the settling windows (3 + 5); a probed width stays if it passes a move's test; widths whose
+//     point estimate wins but whose time rests on the line are probed, and near neighbours not measured lately;
 //   - without usable times (the slot shares every batch), no probes: moves only among widths whose times are known.
 //
 // Shadow drafts: now and then the drafter is asked for one token more than is verified; when every verified token is
 // accepted, the target's next token shows whether the extra one would have been (exact for greedy and sample-and-match
 // verification; not used with rejection sampling). One draft step buys a sample of the next position's acceptance,
-// which a move up needs. At width 0 they are more frequent (a quarter of the windows, at most 5 % of the time): they
+// which a move up needs. At width 0 they are more frequent (up to 3 % of the time, at most 40 % of the windows): they
 // are how drafting comes back.
 //
 // The controller holds no model or context: the caller reports each window (common_spec_auto_window), so it can be
@@ -125,6 +133,7 @@ private:
         bool    add(double y, int64_t now); // true: the key restarted on a run of far samples (a cost change)
         void    reset() { n = 0; far_n = 0; at = std::numeric_limits<int64_t>::min() / 2; }
         double  n_eff() const;      // samples' worth of its location (at most the moving average's memory)
+        double  weight(int64_t now) const; // n_eff, fading with the time since its last sample (see AGE_MEM)
     };
 
     // a monotone line through the keys' locations, weighted by their samples: value = ym + b (x - xm), b >= 0. With
@@ -138,6 +147,8 @@ private:
         double  eval(double x) const;
         double  se_at(double x) const;                // s.e. of eval(x)
         double  se_diff(double x1, double x2) const;  // s.e. of eval(x1) - eval(x2)
+        double  var_level() const;                    // variance of the level at xm
+        double  var_slope() const;                    // variance of the slope (with one key: its prior's)
     };
 
     struct ema {                    // a moving average that averages its first samples exactly
@@ -165,7 +176,8 @@ private:
     // errors of that gain plus the switch penalty spread over a request; known_only: only to widths with timed windows
     // explore (if given): a width whose point estimate wins but whose test fails for want of its own samples, or -1
     int32_t best_move(bool known_only, int32_t * explore = nullptr) const;
-    double gain_se(int32_t m) const;  // s.e. of rate(m) / rate(width) - 1 (acceptance and cost estimates)
+    double gain_se(int32_t m) const { return gain_se(m, n_cur); }
+    double gain_se(int32_t m, int32_t n) const; // s.e. of log rate(m) - log rate(n) (acceptance and cost estimates)
     double rate_up() const;           // rate(width + 1), its last position's acceptance judged optimistically
     int32_t block_len(int32_t n) const;               // windows of a block at n (longer where switches are dear)
     int32_t best_measured() const;    // the best width whose time and acceptance the slot has measured well (or -1)
@@ -187,7 +199,8 @@ private:
     void   add_penalty(double x, double t_ref); // a switch's extra time over its settling windows
     void   reset_shift();
     void   regime_change(const char * why);
-    void   set_width(int32_t n, int32_t len);
+    void   set_width(int32_t n, int32_t len, bool move = true); // move: a decision (not a probe or its return)
+    double own_weight(const rkey & k) const;        // a key's own share against the line (see K_SHRINK)
 
     common_spec_auto_params params;
 
@@ -228,9 +241,8 @@ private:
 
     int32_t req_windows = 0;       // windows of this request so far
     int32_t n_requests  = 0;       // requests the slot has finished
-    // the last move within this request: going straight back pays its penalty again (see best_move)
+    // the width the last move within this request left: going straight back pays its penalty again (see best_move)
     int32_t last_from   = -1;
-    int32_t last_at     = 0;
     double  amort(int32_t n) const;  // a switch to n: its penalty spread over AMORT windows, as a share of their time
     bool    is_cold() const;         // the slot's first request, or just after a cost regime change: learn quickly
 
