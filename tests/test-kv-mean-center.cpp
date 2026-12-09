@@ -403,14 +403,21 @@ static void test_k_rot_detection_graph() {
 struct k_rot_probe {
     int n_seen    = 0;
     int n_rotated = 0;
+    int n_kcur_rope = 0; // tensors named "Kcur-<il>" that are the model's post-RoPE K
 };
 
 static bool k_rot_probe_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * probe = (k_rot_probe *) user_data;
+    if (strncmp(t->name, "Kcur-", 5) == 0) {
+        if (!ask && t->op == GGML_OP_ROPE) {
+            probe->n_kcur_rope++;
+        }
+        return true;
+    }
     if (strncmp(t->name, "k_cache_in-", 11) != 0) {
         return false;
     }
     if (!ask) {
-        auto * probe = (k_rot_probe *) user_data;
         probe->n_seen++;
         probe->n_rotated += common_kv_mean_center_k_rotated(t) ? 1 : 0;
     }
@@ -438,6 +445,10 @@ static void test_k_rot_detection_model() {
 
         TEST_ASSERT(probe.n_seen > 0);
         TEST_ASSERT(probe.n_rotated == (active ? probe.n_seen : 0));
+        // the calibration tag is a separate name: the model's post-RoPE K is still "Kcur-<il>" in every layer (the tag
+        // used to rename it, so an eval callback asking for "Kcur-<il>" got the projection before RoPE: test-fp8-kv)
+        LOG_INF("%s: post-RoPE Kcur seen %d of %d layers\n", __func__, probe.n_kcur_rope, probe.n_seen);
+        TEST_ASSERT(probe.n_kcur_rope == probe.n_seen);
     }
 
     LOG_INF("%s: OK\n", __func__);

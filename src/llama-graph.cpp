@@ -1933,6 +1933,20 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     }
 }
 
+void llm_graph_context::cb_tag(ggml_tensor * cur, const char * name, int il) const {
+    // only an eval callback can look a tensor up by name during evaluation; without one the graph stays as it is
+    // (an extra node between a RoPE and its cache write would also stand between the ops a backend fuses)
+    if (cparams.cb_eval == nullptr) {
+        return;
+    }
+    // a GGML_OP_VIEW node over all of cur (ggml_view_tensor would make an op-less tensor, which the graph keeps as a
+    // leaf without a backend)
+    ggml_tensor * tag = ggml_view_4d(ctx0, cur, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3],
+            cur->nb[1], cur->nb[2], cur->nb[3], 0);
+    cb(tag, name, il);
+    ggml_build_forward_expand(gf, tag);
+}
+
 
 
 ggml_tensor * llm_graph_context::build_cvec(
@@ -3829,10 +3843,10 @@ ggml_tensor * llm_graph_context::build_attn(
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
-            // hook point for KV cache calibration tooling (e.g. tools/kv-mean-center): this is
+            // hook point for KV cache calibration tooling (e.g. tools/kv-mean-center): a view of
             // exactly the K tensor that cpy_k() writes into the cache, after any RoPE/rotation
-            // the architecture applies upstream
-            cb(k_cur, "k_cache_in", il);
+            // the architecture applies upstream (k_cur keeps its own name, e.g. "Kcur-<il>")
+            cb_tag(k_cur, "k_cache_in", il);
 
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
