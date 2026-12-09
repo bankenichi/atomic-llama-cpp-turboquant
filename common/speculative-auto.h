@@ -15,21 +15,30 @@
 //
 // Acceptance depends on the text, times on the hardware. So each acceptance estimate blends three parts: a
 // conservative prior (two windows' worth), the slot's long-run estimate (all its requests; worth at most 4 windows),
-// and the current request's own estimate (the mean of its first windows, then a fast moving average; worth up to 24
-// windows). A request starts from the slot's history and is soon judged on its own text. Times are kept for the slot.
+// and the current request's own estimate (the mean of its first 48 samples, then a moving average over ~48; worth up
+// to 48 windows). A request starts from the slot's history and is soon judged on its own text. A jump of the
+// first position's acceptance within a request (a CUSUM test against the request's estimate, either way) restarts the
+// request's estimates and brings the next decision forward; slower drifts are followed by the moving average. Times
+// are kept for the slot.
 //
 // Width changes:
-//   - a request starts at the best width the slot has measured (a cold slot at width 1): the first window of a request
-//     rebuilds the verify graph anyway (the prompt's last ubatch had another shape), so this costs nothing;
+//   - a request starts at the best width the slot has measured well (every position up to it seen 8 times or more in
+//     the slot, its time 3 times or more; a cold slot at width 1): the first window of a request rebuilds the verify
+//     graph anyway (the prompt's last ubatch had another shape), so this costs nothing;
 //   - within a request, every block of 4 windows, the width may drop to any shorter length, or grow by one, when the
 //     move's predicted rate over the next block beats staying by min_gain after paying the graph rebuild that a width
-//     change costs (measured: the first window after a change against that width's usual time);
-//   - a cold or unmeasured neighbour is measured by a probe block; stale neighbours too, and now and then at random.
+//     change costs (measured: a window at another verify shape than the one before, against that width's usual time;
+//     robust start, outliers left out);
+//   - an unmeasured neighbour is measured by a probe block before any move (a longer one only while fewer than two
+//     widths are measured); after a decision, a neighbour of the chosen width whose time is stale or was never
+//     measured (the longer one after a move up: the frontier) is probed, and now and then one at random;
+//   - without usable times (the slot shares every batch), no probes: moves only among widths whose times are known.
 //
 // Shadow drafts: now and then the drafter is asked for one token more than is verified; when every verified token is
 // accepted, the target's next token shows whether the extra one would have been (exact for greedy and sample-and-match
 // verification; not used with rejection sampling). One draft step buys a sample of the next position's acceptance,
-// which a move up needs. At width 0 they are more frequent: they are how drafting comes back.
+// which a move up needs. At width 0 they are more frequent (a quarter of the windows, at most 5 % of the time): they
+// are how drafting comes back.
 //
 // The controller holds no model or context: the caller reports each window (common_spec_auto_window), so it can be
 // tested on synthetic traces and on replays of measured runs (tests/test-spec-auto.cpp).
@@ -92,7 +101,7 @@ struct common_spec_auto {
     double  expected_tokens(int32_t n) const; // E(n)
     double  expected_ms(int32_t n) const;     // T(n)
     double  epsilon() const;                  // current random probe probability per decision
-    double  rebuild_ms() const { return rebuild; } // measured cost of a width change (graph rebuild)
+    double  rebuild_ms() const;               // measured cost of a width change (graph rebuild)
     int64_t n_windows() const { return windows; }
     int64_t n_switches() const { return switches; }
     int64_t n_regime_changes() const { return regimes; }
@@ -127,22 +136,32 @@ private:
         double  req_v  = 0.0;       // this request's estimate
         int32_t req_n  = 0;
         double  fast   = 0.0;       // a fast moving average of this request's samples (shift detection)
-        void    add(double x);
+        int64_t last   = std::numeric_limits<int64_t>::min() / 2; // the window of the last sample
+        void    add(double x, int64_t now);
         void    new_request() { req_v = 0.0; req_n = 0; fast = 0.0; }
-        void    restart();          // the text changed within the request: its estimate restarts from the fast one
+        void    restart(int64_t now); // the text changed within the request (see observe)
         double  evidence() const;   // windows' worth of slot and request samples
         double  value(double prior) const;
     };
 
     void   decide();
+    int32_t best_move(bool known_only) const; // the best shorter or one longer width over the next block (or n_cur)
     double rate_up() const;           // rate(width + 1), its last position's acceptance judged optimistically
     double rate_over_block(int32_t n, bool up) const; // tokens per ms over the next block after a move to n
     int32_t block_len(int32_t n) const;               // windows of a block at n (longer where rebuilds are dear)
-    int32_t best_measured() const;    // the best width whose time and acceptance the slot has measured
-    double prob_r(int32_t k) const;   // r[k], extrapolated past the observed positions
+    int32_t best_measured() const;    // the best width whose time and acceptance the slot has measured well (or -1)
+    // r[k] and d[k] for k = 0 .. n_max + 1 (r[0] = d[0] = 1), from the blended estimates or, slot_only, from the
+    // slot's history alone; one pass over the positions
+    void   fill_probs(bool slot_only, std::vector<double> & pr, std::vector<double> & pd) const;
+    void   ensure_probs() const;      // pr_cur / pd_cur up to date
+    double tokens_of(int32_t n, const std::vector<double> & pr) const; // E(n)
+    double ms_of(int32_t n, const std::vector<double> & pd) const;     // T(n)
+    double prob_r(int32_t k) const;   // r[k]
     double prob_d(int32_t k) const;   // d[k]
     double verify_ms(int32_t w) const;
     double draft_ms(int32_t s) const;
+    void   add_rebuild(double x, double t_ref); // a rebuild sample: window time over the width's usual time t_ref
+    void   reset_shift();
     void   regime_change(const char * why);
     void   set_width(int32_t n, int32_t len);
 
@@ -167,11 +186,21 @@ private:
     int64_t decisions_since_regime = 0;
     const char * last_regime = "none";
 
-    double  rebuild   = 0.0;   // measured cost of a width change, ms
+    double  rebuild   = 0.0;   // measured cost of a width change, ms (a signed mean; clamped at 0 where used)
     int32_t rebuild_n = 0;
+    double  rebuild_first[3] = { 0.0, 0.0, 0.0 }; // the first samples (a robust start)
+    int32_t rebuild_run = 0;   // consecutive rebuild samples far from the estimate
     int32_t prev_key  = -1;    // the previous window's verify width (a different one rebuilds the graph)
+    bool    shape_lost = false;// the previous window ran in a shared batch: this one rebuilds the graph
+    // the shift tests on the first position (CUSUM down and up): sums, and the samples since each last stood at 0
+    double  cus_dn = 0.0, cus_up = 0.0;
+    int32_t cus_dn_n = 0, cus_up_n = 0;
+    double  cus_dn_sum = 0.0, cus_up_sum = 0.0;
 
-    mutable bool slot_view = false; // prob_r/prob_d on the slot's estimates alone (best_measured)
+    // the blended r[k] and d[k] (see fill_probs), recomputed after the estimates change
+    mutable std::vector<double> pr_cur;
+    mutable std::vector<double> pd_cur;
+    mutable bool probs_ok = false;
 
     // regime detection: the current width's time against its value once settled (ref_v at verify width ref_key)
     int32_t ref_key   = -1;
