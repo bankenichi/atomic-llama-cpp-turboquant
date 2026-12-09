@@ -1,6 +1,7 @@
 # Live draft length and reading a streamed table ahead (2026-12)
 
-Written by an AI agent (Claude Opus 5.5) on `feat/spec-auto-stream-prefetch` from `main` `611506042`. Two speed
+Written by an AI agent (Claude Opus 5.5) on `feat/spec-auto-stream-prefetch` from `main` `611506042`; the controller
+was reworked after its first GPU measurement on `feat/spec-auto-v2` from `b86568ef5` (section 1, "Round 2"). Two speed
 features: the server picks the draft length of every verify window from measurements (`--spec-draft-auto`), and a
 streamed n-gram table (`--lazy-mode stream`) reads a prompt's next ubatch's rows while the current ubatch computes.
 
@@ -38,26 +39,40 @@ and picks the length n that maximizes E(n)/T(n): E(n) = 1 + sum of r[k] for k <=
 the steps that run plus the expected verify time, over the distribution of the drafted length that d[] gives (a draft
 that stops early ran one step more than it produced).
 
-- **Moves.** Every block of 8 windows the controller may move by one, towards the better neighbour, when that
-  neighbour's predicted rate beats the current one by 1 %. The width changes only at block edges, so the verify graph
-  is rebuilt once per change (llama keeps the last graph; the CUDA backend keeps one CUDA graph per shape), and the
-  first window after a change does not count as a time sample.
+- **Acceptance follows the request, times the hardware.** Each acceptance estimate blends a conservative prior (the
+  first position 0.5, each next one 0.6 of the one before; worth 2 windows), the slot's long-run estimate (a slow
+  moving average over all its requests; worth at most 4 windows) and the current request's own (the mean of its first
+  windows, then a moving average over ~24; worth at most 24). A request starts from the slot's history and is judged
+  on its own text after a few windows. Within a request, a jump of the first position's acceptance (a fast average
+  over ~6 windows moving 0.3 away from the request's estimate) restarts the request's estimates from the recent
+  samples, so a text change is followed within a few windows. Times stay the slot's.
+- **Where a request starts.** A cold slot starts at width 1. Every request starts at the best width the slot has
+  measured (judged on the slot's own estimates). That costs nothing: the request's first window rebuilds the verify
+  graph anyway, since the prompt's last ubatch had another shape.
+- **Moves.** Every block of 4 windows the width may drop to any shorter length (all its positions are measured), or
+  grow by one, when the move's rate over the next block, with one graph rebuild paid, beats staying by 1 %. The
+  rebuild cost is measured: a window whose verify width differs from the previous window's (a move, a draft capped
+  by the token budget or stopped early) is a rebuild sample (its time minus that width's usual time), not a time
+  sample. The block then grows until a rebuild costs at most 3 % of it (at most 32 windows), so where rebuilds are
+  dear against a window the width changes less often. llama keeps one graph per context; the CUDA backend keeps one
+  CUDA graph per shape.
 - **Shadow drafts.** Now and then the drafter is asked for one token more than is verified. When every verified token
   is accepted, the target's next token shows whether the extra one would have been: a sample of the next position's
-  acceptance for one draft step, no verify width. Frequent while that position has few samples, 5 % of the windows
-  after that. Exact for greedy and sample-and-match verification (the target's token at that position is the one it
-  samples anyway); off for rejection sampling of a probabilistic draft, for synthetic acceptance, and with n-gram
-  drafters (they adapt their own length to how much of their last draft was accepted, and would read the unverified
-  shadow token as rejected). Because the next position is seen sparsely until the length moves there and densely
-  after, its estimate reads low on average (by about half a standard error in the synthetic tests); the up-move is
-  judged with half a standard error of that estimate added, which at an exact tie leans towards the longer length.
-- **Probes.** A neighbour whose verify time was never measured (or not in the last 256 windows) gets a probe block of
-  4 windows; otherwise a probe happens with a probability that starts at 25 % per decision and decays to 2 % as the
-  estimates settle.
+  acceptance for one draft step, no verify width. Frequent (2 / (2 + evidence)) while that position has little
+  evidence and the next length is within 5 % of the current one (only then can its acceptance change the choice),
+  else 5 % of the windows; never more than 1 % of the window time; at width 0 a quarter of the windows: they are how
+  drafting comes back. Exact for greedy and sample-and-match verification (the target's token at that position is the
+  one it samples anyway); off for rejection sampling of a probabilistic draft, for synthetic acceptance, and with
+  n-gram drafters (they adapt their own length to how much of their last draft was accepted, and would read the
+  unverified shadow token as rejected). Because the next position is seen sparsely until the length moves there and
+  densely after, its estimate reads low on average (by about half a standard error in the synthetic tests); the
+  up-move is judged with half a standard error added, which at an exact tie leans towards the longer length.
+- **Probes.** A shorter neighbour whose verify time was never measured, or a longer one while fewer than two widths
+  are measured, gets a probe block of 4 windows (once two are, the line through them predicts a longer width, and a
+  move there measures it). A neighbour not measured in the last 256 windows is probed again; otherwise a probe happens
+  with a probability that starts at 15 % per decision and decays to 1 %.
 - **Regime changes.** When the current width's time moves by 30 % from its settled value, every other width's time
-  counts as unmeasured again (they are extrapolated, then probed); when the first position's acceptance moves far from
-  its estimate (more than three standard deviations of a fast estimate, at least 0.15), the acceptance estimates count
-  as few samples so new windows dominate. Both raise the probe probability again.
+  counts as unmeasured again (they are extrapolated, then probed), and the probe probability rises again.
 - **Range.** From `--spec-draft-n-min` (0 by default: the controller may stop drafting when it does not pay) to
   min(`--spec-draft-auto-max` (6), `--spec-draft-n-max`). It never drafts more than `--spec-draft-n-max`, so the
   compute buffers and the recurrent state snapshots stay sized as configured; set `--spec-draft-n-max` to the widest
@@ -67,10 +82,10 @@ that stops early ran one step more than it produced).
   other slot, no prompt) and the window needed no checkpoint replay (a target that rolls back by restoring a
   checkpoint and decoding the accepted part again; recurrent targets whose snapshots cover the draft, such as
   Flash-Next, never do); acceptance always counts. A time more than 1.3x away from a settled estimate is left out as
-  an outlier (a window slowed by the server's queue) unless three come in a row (a real change). The estimates live
-  with the slot across requests; the first window of a request is not a time sample (its draft may carry the prompt's
-  catch-up rows). Without a usable time in the last four blocks (the slot shares every batch with other slots or
-  prompts), the length holds: nothing would tell the widths apart, and a probe would measure nothing.
+  an outlier (a window slowed by the server's queue) unless three come in a row (a real change). The first window of
+  a request is not a time sample (its draft may carry the prompt's catch-up rows). Without a usable time for 32
+  windows (the slot shares every batch with other slots or prompts), the length holds: nothing would tell the widths
+  apart, and a probe would measure nothing.
 - **Drafters.** Any: the length reaches the drafter as the per-draft cap that already limits drafts to the context
   room (`common_speculative_draft_params::n_max`). The MTP chained draft, which otherwise runs `n_max` steps and has
   its result truncated, stops at the cap when it is the live length (`n_max_live`); without `--spec-draft-auto` it
@@ -85,21 +100,61 @@ that stops early ran one step more than it produced).
    decode, so greedy texts can differ between runs at near-ties (with any fixed length, 13 of 24 greedy texts of the
    host-RAM model differed from the no-draft run, with every head alike; repeats of one setting matched). Users who
    need bit-stable greedy output across runs keep it off.
-2. It has not yet been measured on a GPU against the best fixed length on both placements above. The plan is to turn
-   it on by default once it comes within about 2 % of the best fixed length on both.
+2. Its first GPU measurement missed the target (round 2 below); the reworked controller has passed the CPU replay
+   of that measurement but has not yet been measured on a GPU. The plan is to turn it on by default once it comes
+   within about 1.5 % of the best fixed length on both placements on the GPU.
+
+### Round 2: the first GPU measurement and the rework
+
+On the host-RAM model above with the 0.5-bit head (24 prompts x 128 tokens, token-weighted decode rate: all tokens
+over all decode time), the first controller reached 28.41 and 27.61 tok/s in two runs against 29.14 for the best
+fixed length (n_max 1): 97.5 % and 94.8 %. Its per-request lines showed two losses:
+
+- **Start.** With no samples, positions past the first were extrapolated from the first windows (all accepted), so a
+  cold slot started at width 2-3 and reached width 1 only after ~180 windows (12-15 s of decoding).
+- **Lag.** Acceptance estimates kept for the slot over all its requests (a ~30-window average, one move per 8
+  windows) followed each request's text late: in some requests width 2 where 1 was best (25.8-26.6 against 29.4
+  tok/s), drafting turned off after a low-acceptance request had passed, and still on in the request where no draft
+  (25.7) beat every draft length (auto 21.5 / 20.6). Per-request adaptation did win some requests: it has value, it
+  was too slow.
+
+Measured there: verify time by width 1-5 ~38.6 / 61.0 / 76.7 / 103.2 / 121 ms, draft call by steps 1-4 ~1.3 / 2.6 /
+3.6 / 9.9 ms. The rework is what this section now describes: per-request acceptance blended with the slot's history,
+a shift detector within a request, a cold start at 1, every request starting at the slot's best measured width, moves
+every 4 windows (longer where a rebuild is dear) with the measured rebuild cost paid, cheaper shadow drafts.
+
+**The replay** (`test-spec-auto`, CPU). 24 held-out prompts back to back on one slot; per-request acceptance fitted
+from fixed-n_max runs of the same prompts (cumulative acceptance per request at n_max 1-5 or 1-6, differenced);
+window costs fitted so that every fixed length's expected rate equals the measured token-weighted rate; a graph
+rebuild charged to every change of verify width; 16 seeds; token-weighted tok/s:
+
+| setup (rebuild) | no draft | n1 | n2 | n3 | n4 | n5 | n6 | per-request oracle | round 1 | **round 2** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| host-RAM model, cap 4 (5 ms) | 26.20 | **29.08** | 27.83 | 24.91 | 21.04 | | | 29.65 | 28.75 (98.9 %) | **28.98 (99.7 %)** |
+| all on the card, cap 6 (1 ms) | 109.55 | 129.30 | 142.90 | 158.34 | **165.50** | 154.67 | 149.83 | 169.45 | 161.09 (97.3 %) | **163.82 (99.0 %)** |
+| host-RAM -> card on one slot, second half (cap 6) | | | | | | | | | 95.9 % | **98.3 %** |
+| card -> host-RAM on one slot, second half (cap 6) | | | | | | | | | 98.1 % | **98.2 %** |
+
+Gate: >= 98.5 % of the best fixed length on both setups (>= 98 % for the second halves): passed. The round-1 column
+is the first controller in the same replay; it is kinder to it than the GPU was (98.9 % here, 97.5 / 94.8 % there), so
+the GPU runs decide. Rebuild-cost sensitivity (not gated, the rebuild is measured on the GPU): host-RAM model 0 / 20
+ms 99.5 / 98.6 %; card 0 / 4 ms 99.0 / 98.2 %. About 1.4-2.2 width changes per request; the controller's measured
+rebuild matched the simulated one (e.g. 4.0 of 4.0 ms).
 
 ### Logs
 
 At the end of a request: `spec auto: windows by draft length: 0:3 1:120 2:5; now 1` (info). Every 10 s of use, and at
-the end of a request, the estimates (`-lv 4`): width, windows, switches, regime changes, probe probability, the
-acceptance and drafted share per position, the verify time per width and the draft time per step count (values in
-parentheses are extrapolated), and the predicted tok/s of every length.
+the end of a request, the estimates (`-lv 4`): width, windows, switches, the measured rebuild cost, regime changes,
+probe probability, the acceptance per position (blended, then the slot's own), the drafted share per position, the
+verify time per width and the draft time per step count (values in parentheses are extrapolated), and the predicted
+tok/s of every length.
 
 ### Cost
 
-The controller costs about 0.07 us per window (plan and observe, decisions included; printed by `test-spec-auto`), and
-the server adds three clock reads per window. Shadow drafts cost one draft step in 5 % of the windows once settled
-(about 0.1-0.4 % of the time on the setups above); the draft context also processes that step (its KV rows past the
+The controller costs about 0.7 us per window (plan and observe, decisions included; printed by `test-spec-auto`;
+each plan weighs the next length for the shadow decision), and the server adds three clock reads per window: under
+0.01 % of a 9-60 ms window. Shadow drafts cost one draft step in 5 % of the windows once settled, more while the
+next length is close (at most 1 % of the time); the draft context also processes that step (its KV rows past the
 verified ones are dropped as for any rejected draft token), and an MTP chained draft runs a chain one step longer,
 whose graph shape differs from the plain window's. Probes cost the rate difference of a neighbouring width for 4
 windows now and then.
@@ -116,7 +171,10 @@ windows now and then.
   holds its length without a switch; shared first and alone later, it settles once times come; with one window in 20
   slowed 2-5x its choices still give >= 98 % and no regime change fires for them; over requests of 60 windows (each
   first window untimed) it keeps its estimates. It respects n_min, n_max and the caller's limit, makes no shadow
-  request when not allowed, and is deterministic for a seed.
+  request when not allowed, and is deterministic for a seed. Round 2 added the replay above (the gate) and a request
+  whose acceptance collapses and recovers: drafting stops 12 windows after the collapse and resumes 12 windows after
+  the recovery. In stationary single streams without request boundaries the request estimate is noisier, so 2 %
+  near-ties are resolved less consistently (the chosen lengths still give >= 98.5 %).
 - Server (`tools/server/tests/unit/test_speculative.py`): with `--spec-draft-auto` (lengths 0 to 6:
   `--spec-draft-auto-max` 6 below n-max 8) the tokens of three prompts, three times each, equal the no-draft run's,
   greedy and seeded sample-and-match; each request logs its windows by length, and more than one length is used;
@@ -124,11 +182,13 @@ windows now and then.
 
 ### Limits
 
-- The verify graph is rebuilt when the width changes (llama keeps one graph per context). Block switching keeps that
-  to a few rebuilds per hundred windows; with `--spec-draft-p-min` the verify width already varied per window before.
+- The verify graph is rebuilt when the width changes (llama keeps one graph per context). The controller measures that
+  cost, charges it to every move and lengthens its blocks where it is dear; with `--spec-draft-p-min` the verify width
+  already varied per window before.
+- Reacting to a text change within a request takes the block length plus a few windows of evidence (12 windows to
+  stop and to resume drafting in the test); a block can grow to 32 windows where a rebuild costs as much as a window.
 - With several slots generating at once, a window's time is shared, so time samples come only from steps where the
-  slot was alone in the batch; a slot that is never alone keeps its starting length (min(2, max)). Acceptance is per
-  slot.
+  slot was alone in the batch; a slot that is never alone keeps its starting length (1). Acceptance is per slot.
 - The greedy-equality server test compares a draft run with a no-draft run on a small model; the verify batch's
   numerics could make such a comparison differ at a near-tie on another machine (as it does on the large model
   above), as for every existing draft-vs-no-draft test.
@@ -205,5 +265,11 @@ committed unedited) approved with should-fix items. Outcomes (fixes in `90ef7bb8
 
 ## Validation on a GPU
 
-Pending: auto against fixed lengths 1-4 on the host-RAM placement and 2-5 on the all-card student, and the cold prompt
-speed of a streamed table with and without reading ahead.
+- **Live draft length, round 1:** on the host-RAM placement 97.5 % and 94.8 % of the best fixed length (section 1,
+  round 2). The reworked controller is pending on both placements.
+- **Reading ahead:** cold prompt speed on the host-RAM placement (fresh servers alternating, 4 distinct 4,096-token
+  prompts each, ubatch 512): 114.4 / 113.1 tok/s reading ahead against 112.2 / 111.8 without, +1.5 %. Time on the
+  compute path in the stream 0.88 s against 2.20 s per 4 x 4,096 tokens; the same 760 MiB read either way (293 MiB on
+  demand + 467 MiB ahead), no row read ahead in vain; hits 67.6 % against 15.9 %. The gain is small because the table
+  reads are only ~1.5 % of a compute-bound prefill at ~113 tok/s on that drive (the estimate of 5-10 % was wrong). It
+  stays on by default: no cost was seen.
