@@ -1220,6 +1220,11 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    if (mode == LLAMA_LAZY_MODE_STREAM && w) {
+        LLAMA_LOG_WARN("%s: tensor %s is not streamed by this architecture, it is handled as with --lazy-mode auto\n",
+                __func__, name.c_str());
+    }
+
     // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
     if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
@@ -1241,6 +1246,31 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     }
 
     return true;
+}
+
+ggml_tensor * llama_model_loader::lazy_read::add_streamed(const ggml_tensor & t_meta, const llama_tensor_weight & w, size_t max_tensors) {
+    if (!ctx_streamed) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*std::max<size_t>(max_tensors, 1),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_streamed.reset(ggml_init(params));
+        if (!ctx_streamed) {
+            throw std::runtime_error("failed to create the context of the streamed tensors");
+        }
+    }
+
+    ggml_tensor * t = ggml_dup_tensor(ctx_streamed.get(), &t_meta);
+    ggml_set_name(t, ggml_get_name(&t_meta));
+
+    streamed.push_back({ t, w.idx, w.offs });
+    stream_ranges[w.idx].emplace_back(w.offs, w.offs + ggml_nbytes(&t_meta));
+
+    LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) streamed: its rows are read from the file on demand\n",
+            __func__, ggml_get_name(t), ggml_nbytes(t)/1024/1024);
+
+    return t;
 }
 
 struct ggml_tensor * llama_model_loader::create_tensor(
@@ -1539,11 +1569,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
-        // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
-    }
-
     ggml_tensor t_meta = *cur;
     if (flags & TENSOR_ALLOW_RESHAPE) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
@@ -1559,6 +1584,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+
+    if ((flags & TENSOR_READ_LAZY) && (flags & TENSOR_READ_STREAM) && !(flags & TENSOR_DUPLICATED) && !files.empty() &&
+            lazy.streams(&t_meta)) {
+        // metadata only: no buffer type, no buffer, no mapping; load_all_data() walks ctx_map, which does not hold it,
+        // so its bytes leave the progress total (as a skipped tensor's do). The model opens the stream and the arch's
+        // graph stages the rows it needs. Decided the same way with and without allocations, so that the memory-fit
+        // pass sees the graphs of the real load.
+        ggml_tensor * tensor = lazy.add_streamed(t_meta, require_weight(tn.str().c_str()), n_tensors);
+        size_data -= ggml_nbytes(&t_meta);
+        n_created++;
+        return tensor;
+    }
+
+    if (flags & TENSOR_READ_LAZY) {
+        // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
+        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+    }
 
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {

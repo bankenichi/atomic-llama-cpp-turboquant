@@ -2761,14 +2761,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"
         "- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)\n"
         "- auto: on, but only for tensors larger than 4 GiB\n"
-        "- off: always keep them resident",
+        "- off: always keep them resident\n"
+        "- stream: read their rows with explicit (unbuffered) file reads through a bounded row cache, never mapping\n"
+        "  them, where the architecture supports it (qwen4exp's n-gram table; other tensors as with auto); the other\n"
+        "  weights are then loaded into memory unless --load-mode is given (see --lazy-cache-mib, --lazy-stats)",
         [](common_params & params, const std::string & value) {
-            /**/ if (value == "on")   { params.lazy_mode = LLAMA_LAZY_MODE_ON;   }
-            else if (value == "auto") { params.lazy_mode = LLAMA_LAZY_MODE_AUTO; }
-            else if (value == "off")  { params.lazy_mode = LLAMA_LAZY_MODE_OFF;  }
+            /**/ if (value == "on")     { params.lazy_mode = LLAMA_LAZY_MODE_ON;     }
+            else if (value == "auto")   { params.lazy_mode = LLAMA_LAZY_MODE_AUTO;   }
+            else if (value == "off")    { params.lazy_mode = LLAMA_LAZY_MODE_OFF;    }
+            else if (value == "stream") { params.lazy_mode = LLAMA_LAZY_MODE_STREAM; }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
+    add_opt(common_arg(
+        {"--lazy-cache-mib"}, "N",
+        string_format("with --lazy-mode stream: MiB of the row cache of each streamed tensor, 0 for none (default: %d)",
+            params.lazy_cache_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.lazy_cache_mib = value;
+        }
+    ).set_env("LLAMA_ARG_LAZY_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--lazy-stats"}, "N",
+        string_format("with --lazy-mode stream: log the row cache's hit rate and the read volume and time every N\n"
+            "seconds, 0 for a summary when the model is freed (default: %d)", params.lazy_stats),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.lazy_stats = value;
+        }
+    ).set_env("LLAMA_ARG_LAZY_STATS"));
     add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"

@@ -1521,6 +1521,9 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    // metadata of the streamed tensors (LLAMA_LAZY_MODE_STREAM): no buffer, their rows are read on demand
+    ggml_context_ptr ctx_streamed;
+
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -1614,6 +1617,17 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+}
+
+llama_tensor_stream & llama_model::stream_of(const ggml_tensor * t) const {
+    const auto it = streamed.find(t);
+    GGML_ASSERT(it != streamed.end() && "not a streamed tensor");
+    GGML_ASSERT(it->second && "a streamed tensor of a model loaded without allocations cannot be read");
+    return *it->second;
+}
+
+ggml_backend_buffer_type_t llama_model::stage_buft() {
+    return llama_model_loader::lazy_read::buft();
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -1927,6 +1941,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // a streamed table is there to keep the host weights resident: without an explicit load mode they are read into
+    // memory instead of mapped, so the host-placed experts are not file pages that the OS evicts under pressure (in a
+    // CUDA build they land in pinned host buffers). An explicit --load-mode is kept.
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && ml.lazy.mode == LLAMA_LAZY_MODE_STREAM) {
+        ml.use_mmap = false;
+        LLAMA_LOG_INFO("%s: lazy mode stream: the other weights are loaded into memory, not mapped\n", __func__);
+    }
+
     // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
     if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
         for (const auto & dev : devices) {
@@ -2055,6 +2077,28 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     ml.done_getting_tensors();
+
+    // streamed tensors: the model keeps their metadata and reads their rows on demand; the memory-fit pass (no_alloc)
+    // builds the same graphs but reads nothing, so it opens no stream
+    if (!ml.lazy.streamed.empty()) {
+        pimpl->ctx_streamed = std::move(ml.lazy.ctx_streamed);
+        for (const auto & st : ml.lazy.streamed) {
+            std::unique_ptr<llama_tensor_stream> stream;
+            if (!ml.no_alloc) {
+                const char * path = ml.files.at(st.idx)->path();
+                if (path == nullptr || std::string(path) == "(file*)") {
+                    throw std::runtime_error(format("%s: streaming %s needs the model's file path",
+                                __func__, ggml_get_name(st.tensor)));
+                }
+                llama_tensor_stream::config cfg;
+                cfg.cache_size     = params.lazy_cache_size;
+                cfg.stats_interval = params.lazy_stats_interval;
+                stream = std::make_unique<llama_tensor_stream>(ggml_get_name(st.tensor), path, st.offs,
+                        ggml_row_size(st.tensor->type, st.tensor->ne[0]), st.tensor->ne[1], cfg);
+            }
+            streamed.emplace(st.tensor, std::move(stream));
+        }
+    }
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
@@ -3773,6 +3817,8 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.lazy_cache_size             =*/ 256ull*1024*1024,
+        /*.lazy_stats_interval         =*/ 0,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
@@ -3791,6 +3837,30 @@ llama_model_params llama_model_default_params() {
 
 const llama_vocab * llama_model_get_vocab(const llama_model * model) {
     return &model->vocab;
+}
+
+bool llama_model_lazy_stream_stats(const llama_model * model, llama_lazy_stream_stats * stats) {
+    llama_lazy_stream_stats res = {};
+    for (const auto & [t, stream] : model->streamed) {
+        GGML_UNUSED(t);
+        res.n_tensors++;
+        if (!stream) {
+            continue;
+        }
+        const auto st = stream->get_stats();
+        res.n_lookups  += st.n_lookups;
+        res.n_hits     += st.n_hits;
+        res.n_misses   += st.n_misses;
+        res.n_reads    += st.n_reads;
+        res.n_bytes    += st.n_bytes;
+        res.t_read_ms  += st.t_read_us/1000.0;
+        res.n_cached   += stream->cache_rows();
+        res.n_capacity += stream->cache_capacity();
+    }
+    if (stats) {
+        *stats = res;
+    }
+    return res.n_tensors > 0;
 }
 
 void llama_model_free(llama_model * model) {
@@ -4375,7 +4445,8 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
     TENSOR_SKIP_IF_VIRTUAL(llama_model_loader::TENSOR_SKIP_IF_VIRTUAL),
     TENSOR_ALLOW_RESHAPE  (llama_model_loader::TENSOR_ALLOW_RESHAPE),
     TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
-    TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE) {}
+    TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE),
+    TENSOR_READ_STREAM    (llama_model_loader::TENSOR_READ_STREAM) {}
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);

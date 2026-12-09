@@ -235,6 +235,8 @@ extern "C" {
         LLAMA_LAZY_MODE_OFF  = 0, // always read the whole tensor up front
         LLAMA_LAZY_MODE_AUTO = 1, // lazy only for marked tensors larger than 4 GiB (requires mmap)
         LLAMA_LAZY_MODE_ON   = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
+        LLAMA_LAZY_MODE_STREAM = 3, // read the rows of such tensors with explicit file reads through a bounded row
+                                    // cache, never mapping them (archs that support it; the others as AUTO)
     };
 
     enum llama_context_type {
@@ -358,6 +360,11 @@ extern "C" {
         enum llama_load_mode  load_mode;  // how to load the model
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
+
+        // LLAMA_LAZY_MODE_STREAM: bytes of the row cache of each streamed tensor (0: no cache), and the seconds
+        // between read statistics lines in the log (0: a summary when the model is freed)
+        uint64_t lazy_cache_size;
+        int32_t  lazy_stats_interval;
 
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
@@ -702,6 +709,22 @@ extern "C" {
 
     // Returns the total number of parameters in the model
     LLAMA_API uint64_t llama_model_n_params(const struct llama_model * model);
+
+    // Read statistics of the tensors streamed from the model file (LLAMA_LAZY_MODE_STREAM), summed over them
+    struct llama_lazy_stream_stats {
+        uint32_t n_tensors;  // streamed tensors
+        uint64_t n_lookups;  // rows requested
+        uint64_t n_hits;     // rows served by the row cache
+        uint64_t n_misses;   // rows read from the file
+        uint64_t n_reads;    // read operations
+        uint64_t n_bytes;    // bytes read from the file
+        double   t_read_ms;  // wall time of the reads
+        uint64_t n_cached;   // rows in the row caches now
+        uint64_t n_capacity; // rows the row caches can hold
+    };
+
+    // Returns false (and zeroed stats) when the model streams no tensor
+    LLAMA_API bool llama_model_lazy_stream_stats(const struct llama_model * model, struct llama_lazy_stream_stats * stats);
 
     // Returns true if the model contains an encoder that requires llama_encode() call
     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);

@@ -214,8 +214,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
+        // TENSOR_READ_STREAM: build_inp_ple() stages the rows of a streamed table (--lazy-mode stream)
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY | TENSOR_READ_STREAM);
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
@@ -1327,6 +1328,10 @@ public:
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
 
+    // a streamed table (--lazy-mode stream): this graph's rows, read from the file in set_input(); the graph gathers
+    // from stage.tensor, and rows[] then indexes the stage
+    std::unique_ptr<llama_stream_stage> stage;
+
     const llama_model & model;
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
@@ -1397,7 +1402,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
+    if (stage) {
+        stage->gather(model.stream_of(model.per_layer_tok_embd), idx.data(), idx.size());
+    } else {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
@@ -1454,10 +1461,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+
+    // a streamed table is not in memory: the graph gathers from a stage of this ubatch's rows, a host buffer marked as
+    // weights like the mapped table's, so the gather runs where and as it runs from the mapped table (bit-identical)
+    ggml_tensor * table = model.per_layer_tok_embd;
+    if (model.is_streamed(table)) {
+        ple_inp->stage = std::make_unique<llama_stream_stage>();
+        ple_inp->stage->init(table, n_heads * n_tokens, llama_model::stage_buft());
+        table = ple_inp->stage->tensor;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = ggml_get_rows(ctx0, table, rows);
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }

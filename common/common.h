@@ -531,6 +531,8 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+    int32_t lazy_cache_mib = 256; // LLAMA_LAZY_MODE_STREAM: MiB of the row cache of each streamed tensor
+    int32_t lazy_stats     = 0;   // LLAMA_LAZY_MODE_STREAM: seconds between read statistics lines (0: summary at exit)
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;

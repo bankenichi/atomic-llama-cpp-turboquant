@@ -70,6 +70,8 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    static const int TENSOR_READ_STREAM     = 1 << 7; // with TENSOR_READ_LAZY: the arch's graph can stage the rows of
+                                                      // this tensor (llama_stream_stage), so it may be streamed
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -102,6 +104,7 @@ struct llama_model_loader {
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
+        // some tensor is read lazily through a mapping (the files are mapped whatever the load mode)
         bool any() const {
             return !ranges.empty();
         }
@@ -110,18 +113,42 @@ struct llama_model_loader {
             return tensors.count(ggml_get_name(t)) > 0;
         }
 
-        const llama_mmap::ranges & for_file(uint32_t idx) const {
-            static const llama_mmap::ranges none;
-
-            const auto it = ranges.find(idx);
-            return it == ranges.end() ? none : it->second;
+        // the ranges of a file a mapping must not prefetch: the lazily mapped and the streamed tensors
+        llama_mmap::ranges for_file(uint32_t idx) const {
+            llama_mmap::ranges res;
+            for (const auto * m : { &ranges, &stream_ranges }) {
+                const auto it = m->find(idx);
+                if (it != m->end()) {
+                    res.insert(res.end(), it->second.begin(), it->second.end());
+                }
+            }
+            return res;
         }
 
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
+        // LLAMA_LAZY_MODE_STREAM: tensors left in the file and read row by row with explicit reads
+        // (llama-tensor-stream.h); they have metadata only, in ctx_streamed, no buffer and no mapping
+        struct streamed_tensor {
+            ggml_tensor * tensor;
+            uint32_t      idx;  // file
+            size_t        offs; // of the data in the file
+        };
+        std::vector<streamed_tensor> streamed;
+        ggml_context_ptr             ctx_streamed;
+
+        // decide whether a TENSOR_READ_LAZY | TENSOR_READ_STREAM tensor is streamed
+        bool streams(const ggml_tensor * t) const {
+            return mode == LLAMA_LAZY_MODE_STREAM && ggml_is_matrix(t) && ggml_is_contiguous(t);
+        }
+
+        // record a streamed tensor: a copy of t_meta in ctx_streamed
+        ggml_tensor * add_streamed(const ggml_tensor & t_meta, const llama_tensor_weight & w, size_t max_tensors);
+
     private:
         std::map<uint32_t, llama_mmap::ranges> ranges;
+        std::map<uint32_t, llama_mmap::ranges> stream_ranges;
         std::set<std::string>                  tensors;
     } lazy;
 

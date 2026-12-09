@@ -5,6 +5,7 @@
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-tensor-stream.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -1070,6 +1071,19 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
+    // tensors whose rows are read from the model file on demand (LLAMA_LAZY_MODE_STREAM, llama-tensor-stream.h):
+    // they have metadata only, and a graph gathers from a llama_stream_stage in their place. The stream is null in a
+    // model loaded without allocations (the memory-fit pass), which builds the same graphs but never sets inputs.
+    std::unordered_map<const ggml_tensor *, std::unique_ptr<llama_tensor_stream>> streamed;
+
+    bool is_streamed(const ggml_tensor * t) const { return t != nullptr && streamed.count(t) > 0; }
+
+    // the stream of a streamed tensor; aborts in a model without allocations
+    llama_tensor_stream & stream_of(const ggml_tensor * t) const;
+
+    // the buffer type of a stage: the one a lazily mapped tensor gets (host memory of the CPU device)
+    static ggml_backend_buffer_type_t stage_buft();
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1175,6 +1189,7 @@ struct llama_model_base : public llama_model {
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
     const int TENSOR_NO_SCALE;
+    const int TENSOR_READ_STREAM;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;
