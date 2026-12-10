@@ -15,9 +15,17 @@
 //
 
 struct llama_adapter_cvec {
+    // the layer's tensor if the vector acts after layer il, else nullptr
+    // add mode: the direction d; project mode: u = d / sqrt(|d|), so that (h . u) u = |d| (h . v) v
     ggml_tensor * tensor_for(int il) const;
 
+    // add mode, no mask: cur + d (the stock control vector)
     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
+
+    // cur holds n_streams rows per token (hyper-connection residual streams) of n_embd each, every row is steered
+    // mask: F32 [n_tok] with 1 (steer) or 0 (leave) per token, nullptr = steer every token
+    // add mode without a mask is the stock apply_to above
+    ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int il, int64_t n_streams, ggml_tensor * mask) const;
 
     bool apply(
             const llama_model & model,
@@ -25,7 +33,16 @@ struct llama_adapter_cvec {
             size_t len,
             int32_t n_embd,
             int32_t il_start,
-            int32_t il_end);
+            int32_t il_end,
+            llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD);
+
+    llama_cvec_mode get_mode() const { return mode; }
+
+    // per-sequence switch (llama_set_adapter_cvec_seq): the graphs build a per-token mask once this is on
+    bool per_seq() const { return seq_switch; }
+    // returns true if this call turned the per-sequence mask on (the graphs must be reserved again)
+    bool set_seq(llama_seq_id seq_id, bool enabled);
+    bool seq_enabled(llama_seq_id seq_id) const;
 
 private:
     bool init(const llama_model & model);
@@ -33,10 +50,16 @@ private:
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
 
+    llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD;
+
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     std::vector<ggml_tensor *> tensors; // per layer
+    std::vector<bool>          nonzero; // per layer: the row has a direction (project mode skips zero rows)
+
+    bool                 seq_switch = false;
+    std::vector<uint8_t> seq_off;       // by seq id: 1 = the vector is off for that sequence
 };
 
 using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;

@@ -314,6 +314,13 @@ set_tests_properties(test-generate-kv-tail-base-models PROPERTIES FIXTURES_SETUP
 llama_build_and_test(test-kv-tail.cpp LABEL "main behavior" ARGS --models "${KV_TAIL_BASE_MODEL_DIR}")
 set_tests_properties(test-kv-tail PROPERTIES FIXTURES_REQUIRED kv-tail-base-models)
 
+# the reader of Strata's MoE expert profiles (common/expert-profile.h)
+llama_build_and_test(test-expert-profile.cpp LABEL behavior)
+
+# control vector add/project modes and the per-sequence switch on the same fixed-seed llama and qwen4exp models
+llama_build_and_test(test-cvec.cpp LABEL "main behavior" ARGS --models "${KV_TAIL_BASE_MODEL_DIR}")
+set_tests_properties(test-cvec PROPERTIES FIXTURES_REQUIRED kv-tail-base-models)
+
 # the same models with larger weights, so that K changes the attention (see the --k-sensitive mode); stdev 0.12 since
 # the 2026-12 merge (about what 0.4 gave before; at 0.4 four seeds of six now fail the (c) separation)
 set(KV_TAIL_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-kv-tail")
@@ -461,6 +468,18 @@ if (LLAMA_TEST_PY_CONVERSION)
     )
 else()
     message(WARNING "test-conversion-fp8 and test-kv-cache-scales not registered: no Python 3 interpreter with numpy, torch and safetensors")
+endif()
+llama_python_modules_available(LLAMA_TEST_PY_NUMPY numpy)
+if (LLAMA_TEST_PY_NUMPY)
+    # Strata DFlash2 pack <-> GGUF (gguf-py/gguf/scripts/gguf_dflash2_pack.py) on a synthetic pack
+    llama_test_cmd(${Python3_EXECUTABLE}
+        NAME test-dflash2-pack
+        LABEL "python behavior"
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS -m unittest discover -s tests -p test_dflash2_pack.py -v
+    )
+else()
+    message(WARNING "test-dflash2-pack not registered: no Python 3 interpreter with numpy")
 endif()
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

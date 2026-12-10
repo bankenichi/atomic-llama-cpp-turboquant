@@ -7,6 +7,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -28,6 +29,76 @@ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur
     }
 
     return cur;
+}
+
+ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int il, int64_t n_streams, ggml_tensor * mask) const {
+    ggml_tensor * dir = tensor_for(il);
+    if (dir == nullptr) {
+        return cur;
+    }
+
+    if (mode == LLAMA_CVEC_MODE_ADD && mask == nullptr) {
+        // the stock control vector, unchanged: d broadcasts over the streams
+        return ggml_add(ctx, cur, dir);
+    }
+
+    if (mode == LLAMA_CVEC_MODE_PROJECT && !nonzero[il]) {
+        return cur;
+    }
+
+    const int64_t n_embd = dir->ne[0];
+    GGML_ASSERT(cur->ne[0] == n_embd);
+    GGML_ASSERT(n_streams > 0 && ggml_nrows(cur) % n_streams == 0);
+
+    const int64_t n_tok = ggml_nrows(cur) / n_streams;
+
+    ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
+    x = ggml_reshape_3d(ctx, x, n_embd, n_streams, n_tok);
+
+    ggml_tensor * m = nullptr;
+    if (mask != nullptr) {
+        GGML_ASSERT(ggml_nelements(mask) == n_tok);
+        m = ggml_reshape_3d(ctx, mask, 1, 1, n_tok);
+    }
+
+    ggml_tensor * out = nullptr;
+    if (mode == LLAMA_CVEC_MODE_ADD) {
+        // h + m d: with m = 1 this is the same float add as the stock path, so a switched-on sequence is bit-identical
+        ggml_tensor * d = ggml_repeat_4d(ctx, dir, n_embd, 1, n_tok, 1);
+        d   = ggml_mul(ctx, d, m);
+        out = ggml_add(ctx, x, d);
+    } else {
+        // h - (h . u) u per stream, u = d / sqrt(|d|): the dot products [1, n_streams, n_tok], masked per token
+        ggml_tensor * dot = ggml_mul_mat(ctx, dir, x);
+        if (m != nullptr) {
+            dot = ggml_mul(ctx, dot, m);
+        }
+        ggml_tensor * u = ggml_repeat_4d(ctx, dir, n_embd, n_streams, n_tok, 1);
+        out = ggml_sub(ctx, x, ggml_mul(ctx, u, dot));
+    }
+
+    return ggml_reshape(ctx, out, cur);
+}
+
+bool llama_adapter_cvec::set_seq(llama_seq_id seq_id, bool enabled) {
+    GGML_ASSERT(seq_id >= 0);
+
+    const bool first = !seq_switch;
+    seq_switch = true;
+
+    if ((size_t) seq_id >= seq_off.size()) {
+        if (enabled) {
+            return first;
+        }
+        seq_off.resize(seq_id + 1, 0);
+    }
+    seq_off[seq_id] = enabled ? 0 : 1;
+
+    return first;
+}
+
+bool llama_adapter_cvec::seq_enabled(llama_seq_id seq_id) const {
+    return seq_id < 0 || (size_t) seq_id >= seq_off.size() || seq_off[seq_id] == 0;
 }
 
 bool llama_adapter_cvec::init(const llama_model & model) {
@@ -99,7 +170,8 @@ bool llama_adapter_cvec::apply(
         size_t len,
         int32_t n_embd,
         int32_t il_start,
-        int32_t il_end) {
+        int32_t il_end,
+        llama_cvec_mode mode) {
     const auto & hparams = model.hparams;
 
     if (data == nullptr) {
@@ -107,6 +179,11 @@ bool llama_adapter_cvec::apply(
         layer_start = -1;
         layer_end   = -1;
         return true;
+    }
+
+    if (mode != LLAMA_CVEC_MODE_ADD && mode != LLAMA_CVEC_MODE_PROJECT) {
+        LLAMA_LOG_ERROR("%s: unknown control vector mode %d\n", __func__, (int) mode);
+        return false;
     }
 
     if (n_embd != (int) hparams.n_embd) {
@@ -122,13 +199,38 @@ bool llama_adapter_cvec::apply(
 
     layer_start = il_start;
     layer_end   = il_end;
+    this->mode  = mode;
+
+    nonzero.assign(hparams.n_layer(), false);
+
+    std::vector<float> row(n_embd);
 
     for (size_t il = 1; il < hparams.n_layer(); il++) {
         assert(tensors[il] != nullptr);
 
         const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
-        if (off + n_embd <= len) {
-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
+        if (off + n_embd > len) {
+            // past the data: the row is left as it is, as the stock loader does (project mode skips it)
+            continue;
+        }
+
+        const float * d = data + off;
+
+        double norm2 = 0.0;
+        for (int32_t j = 0; j < n_embd; ++j) {
+            norm2 += (double) d[j] * d[j];
+        }
+        nonzero[il] = norm2 > 0.0;
+
+        if (mode == LLAMA_CVEC_MODE_PROJECT && nonzero[il]) {
+            // u = d / sqrt(|d|): (h . u) u = |d| (h . v) v with the unit v = d / |d|
+            const double inv = 1.0 / std::sqrt(std::sqrt(norm2));
+            for (int32_t j = 0; j < n_embd; ++j) {
+                row[j] = (float) (d[j] * inv);
+            }
+            ggml_backend_tensor_set(tensors[il], row.data(), 0, n_embd * ggml_element_size(tensors[il]));
+        } else {
+            ggml_backend_tensor_set(tensors[il], d, 0, n_embd * ggml_element_size(tensors[il]));
         }
     }
 

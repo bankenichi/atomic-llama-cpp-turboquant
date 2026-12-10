@@ -3088,11 +3088,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values (format: FNAME:SCALE,...)",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
+                // the scale follows the last ':', so a Windows path with a drive letter (C:\...) works
+                const size_t pos = item.rfind(':');
+                if (pos == std::string::npos || pos == 0 || pos + 1 == item.size()) {
                     throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE");
                 }
-                params.control_vectors.push_back({ std::stof(parts[1]), parts[0] });
+                params.control_vectors.push_back({ std::stof(item.substr(pos + 1)), item.substr(0, pos) });
             }
         }
     ));
@@ -3102,6 +3103,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & start, const std::string & end) {
             params.control_vector_layer_start = std::stoi(start);
             params.control_vector_layer_end = std::stoi(end);
+        }
+    ));
+    add_opt(common_arg(
+        {"--cvec-mode"}, "{add,project}",
+        "how the control vector(s) act on the residual stream after each layer of the range (default: add)\n"
+        "add: h += d; project: h -= |d| (h . v) v with v = d / |d| (a unit d is projected out of h)",
+        [](common_params & params, const std::string & value) {
+            if (value == "add") {
+                params.control_vector_mode = 0;
+            } else if (value == "project") {
+                params.control_vector_mode = 1;
+            } else {
+                throw std::invalid_argument("--cvec-mode: add or project");
+            }
+        }
+    ).set_env("LLAMA_ARG_CVEC_MODE"));
+    add_opt(common_arg(
+        {"--cvec-dir"}, "{per-layer,single:L}",
+        "which direction each layer of the range uses (default: per-layer)\n"
+        "per-layer: its own; single:L: layer L's everywhere (project mode only)",
+        [](common_params & params, const std::string & value) {
+            if (value == "per-layer") {
+                params.control_vector_dir_single = -1;
+            } else if (value.rfind("single:", 0) == 0) {
+                const int l = std::stoi(value.substr(7));
+                if (l < 1) {
+                    throw std::invalid_argument("--cvec-dir single:L: L must be a layer >= 1");
+                }
+                params.control_vector_dir_single = l;
+            } else {
+                throw std::invalid_argument("--cvec-dir: per-layer or single:L");
+            }
         }
     ));
     add_opt(common_arg(

@@ -449,6 +449,52 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_cvec::set_input(const llama_ubatch * ubatch) {
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    std::vector<float> on(n_tokens);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const bool enabled = ubatch->seq_id == nullptr || ubatch->n_seq_id == nullptr || ubatch->n_seq_id[i] == 0 ||
+                             cvec->seq_enabled(ubatch->seq_id[i][0]);
+        on[i] = enabled ? 1.0f : 0.0f;
+    }
+
+    if (mask) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(mask->buffer));
+        GGML_ASSERT(mask->ne[0] == n_tokens);
+        std::copy(on.begin(), on.end(), (float *) mask->data);
+    }
+
+    if (mask_out) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(mask_out->buffer));
+
+        // the rows of the output tokens in batch order, as llm_graph_input_out_ids lists them
+        float * out = (float *) mask_out->data;
+        const int64_t n_outputs = mask_out->ne[0];
+        if (n_outputs == n_tokens) {
+            std::copy(on.begin(), on.end(), out);
+        } else {
+            GGML_ASSERT(ubatch->output);
+            int64_t n = 0;
+            for (int64_t i = 0; i < n_tokens && n < n_outputs; ++i) {
+                if (ubatch->output[i]) {
+                    out[n++] = on[i];
+                }
+            }
+            GGML_ASSERT(n == n_outputs);
+        }
+    }
+}
+
+bool llm_graph_input_cvec::can_reuse(const llm_graph_params & params) {
+    bool res = true;
+
+    res &= mask     == nullptr || mask->ne[0]     == params.ubatch.n_tokens;
+    res &= mask_out == nullptr || mask_out->ne[0] == params.n_outputs;
+
+    return res;
+}
+
 void llm_graph_input_moe_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(ggml_backend_buffer_is_host(ids->buffer));
 
@@ -1953,7 +1999,58 @@ ggml_tensor * llm_graph_context::cb_tag(ggml_tensor * cur, const char * name, in
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
-    return cvec->apply_to(ctx0, cur, il);
+    return build_cvec(cur, il, 1);
+}
+
+ggml_tensor * llm_graph_context::build_cvec(
+         ggml_tensor * cur,
+                 int   il,
+             int64_t   n_streams) const {
+    if (cvec == nullptr || cvec->tensor_for(il) == nullptr) {
+        return cur;
+    }
+
+    if (!cvec->per_seq() && cvec->get_mode() == LLAMA_CVEC_MODE_ADD) {
+        // the stock control vector
+        return cvec->apply_to(ctx0, cur, il);
+    }
+
+    ggml_tensor * mask = nullptr;
+    if (cvec->per_seq()) {
+        GGML_ASSERT(n_streams > 0 && ggml_nrows(cur) % n_streams == 0);
+        mask = build_inp_cvec_mask(ggml_nrows(cur) / n_streams);
+    }
+
+    return cvec->apply_to(ctx0, cur, il, n_streams, mask);
+}
+
+ggml_tensor * llm_graph_context::build_inp_cvec_mask(int64_t n_tok) const {
+    if (inp_cvec == nullptr) {
+        auto inp = std::make_unique<llm_graph_input_cvec>(cvec);
+        inp_cvec = inp.get();
+        res->add_input(std::move(inp));
+    }
+
+    // each tensor is made only when a layer reads it: an input no op reads gets no buffer
+    if (n_tok == n_tokens) {
+        if (inp_cvec->mask == nullptr) {
+            inp_cvec->mask = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_tokens);
+            ggml_set_input(inp_cvec->mask);
+            ggml_set_name(inp_cvec->mask, "cvec_mask");
+        }
+        return inp_cvec->mask;
+    }
+
+    // the last layer of a model that crops its rows to the outputs before the layer ends
+    GGML_ASSERT(n_tok == n_outputs && "control vector: the tensor rows are neither the batch tokens nor its outputs");
+
+    if (inp_cvec->mask_out == nullptr) {
+        inp_cvec->mask_out = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_outputs);
+        ggml_set_input(inp_cvec->mask_out);
+        ggml_set_name(inp_cvec->mask_out, "cvec_mask_out");
+    }
+
+    return inp_cvec->mask_out;
 }
 
 ggml_tensor * llm_graph_context::build_hadamard_input(

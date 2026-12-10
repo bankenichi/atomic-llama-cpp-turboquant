@@ -1511,18 +1511,32 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
 
-        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
+        auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
         if (cvec.n_embd == -1) {
             return res;
         }
 
-        int err = llama_set_adapter_cvec(
+        if (params.control_vector_dir_single > 0) {
+            if (params.control_vector_mode != LLAMA_CVEC_MODE_PROJECT) {
+                COM_ERR("%s: --cvec-dir single:L needs --cvec-mode project\n", __func__);
+                return res;
+            }
+            // every layer of the model gets the row, also those the files have no direction for
+            cvec.data.resize(std::max(cvec.data.size(), (size_t) llama_model_n_layer(model) * cvec.n_embd), 0.0f);
+            if (!common_control_vector_single_dir(cvec, params.control_vector_dir_single)) {
+                COM_ERR("%s: --cvec-dir single:%d: the control vector has no direction for that layer\n", __func__, params.control_vector_dir_single);
+                return res;
+            }
+        }
+
+        int err = llama_set_adapter_cvec_ext(
                 lctx,
                 cvec.data.data(),
                 cvec.data.size(),
                 cvec.n_embd,
                 params.control_vector_layer_start,
-                params.control_vector_layer_end);
+                params.control_vector_layer_end,
+                (llama_cvec_mode) params.control_vector_mode);
         if (err) {
             return res;
         }
@@ -2189,6 +2203,34 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
     }
 
     return result;
+}
+
+bool common_control_vector_single_dir(common_control_vector_data & cvec, int32_t layer) {
+    if (cvec.n_embd <= 0 || layer < 1) {
+        return false;
+    }
+
+    const size_t n_embd = (size_t) cvec.n_embd;
+    const size_t n_rows = cvec.data.size() / n_embd;
+    if ((size_t) layer > n_rows) {
+        return false;
+    }
+
+    // data holds layers 1..n_rows
+    const std::vector<float> src(cvec.data.begin() + (layer - 1)*n_embd, cvec.data.begin() + layer*n_embd);
+    bool nonzero = false;
+    for (float v : src) {
+        nonzero = nonzero || v != 0.0f;
+    }
+    if (!nonzero) {
+        return false;
+    }
+
+    for (size_t r = 0; r < n_rows; ++r) {
+        std::copy(src.begin(), src.end(), cvec.data.begin() + r*n_embd);
+    }
+
+    return true;
 }
 
 ggml_opt_dataset_t common_opt_dataset_init(struct llama_context * ctx, const std::vector<llama_token> & tokens, int64_t stride) {

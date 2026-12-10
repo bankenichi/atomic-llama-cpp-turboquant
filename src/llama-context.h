@@ -148,6 +148,7 @@ struct llama_context {
 
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    void set_embeddings_layer_inp_block(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -177,7 +178,10 @@ struct llama_context {
                  size_t   len,
                 int32_t   n_embd,
                 int32_t   il_start,
-                int32_t   il_end);
+                int32_t   il_end,
+        llama_cvec_mode   mode = LLAMA_CVEC_MODE_ADD);
+
+    void set_adapter_cvec_seq(llama_seq_id seq_id, bool enabled);
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory

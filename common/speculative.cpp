@@ -2457,6 +2457,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // a drafter trained on the hyper-connection block input (the RadixArk Qwen4 DFlash2) says so in its metadata
+        {
+            char buf[16] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.tap_block_input", buf, sizeof(buf)) > 0 && strcmp(buf, "true") == 0) {
+                char arch[32] = {};
+                llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch, sizeof(arch));
+                if (strcmp(arch, "qwen4exp") != 0) {
+                    SPC_WRN("the draft model reads the hyper-connection block input, which the target (%s) does not have: "
+                            "it reads the plain layer input\n", arch);
+                }
+                SPC_INF("%s", "the draft model reads the target layers' block input (after the hc mix)\n");
+                llama_set_embeddings_layer_inp_block(ctx_tgt, true);
+            }
+        }
+
         // turn on extraction of the target layers' input embeddings
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);

@@ -835,6 +835,34 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // How a control vector acts on the residual stream after each layer in [il_start, il_end].
+    // d is the layer's row of the data (the sum of the scaled vector files).
+    enum llama_cvec_mode {
+        LLAMA_CVEC_MODE_ADD     = 0, // h <- h + d (llama_set_adapter_cvec)
+        LLAMA_CVEC_MODE_PROJECT = 1, // h <- h - |d| (h . v) v with v = d / |d|: a unit d is projected out of h
+    };
+
+    // llama_set_adapter_cvec with a mode. Models with several residual streams (qwen4exp hyper-connections)
+    // apply it to every stream of every token.
+    LLAMA_API int32_t llama_set_adapter_cvec_ext(
+            struct llama_context * ctx,
+                     const float * data,
+                          size_t   len,
+                         int32_t   n_embd,
+                         int32_t   il_start,
+                         int32_t   il_end,
+            enum llama_cvec_mode   mode);
+
+    // Switch the loaded control vector on or off for one sequence (default: on). The first call makes the context
+    // apply the vector through a per-token mask (the graphs are reserved again once); later calls only change the
+    // mask, so sequences with and without the vector can share a batch. A token in several sequences follows the
+    // first one. The memory of a sequence is not touched: a caller that switches it keeps track of what its cached
+    // tokens were computed with.
+    LLAMA_API void llama_set_adapter_cvec_seq(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                            bool   enabled);
+
     //
     // Memory
     //
@@ -1269,6 +1297,11 @@ extern "C" {
     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
+
+    // Which tensor a layer input is on models with hyper-connection residual streams (qwen4exp): false (default) the
+    // mean of the streams entering the layer, true the layer's attention input after its hc mix and per-stream norm
+    // (the "block input" tap some DFlash2 drafters are trained on). Other models ignore it.
+    LLAMA_API void llama_set_embeddings_layer_inp_block(struct llama_context * ctx, bool value);
 
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).

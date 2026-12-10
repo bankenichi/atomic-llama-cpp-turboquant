@@ -28,6 +28,10 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // whether the tokens were processed with the control vector on (always true without one); like lora, a state of
+    // the other setting is never reused
+    bool cvec = true;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
@@ -42,6 +46,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            cvec,
         };
     }
 
@@ -137,9 +142,11 @@ struct server_prompt_cache {
             const server_prompt & prompt,
             const server_tokens & tokens_new,
             const std::vector<common_adapter_lora_info> & lora_new,
-            int & lcp) const;
+            int & lcp,
+            bool cvec_new = true) const;
 
-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+    // cvec_new: the control vector setting of the new prompt, the states made with the other one are skipped
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, bool cvec_new = true) const;
 
     // restore the result of find_better into the slot `id_slot`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
@@ -149,7 +156,8 @@ struct server_prompt_cache {
             const std::vector<common_adapter_lora_info> & lora_new,
             llama_context * ctx_tgt,
             llama_context * ctx_dft,
-            int32_t id_slot);
+            int32_t id_slot,
+            bool cvec_new = true);
 
     void update();
 };
@@ -182,5 +190,6 @@ struct server_slot_sched {
 
     // lora: the lora config of the task
     // prompt_cache: nullptr if disabled
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
+    // cvec: the control vector setting of the task
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, bool cvec = true) const;
 };

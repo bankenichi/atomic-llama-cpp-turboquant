@@ -1726,6 +1726,17 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     }
 }
 
+void llama_context::set_embeddings_layer_inp_block(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (cparams.embeddings_layer_inp_block != value) {
+        // the graphs capture another tensor
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_block = value;
+}
+
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -2305,14 +2316,22 @@ bool llama_context::set_adapter_cvec(
                  size_t   len,
                 int32_t   n_embd,
                 int32_t   il_start,
-                int32_t   il_end) {
-    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
+                int32_t   il_end,
+        llama_cvec_mode   mode) {
+    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d, mode = %d\n", __func__, il_start, il_end, (int) mode);
 
-    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
+    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end, mode);
 
     sched_need_reserve = true;
 
     return res;
+}
+
+void llama_context::set_adapter_cvec_seq(llama_seq_id seq_id, bool enabled) {
+    if (cvec->set_seq(seq_id, enabled)) {
+        // the graphs now carry the per-token mask
+        sched_need_reserve = true;
+    }
 }
 
 
@@ -5505,6 +5524,10 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
 }
 
+void llama_set_embeddings_layer_inp_block(llama_context * ctx, bool value) {
+    ctx->set_embeddings_layer_inp_block(value);
+}
+
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
 }
@@ -5683,6 +5706,30 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_cvec_ext(
+        llama_context * ctx,
+          const float * data,
+               size_t   len,
+              int32_t   n_embd,
+              int32_t   il_start,
+              int32_t   il_end,
+      llama_cvec_mode   mode) {
+    bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end, mode);
+
+    return res ? 0 : -1;
+}
+
+void llama_set_adapter_cvec_seq(
+        llama_context * ctx,
+         llama_seq_id   seq_id,
+                 bool   enabled) {
+    if (seq_id < 0) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+        return;
+    }
+    ctx->set_adapter_cvec_seq(seq_id, enabled);
 }
 
 //

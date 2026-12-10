@@ -589,6 +589,8 @@ struct common_params {
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
+    int32_t control_vector_mode        = 0;  // llama_cvec_mode: 0 = add, 1 = project
+    int32_t control_vector_dir_single  = -1; // --cvec-dir single:L: layer L's direction on every layer of the range
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
@@ -1318,6 +1320,10 @@ struct common_control_vector_load_info {
 // Direction layer indices must be in [1, n_layer].
 // On error, returns {-1, empty}
 common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer);
+
+// --cvec-dir single:L: every layer's row becomes layer L's direction
+// returns false if layer L has no (nonzero) direction
+bool common_control_vector_single_dir(common_control_vector_data & cvec, int32_t layer);
 
 //
 // Split utils

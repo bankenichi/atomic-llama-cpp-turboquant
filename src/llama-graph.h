@@ -315,6 +315,23 @@ public:
     const uint32_t n_outputs;
 };
 
+// per-token switch of the control vector (llama_set_adapter_cvec_seq): 1 where the token's sequence has it on
+class llm_graph_input_cvec : public llm_graph_input_i {
+public:
+    llm_graph_input_cvec(const llama_adapter_cvec * cvec) : cvec(cvec) {}
+    virtual ~llm_graph_input_cvec() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // each is made only if a layer reads it (an input that no op reads gets no buffer)
+    ggml_tensor * mask     = nullptr; // F32 [n_tokens]
+    ggml_tensor * mask_out = nullptr; // F32 [n_outputs], the output tokens in out_ids order (layers cropped to them)
+
+    const llama_adapter_cvec * cvec;
+};
+
 // random expert ids for the MoE GEMMs, for benchmarks only (env: LLAMA_MOE_RANDOM_ROUTING)
 class llm_graph_input_moe_ids : public llm_graph_input_i {
 public:
@@ -1328,6 +1345,17 @@ struct llm_graph_context {
     ggml_tensor * build_cvec(
              ggml_tensor * cur,
                      int   il) const;
+
+    // cur holds n_streams rows of n_embd per token (hyper-connection residual streams), all steered alike
+    // with llama_set_adapter_cvec_seq in use, only the tokens of sequences that have the vector on are steered
+    ggml_tensor * build_cvec(
+             ggml_tensor * cur,
+                     int   il,
+                 int64_t   n_streams) const;
+
+    // the per-token mask of build_cvec, for n_tok = n_tokens or n_outputs rows, built once per graph
+    mutable llm_graph_input_cvec * inp_cvec = nullptr;
+    ggml_tensor * build_inp_cvec_mask(int64_t n_tok) const;
 
     // apply the activation-side transform of a Hadamard-folded weight, if any
     ggml_tensor * build_hadamard_input(

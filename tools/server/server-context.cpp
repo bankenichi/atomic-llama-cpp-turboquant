@@ -556,8 +556,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        auto res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool cvec_new) {
+        auto res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, cvec_new);
         if (res.success && res.restored) {
             spec_lag_from = res.n_dft; // the draft context holds the loaded prompt's state, as far as it reached
         }
@@ -1896,6 +1896,11 @@ private:
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
+            if (has_cvec()) {
+                // per-request switch of the control vector: its graphs carry a per-token mask from the start
+                llama_set_adapter_cvec_seq(ctx_tgt, slot.id, true);
+            }
+
             if (has_cap_tts()) {
                 slot.tts.ctx.init(ctx_tgt, mctx);
                 if (!slot.tts.is_supported()) {
@@ -2209,8 +2214,9 @@ private:
         slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
+        const bool cvec = get_task_cvec(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cvec)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2220,7 +2226,7 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cvec)) {
                     slot.prompt_clear();
                 }
             }
@@ -2281,8 +2287,28 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    bool has_cvec() const {
+        return !params_base.control_vectors.empty();
+    }
+
+    // whether the task runs with the control vector: always true without one, so the cache tags never differ then
+    bool get_task_cvec(const server_task & task) const {
+        return !has_cvec() || task.params.cvec;
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
+
+        // the cached tokens were computed with or without the control vector, and the other setting cannot reuse them
+        const bool task_cvec = get_task_cvec(task);
+        if (slot.prompt.cvec != task_cvec) {
+            SLT_INF(slot, "control vector %s: clearing the cached prompt\n", task_cvec ? "on" : "off");
+            slot.prompt.clear();
+        }
+        slot.prompt.cvec = task_cvec;
+        if (has_cvec()) {
+            llama_set_adapter_cvec_seq(ctx_tgt, slot.id, task_cvec);
+        }
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
         if (!are_lora_equal(task_loras, slot.prompt.lora)) {
@@ -3383,7 +3409,7 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get(), get_task_cvec(task));
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 

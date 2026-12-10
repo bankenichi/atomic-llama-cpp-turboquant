@@ -36,6 +36,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
 
+    add((new field_bool("control_vector", params.cvec))
+        ->add_alias("experimental_speed_projection")
+        ->set_desc("Apply the control vector loaded with --control-vector(-scaled) to this request (default: true). false runs the stock model; the cached prompt of the other setting is not reused"));
+
     add((new field_bool("return_progress", params.return_progress))
         ->set_desc("Include prompt processing progress events in stream mode"));
 

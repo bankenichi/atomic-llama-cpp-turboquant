@@ -91,5 +91,31 @@ int main() {
     state.mark_synchronized();
     state.restore_from_cache(hit.restored, hit.draft_synchronized);
     assert(state.begin_request(false, true));
+
+    // A state computed without the control vector is never a start for a request with it, and the reverse.
+    server_prompt cached_off;
+    cached_off.tokens = server_tokens(llama_tokens { 5, 6, 7 }, false);
+    cached_off.cvec   = false;
+    server_prompt_cache cvec_cache(1, 0);
+    assert(cvec_cache.alloc(cached_off, 0, 0, false, {}) != nullptr);
+
+    server_prompt empty_slot;
+    server_tokens extends(llama_tokens { 5, 6, 7, 8 }, false);
+    assert(!cvec_cache.has_better(empty_slot, extends, {}, /*cvec_new*/ true));
+    assert( cvec_cache.has_better(empty_slot, extends, {}, /*cvec_new*/ false));
+
+    const auto cvec_miss = cvec_cache.load(empty_slot, extends, {}, nullptr, nullptr, 0, /*cvec_new*/ true);
+    assert(cvec_miss.success && !cvec_miss.restored);
+    const auto cvec_hit = cvec_cache.load(empty_slot, extends, {}, nullptr, nullptr, 0, /*cvec_new*/ false);
+    assert(cvec_hit.success && cvec_hit.restored);
+    assert(!empty_slot.cvec && empty_slot.tokens.size() == 3);
+
+    // a slot that holds tokens of the other setting counts as empty: any cached state of the new setting wins
+    server_prompt slot_on;
+    slot_on.tokens = server_tokens(llama_tokens { 5, 6, 7 }, false);
+    server_prompt_cache cvec_cache2(1, 0);
+    assert(cvec_cache2.alloc(cached_off, 0, 0, false, {}) != nullptr);
+    assert(cvec_cache2.has_better(slot_on, extends, {}, /*cvec_new*/ false));
+    assert(!cvec_cache2.has_better(slot_on, extends, {}, /*cvec_new*/ true));
     return 0;
 }
