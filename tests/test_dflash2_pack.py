@@ -41,7 +41,7 @@ def make_pack(path, source="RadixArk/Qwen4-test-Dflash2", selector="q4_0"):
            ("head_dim", str(HEAD_DIM)), ("inter", str(INTER)), ("window", "128"), ("rope_theta", "10000000"),
            ("eps", "1e-06"), ("block", str(BLOCK)), ("conv_group", str(CONV_G)), ("conv_kernel", str(CONV_K)),
            ("mask_token", str(MASK)), ("rank", str(RANK)), ("top_k", str(TOP_K)), ("taps", ",".join(map(str, TAPS))),
-           ("vocab", str(VOCAB)), ("source", source)]
+           ("vocab", str(VOCAB))] + ([("source", source)] if source is not None else [])
     t = []
 
     def mat(name, rows, cols, dtype="q4_0"):
@@ -177,7 +177,20 @@ class TestDFlash2Pack(unittest.TestCase):
         make_config(self.config, hidden_size=HIDDEN * 2)
         with self.assertRaises(ValueError):
             dp.convert_pack_to_gguf(self.pack, self.config, self.donor, self.out)
+        # what the HF converter would write but this one does not: refused, not dropped
+        for over in ({"rope_parameters": {"rope_theta": 10000000, "rope_type": "yarn", "factor": 4.0}},
+                     {"use_bidirectional_attention": True}, {"input_embedding_scale": 2.0}):
+            make_config(self.config, **over)
+            with self.assertRaises(ValueError, msg=str(over)):
+                dp.convert_pack_to_gguf(self.pack, self.config, self.donor, self.out)
         make_config(self.config)
+        # --tap auto needs a source to decide from; an explicit --tap does not
+        make_pack(self.pack, source=None)
+        with self.assertRaises(ValueError):
+            dp.convert_pack_to_gguf(self.pack, self.config, self.donor, self.out)
+        dp.convert_pack_to_gguf(self.pack, self.config, self.donor, self.out, tap="block-input")
+        self.assertTrue(gguf.GGUFReader(self.out).fields["dflash.tap_block_input"].contents())
+        self.tensors = make_pack(self.pack)
         make_donor(self.donor, n_vocab=VOCAB + 1)
         with self.assertRaises(ValueError):
             dp.convert_pack_to_gguf(self.pack, self.config, self.donor, self.out)

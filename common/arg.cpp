@@ -3093,7 +3093,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (pos == std::string::npos || pos == 0 || pos + 1 == item.size()) {
                     throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE");
                 }
-                params.control_vectors.push_back({ std::stof(item.substr(pos + 1)), item.substr(0, pos) });
+                const std::string scale = item.substr(pos + 1);
+                float s = 0.0f;
+                size_t used = 0;
+                try {
+                    s = std::stof(scale, &used);
+                } catch (const std::exception &) {
+                    used = 0;
+                }
+                if (used == 0 || used != scale.size()) {
+                    throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE, got the scale '" + scale + "'");
+                }
+                params.control_vectors.push_back({ s, item.substr(0, pos) });
             }
         }
     ));
@@ -3136,7 +3147,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("--cvec-dir: per-layer or single:L");
             }
         }
-    ));
+    ).set_env("LLAMA_ARG_CVEC_DIR"));
     add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",

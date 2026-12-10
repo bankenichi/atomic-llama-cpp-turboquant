@@ -3,11 +3,11 @@
 // MoE expert profile files of the Strata engine (MIT; terminal/tools/make_profile.py writes them, its
 // --expert-profile-save too), e.g. expert-profile-40x256.bin next to a model: a ranking of (layer, expert) pairs,
 // most used first, that a MoE cache can be filled from before the first request instead of on first use.
-// Format and the files seen so far: docs/development/expert-profile.md.
+// Format and the files seen so far: docs/development/qwen4-35b-a3b.md ("Expert profile").
 //
 // This is the reader only: nothing in llama.cpp fills the MoE cache from it yet (a later --moe-cache autotune will).
 //
-// Layout, little endian:
+// Layout, little endian (read as host order: a little-endian host is assumed):
 //   char[4]  "STRP"
 //   u32      version (1)
 //   u32      n_layer, n_expert

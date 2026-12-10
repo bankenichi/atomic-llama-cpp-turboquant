@@ -317,9 +317,15 @@ set_tests_properties(test-kv-tail PROPERTIES FIXTURES_REQUIRED kv-tail-base-mode
 # the reader of Strata's MoE expert profiles (common/expert-profile.h)
 llama_build_and_test(test-expert-profile.cpp LABEL behavior)
 
-# control vector add/project modes and the per-sequence switch on the same fixed-seed llama and qwen4exp models
-llama_build_and_test(test-cvec.cpp LABEL "main behavior" ARGS --models "${KV_TAIL_BASE_MODEL_DIR}")
-set_tests_properties(test-cvec PROPERTIES FIXTURES_REQUIRED kv-tail-base-models)
+# control vector add/project modes and the per-sequence switch: fixed-seed llama and qwen4exp models with 4 layers, so
+# that layers 1-2 read the full per-token mask and the cropped last layer the output rows in the same graph
+set(CVEC_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-cvec")
+file(MAKE_DIRECTORY "${CVEC_MODEL_DIR}")
+llama_test(test-llama-archs NAME test-generate-cvec-models LABEL "main behavior"
+    ARGS -a "^(llama|qwen4exp)$" -s 22 -d 0.1 --n-layer 4 -o "${CVEC_MODEL_DIR}")
+set_tests_properties(test-generate-cvec-models PROPERTIES FIXTURES_SETUP cvec-models)
+llama_build_and_test(test-cvec.cpp LABEL "main behavior" ARGS --models "${CVEC_MODEL_DIR}")
+set_tests_properties(test-cvec PROPERTIES FIXTURES_REQUIRED cvec-models)
 
 # the same models with larger weights, so that K changes the attention (see the --k-sensitive mode); stdev 0.12 since
 # the 2026-12 merge (about what 0.4 gave before; at 0.4 four seeds of six now fail the (c) separation)

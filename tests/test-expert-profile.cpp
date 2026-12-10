@@ -140,6 +140,10 @@ int main(int argc, char ** argv) {
     CHECK(!load(write_profile("cuttable", "STRP", 1, L, E, 8, hot, true, false, 4), p, err), "a truncated table passed");
     CHECK(!load(write_profile("trailing", "STRP", 1, L, E, 8, hot, true, false, 0, true), p, err), "trailing data passed");
     CHECK(!common_expert_profile_load(tmp_path("missing"), p, err), "a missing file passed");
+    // a header that asks for more than the file holds, or for a huge table, is refused before anything is allocated
+    CHECK(!load(write_profile("huge", "STRP", 1, 60000, 60000, 8, hot, false), p, err), "a huge shape passed");
+    CHECK(!load(write_profile("short", "STRP", 1, L, E, 4000, std::vector<pair_le>(5, { 0, 0 }), false, false, 8), p, err),
+          "a file shorter than its header says passed");
 
     if (g_fail) {
         fprintf(stderr, "%d check(s) failed\n", g_fail);

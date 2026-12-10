@@ -1,9 +1,10 @@
 // Control vector modes (llama_set_adapter_cvec_ext, llama_set_adapter_cvec_seq) on synthetic models, on the CPU.
 //
-// Models from test-llama-archs with a fixed seed (the kv-tail-base-models fixture, tests/CMakeLists.txt): llama (one
-// residual stream per token) and qwen4exp (four hyper-connection streams per token, the vector after each layer's
+// Models from test-llama-archs with a fixed seed and 4 layers (the cvec-models fixture, tests/CMakeLists.txt): llama
+// (one residual stream per token) and qwen4exp (four hyper-connection streams per token, the vector after each layer's
 // second hc combine). Random directions with norms between 0.5 and 2, on layers 1 .. n_layer - 1 (one check on a
-// shorter range).
+// shorter range). With the last token as the only output, layers 1-2 read the per-token mask and the cropped last
+// layer its output rows in the same graph.
 //
 //   (a) add mode through the per-token mask (every sequence on) gives the stock add mode's logits bit for bit: the
 //       stock control vector is unchanged by the projection mode and the per-request switch
@@ -13,8 +14,8 @@
 //       range are untouched
 //   (d) project mode with the mask (sequence on) equals project mode without it bit for bit, with every token as an
 //       output and with the last token only (the cropped last layer: the mask's output rows)
-//   (e) two sequences in one batch, one on and one off: each follows its own setting (within 1 % of the distance
-//       between the two settings' logits)
+//   (e) two sequences in one batch, one on and one off: each follows its own setting (asserted: within 1 % of the
+//       distance between the two settings' logits; the distances are printed)
 
 #include "llama.h"
 

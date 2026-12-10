@@ -28,6 +28,7 @@
 // --mtp (with -o): the archs whose MTP draft head this fork can load packed get one NextN block after
 // the trunk (block_count = trunk + 1, nextn_predict_layers = 1) and are loaded with their MTP layer
 static bool g_with_mtp = false;
+static uint32_t g_n_layer_min = 0; // --n-layer: the saved models' minimum layer count
 
 static bool mtp_arch(llm_arch arch) {
     return arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
@@ -195,6 +196,7 @@ static void usage(char ** argv) {
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
     LOG("  --mtp                    With -o: qwen35moe and qwen4exp with one MTP block, saved as <arch>-<kind>-mtp.gguf\n");
+    LOG("  --n-layer <N>            With -o: at least N layers per model (default: each architecture's minimum)\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
@@ -1419,7 +1421,7 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
                 LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                 continue;
             }
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, g_n_layer_min);
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
             if (g_with_mtp && !mtp_arch(arch)) {
                 continue;
@@ -2140,6 +2142,13 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--mtp") == 0) {
             g_with_mtp = true;
+        } else if (strcmp(argv[i], "--n-layer") == 0) {
+            if (i + 1 < argc) {
+                g_n_layer_min = (uint32_t) std::stoul(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];

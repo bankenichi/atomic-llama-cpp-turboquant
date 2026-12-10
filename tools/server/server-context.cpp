@@ -3605,6 +3605,14 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    // slot files do not record the control vector setting: only states computed with the vector on
+                    // (the server's default) are saved, so a restored file is always one of those
+                    if (has_cvec() && !slot->prompt.cvec) {
+                        send_error(task, "Unable to save slot: its prompt was processed with the control vector off "
+                                         "(control_vector: false), which slot files do not record", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
                     std::vector<char> packed;
                     try {
                         packed = slot->prompt.tokens.serialize();
@@ -3694,6 +3702,8 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        // only states with the control vector on are saved (see SLOT_SAVE)
+                        slot->prompt.cvec = true;
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);

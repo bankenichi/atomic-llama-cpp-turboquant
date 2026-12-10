@@ -285,9 +285,20 @@ def convert_pack_to_gguf(pack_path: str | os.PathLike, config_path: str | os.Pat
         raise ValueError("config.json has rope_is_neox_style = false: the q/k rows would need permuting, not supported")
     if config.get("has_embed_tokens", False):
         raise ValueError("config.json has has_embed_tokens = true, but a pack carries no embeddings")
+    # what convert_hf_to_gguf.py would also write but no pack seen so far needs: refused rather than dropped
+    rope_type = rope.get("rope_type", rope.get("type", "default"))
+    if rope_type not in (None, "default") or rope.get("use_fope"):
+        raise ValueError(f"config.json has RoPE scaling ({rope_type!r}, fope {rope.get('use_fope')}), not supported by this converter")
+    if dc.get("input_embedding_scale", config.get("input_embedding_scale")) is not None:
+        raise ValueError("config.json has input_embedding_scale, not supported by this converter")
+    if config.get("use_bidirectional_attention"):
+        raise ValueError("config.json has use_bidirectional_attention, not supported by this converter")
 
     if tap == "auto":
+        if not source:
+            raise ValueError("the pack names no source: say which tap the drafter reads with --tap block-input|output")
         tap_block = source.startswith("RadixArk/Qwen4")
+        logger.info(f"--tap auto: {'block-input' if tap_block else 'output'} for the pack source {source!r}")
     else:
         tap_block = tap == "block-input"
 
@@ -313,7 +324,8 @@ def convert_pack_to_gguf(pack_path: str | os.PathLike, config_path: str | os.Pat
 
     # the model hparams, as conversion/qwen.py's DFlashModel (on top of Qwen3Model) writes them
     writer.add_block_count(layers)
-    writer.add_context_length(int(config.get("max_position_embeddings", 262144)))
+    if config.get("max_position_embeddings") is not None:
+        writer.add_context_length(int(config["max_position_embeddings"]))
     writer.add_embedding_length(hidden)
     writer.add_feed_forward_length(inter)
     writer.add_head_count(heads)

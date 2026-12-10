@@ -2,7 +2,9 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
+#include <system_error>
 
 bool common_expert_profile::is_layer_order() const {
     if (ranked.empty()) {
@@ -22,6 +24,14 @@ bool common_expert_profile_load(const std::string & path, common_expert_profile 
     std::unique_ptr<FILE, int (*)(FILE *)> f(std::fopen(path.c_str(), "rb"), &std::fclose);
     if (!f) {
         err = "cannot open " + path;
+        return false;
+    }
+
+    // the file's size bounds what the header may ask for, before anything is allocated
+    std::error_code ec;
+    const uint64_t file_size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        err = "cannot read the size of " + path;
         return false;
     }
 
@@ -51,9 +61,20 @@ bool common_expert_profile_load(const std::string & path, common_expert_profile 
         return false;
     }
     const uint64_t n_pairs = (uint64_t) out.n_layer * out.n_expert;
+    if (n_pairs > (1u << 22)) {
+        // the rank table below is n_pairs entries: a bound before allocating it (the largest MoE models have < 64k pairs)
+        err = path + ": " + std::to_string(n_pairs) + " (layer, expert) pairs, implausibly many";
+        return false;
+    }
     if (n_ranked > out.slots || n_ranked > n_pairs) {
         err = path + ": " + std::to_string(n_ranked) + " ranked pairs, more than the " + std::to_string(out.slots) +
               " slots or the " + std::to_string(n_pairs) + " pairs of the model";
+        return false;
+    }
+    const uint64_t size_ranked = 24 + 4ull*n_ranked;
+    if (file_size != size_ranked && file_size != size_ranked + 4ull*n_pairs) {
+        err = path + ": " + std::to_string(file_size) + " bytes, a profile of this header has " + std::to_string(size_ranked) +
+              " (no rank table) or " + std::to_string(size_ranked + 4ull*n_pairs);
         return false;
     }
 

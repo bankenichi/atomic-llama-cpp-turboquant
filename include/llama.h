@@ -857,7 +857,7 @@ extern "C" {
     // apply the vector through a per-token mask (the graphs are reserved again once); later calls only change the
     // mask, so sequences with and without the vector can share a batch. A token in several sequences follows the
     // first one. The memory of a sequence is not touched: a caller that switches it keeps track of what its cached
-    // tokens were computed with.
+    // tokens were computed with. Not thread-safe against a running decode on the same context.
     LLAMA_API void llama_set_adapter_cvec_seq(
             struct llama_context * ctx,
                     llama_seq_id   seq_id,
