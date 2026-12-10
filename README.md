@@ -210,7 +210,7 @@ build\bin\Release\llama-server.exe `
   --spec-draft-n-max 2 `
   --mmproj C:\models\gemma-4-mmproj.gguf `
   -ngl 999 -ngld 999 --n-cpu-moe 14 `
-  -ctk turbo4 -ctv turbo2 -ctkd turbo3 -ctvd turbo3 `
+  -ctk turbo4 -ctv turbo3 -ctkd turbo3 -ctvd turbo3 `
   -fa on --context-shift --reasoning off
 ```
 
