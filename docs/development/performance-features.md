@@ -90,7 +90,10 @@ Current CLI:
 `--spec-draft-auto` (server, off by default) picks the draft length of every verify
 window between `--spec-draft-n-min` and min(`--spec-draft-auto-max`, `--spec-draft-n-max`)
 from measured acceptance per position and window times; set `--spec-draft-n-max` to the
-widest window worth trying (buffers are sized for it). Details:
+widest window worth trying (buffers are sized for it). Each window's draft also stops where
+the drafter's confidence per token, calibrated against its outcomes, no longer pays for the
+token's verify and draft time (`--no-spec-draft-auto-gate` turns that off; drafters without a
+confidence, the n-gram ones, are not gated). Details:
 [`spec-auto-and-stream-prefetch.md`](spec-auto-and-stream-prefetch.md).
 
 ```text

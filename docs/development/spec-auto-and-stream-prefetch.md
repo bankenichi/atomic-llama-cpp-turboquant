@@ -2,7 +2,8 @@
 
 Written by an AI agent (Claude Opus 5.5) on `feat/spec-auto-stream-prefetch` from `main` `611506042`; the controller
 was reworked after its first GPU measurement on `feat/spec-auto-v2` from `b86568ef5` (section 1, "Round 2"), and its
-cost and decision layers again after the second on `feat/spec-auto-v3` from `5390ab87e` ("Round 3"). Two speed
+cost and decision layers again after the second on `feat/spec-auto-v3` from `5390ab87e` ("Round 3"), and it gained the
+drafter's confidence gate on `feat/spec-auto-v5` from `4e4672756` ("Round 5"). Two speed
 features: the server picks the draft length of every verify window from measurements (`--spec-draft-auto`), and a
 streamed n-gram table (`--lazy-mode stream`) reads a prompt's next ubatch's rows while the current ubatch computes.
 
@@ -450,6 +451,118 @@ tokens: every DFlash run on this pair, without a rollover too, leaves them at th
 that the batched verification decides otherwise on CPU, so the equality check is rebuild against shift. Making the
 M-RoPE draft KV shift natively is the proper fix, a separate item.
 
+### Round 5: the drafter's confidence, token by token
+
+Round 4 on the GPU passed the relaxed gate on eight setups, but where the best fixed length depends on the content it
+gave back what it could earn. 24 prompts in four interleaved categories x 160 tokens, reasoning on, tok/s:
+
+| setup | best fixed overall | per category, best fixed | auto, two runs | auto per category |
+|---|---:|---|---:|---|
+| Qwen3.6-35B-A3B, native MTP, experts of 28 layers on the host | n3 98.6 | code n2 95.3, structured n4 100.2, maths n3 106.6, prose n3 95.8 | 96.2 / 94.4 | code 89.8 / 91.2, prose 91.7 / 89.2 |
+| Gemma-4 26B-A4B + MTP head, experts of 14 layers on the host | n3 93.8 | code n3 96.9, structured n4 99.7, maths n4 109.5, prose n2 85.1 | 93.4 / 93.1 | prose 80.8 / 76.3 |
+
+Auto sat at width 4-5 and stepped down too slowly on low-acceptance text: content changes within a request
+(reasoning, a code block, prose), and an acceptance estimate over a request's last ~48 windows follows it late. A
+per-content pick was worth ~4-5 % over auto on both. On these setups every verified token costs 3.5-5 ms of a ~30 ms
+window (host-RAM experts), so a token drafted where the drafter guesses costs real time.
+
+**The gate** (`common_spec_gate`, `--spec-draft-auto-gate`, on with `--spec-draft-auto`). Each window's draft stops
+where the drafter's own confidence per token stops paying, decided token by token:
+
+- **Confidence.** draft-simple, EAGLE-3 and MTP: the drafted token's probability among the drafter's candidates (the
+  top one's under greedy); DFlash: the top probability per block position; DFlash2 and LiliCorr: the chosen
+  candidate's softmax among the selector's top k (along the lattice path); DSpark: its confidence head where the GGUF
+  has one, else the top probability. The n-gram drafters have none and are not gated. `--spec-draft-p-min` still
+  applies as a floor. MTP's chained draft (off by default) cannot stop at a token and is not used with the gate.
+- **Calibration.** A confidence is not an acceptance: per confidence bin (12, finer near 1) the controller averages the
+  outcomes of the tokens whose outcome is known (the verified ones up to the first rejection; then, when every verified
+  token was accepted, a shadow token or the first token the gate computed and left out, compared with the target's
+  next token as a shadow is) over ~256 samples, from a prior of the bin's own confidence, made non-decreasing over the
+  bins. An overconfident drafter is learned within a few hundred tokens (`test-spec-auto`: a drafter reporting sqrt(a)
+  for a token accepted with probability a, every bin within 0.08).
+- **The rule.** A window's tokens over its time is best when each token's chance that it and every token before it
+  are accepted, Q_k (the product of the calibrated acceptances), beats R* times what it costs: the slot's long-run
+  rate R* (tokens over time of its last ~512 timed windows: maximising tokens over time across texts is maximising
+  tokens - R* x time in each) times the token's verify time (width k -> k + 1), its draft step for an autoregressive
+  drafter, and, for a draft cut below the cap, the switch penalty twice (away from the cap's shape and back). An
+  autoregressive drafter keeps or stops token by token with a look-ahead over the next tokens (a value function over Q
+  on a grid of 33 points, from the cap down, with the distribution of confidences seen at each position); a block
+  drafter, which computes every token in one pass, keeps the best prefix of its block (its further draft steps are
+  free). The thresholds are recomputed at every window (2.8 us at a cap of 6, 8.9 at 16).
+- **When.** Only while the confidence predicts: its skill (one less the ratio of the calibration's squared error to
+  that of the outcomes' mean, each prediction made before its outcome is learnt) at least 0.03 over ~256 samples,
+  after 64; and only once the costs a cut saves and pays are measured (two verify widths with settled windows, three
+  switch-penalty episodes). Before that the line's prior prices a width at a quarter of a window, and a block drafter
+  on flat costs cut its drafts for nothing at every request start (the replay: -1 to -4 points per affected seed).
+- **Its cap.** While gating, the draft's cap is one past the controller's width: the position past it, which shadow
+  drafts sample now and then, is verified whenever its token pays. A cap at the longest width drafted too far on the
+  replay's prose and code, where a noisy confidence keeps tokens it should not (code 97.6 % of its best).
+
+**A short memory of acceptance, asymmetric.** Besides the request's moving average over ~48 windows (near ties must not
+flip on noise; a move up is judged on it as before), a recent one over ~16 windows gives a fast way down: a move to a
+shorter length passes on it alone when its gain beats one standard error of its wider evidence plus 2 % (a near tie
+must not trigger it). The windows' block stays 4 (2 lost 1.2 points on the student: more decisions on noise).
+
+**Deviations from the brief, disclosed.** The brief asked for acceptance from a short sliding window instead of per-
+request or per-session averages. On the replay's interleaved requests, carrying the last request's estimates into the
+next one (instead of restarting them) cost 2-3 points (the student 98.4 -> 95.6-96.4 %, BF16 98.5 -> 96.2 %): a new
+request is a new text, and the last one's tail is a poor guess of it. So both request estimates restart with each
+request as before, the slot's last ~33-66 windows (weight 4) bridge its start, and a request's first width still comes
+from the slot's long run of acceptance (over several requests). Only the costs and the gate's calibration and R* keep
+a long memory otherwise. A move up is not throttled (every second decision cost 0.3 points with no gain on the content
+sessions).
+
+**Replay.** Profiles per category from the round-4 runs above (p_1 = the accepted tokens per window at n1, p_k = b
+delta^(k-2) fitted to n2-n4, the costs fitted so that every fixed length's replayed rate equals the measured one; per
+category within 1-3 %), and two block drafters for the gate's block cut (Bonsai 27B + DSpark, best n4; Qwen3.8-27B +
+DFlash2, best n6). Sessions: 24 requests x 160 tokens, the categories interleaved as measured; 12 requests of four
+segments each (every category once, 32-96 tokens each, in rotating order: content changes within a request); 4 long
+requests of 16 segments. The drafter's confidence is modelled, not measured: a token's acceptance varies around the
+profile's p_k as Beta(kappa p_k, kappa (1 - p_k)), the confidence is logit(c) = gamma logit(a) + N(0, sigma^2); the
+default is moderate (kappa 3, sigma 0.6, gamma 1.3: overconfident, skill ~0.25), with stronger (kappa 1.5, sigma 0.3),
+weaker (kappa 8, sigma 1.2), an uninformative one (c from an independent draw) and none. The fixed lengths draft
+without a gate, so their rates are the profiles' whatever the model. GPU-like costs (10 % noise, outliers, the measured
+switch penalties: ~0 / 0.5 ms on the two MTP setups, 2.6 / 2.4 ms on the block drafters), 32 seeds, token-weighted:
+
+| setup | session | confidence | best fixed | oracle | auto (gate) | no gate | code | structured | maths | prose | skill |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| qwen3.6 mtp | per request | moderate | n3 93.1 | 93.9 | **94.2 (101.2 %)** | 91.8 (98.6 %) | 91.0 (99.5 % of n2) | 96.9 (101.2 % of n4) | 100.3 (100.7 % of n3) | 89.5 (100.0 % of n2) | 0.259 |
+| qwen3.6 mtp | within requests | moderate | n3 93.5 | 94.1 | **93.7 (100.2 %)** | 92.1 (98.5 %) | 90.9 (99.4 % of n2) | 96.0 (100.1 % of n4) | 100.1 (99.8 % of n3) | 88.3 (99.6 % of n2) | 0.247 |
+| qwen3.6 mtp | long requests | moderate | n3 93.7 | 94.2 | **94.2 (100.5 %)** | 92.6 (98.7 %) | 91.4 (99.1 % of n2) | 96.4 (100.6 % of n4) | 100.2 (99.7 % of n3) | 88.6 (99.5 % of n2) | 0.233 |
+| qwen3.6 mtp | within requests | strong | n3 93.6 | 93.7 | **96.0 (102.5 %)** | 92.2 (98.5 %) | 92.6 (100.8 % of n2) | 98.8 (103.6 % of n4) | 102.2 (102.2 % of n3) | 90.9 (102.6 % of n2) | 0.408 |
+| qwen3.6 mtp | within requests | weak | n3 93.6 | 94.2 | **92.1 (98.4 %)** | 91.9 (98.3 %) | 88.6 (96.6 % of n2) | 94.7 (98.9 % of n4) | 99.2 (98.4 % of n4) | 86.4 (97.0 % of n2) | 0.079 |
+| qwen3.6 mtp | within requests | uninformative | n3 93.2 | 94.4 | **91.9 (98.6 %)** | 91.9 (98.6 %) | 89.6 (97.9 % of n2) | 93.5 (97.6 % of n4) | 97.5 (97.4 % of n4) | 87.0 (97.5 % of n2) | 0.000 |
+| qwen3.6 mtp | within requests | no confidence | n3 93.6 | 94.3 | **92.4 (98.7 %)** | 92.4 (98.7 %) | 90.0 (97.9 % of n2) | 93.7 (98.3 % of n3) | 98.1 (97.1 % of n4) | 87.9 (98.9 % of n2) | 0.000 |
+| gemma-4 mtp | per request | moderate | n3 88.7 | 91.4 | **92.3 (104.0 %)** | 89.0 (100.3 %) | 91.9 (101.8 % of n4) | 96.0 (102.5 % of n4) | 108.4 (100.5 % of n5) | 77.9 (98.9 % of n2) | 0.270 |
+| gemma-4 mtp | within requests | moderate | n3 89.3 | 92.5 | **91.7 (102.7 %)** | 87.9 (98.4 %) | 91.2 (100.1 % of n4) | 95.4 (100.8 % of n4) | 105.7 (97.8 % of n5) | 77.4 (98.4 % of n2) | 0.243 |
+| gemma-4 mtp | long requests | moderate | n3 89.6 | 93.1 | **92.7 (103.5 %)** | 88.3 (98.5 %) | 92.8 (101.0 % of n4) | 96.2 (102.6 % of n5) | 106.4 (97.8 % of n5) | 77.9 (98.6 % of n2) | 0.256 |
+| gemma-4 mtp | within requests | strong | n3 89.4 | 92.2 | **95.9 (107.3 %)** | 88.0 (98.4 %) | 97.3 (107.0 % of n4) | 99.1 (105.1 % of n4) | 109.7 (101.5 % of n5) | 80.3 (102.3 % of n2) | 0.414 |
+| gemma-4 mtp | within requests | weak | n3 89.5 | 92.4 | **89.3 (99.7 %)** | 88.0 (98.3 %) | 90.2 (98.8 % of n4) | 93.3 (98.8 % of n4) | 102.8 (95.4 % of n5) | 73.9 (93.8 % of n2) | 0.084 |
+| gemma-4 mtp | within requests | uninformative | n4 89.2 | 92.3 | **87.5 (98.0 %)** | 87.4 (98.0 %) | 88.5 (96.6 % of n4) | 90.5 (95.9 % of n4) | 96.7 (89.5 % of n5) | 75.5 (96.4 % of n2) | 0.005 |
+| gemma-4 mtp | within requests | no confidence | n3 89.5 | 92.4 | **87.9 (98.2 %)** | 87.9 (98.2 %) | 88.9 (97.5 % of n4) | 90.6 (96.2 % of n4) | 98.6 (90.4 % of n5) | 75.3 (95.6 % of n2) | 0.000 |
+| bonsai dspark | per request | moderate | n4 172.2 | 172.2 | **169.6 (98.5 %)** | 169.2 (98.3 %) | 161.1 (96.9 % of n4) | 172.3 (99.2 % of n4) | 197.7 (99.5 % of n4) | 153.3 (98.6 % of n4) | 0.245 |
+| bonsai dspark | within requests | moderate | n4 174.5 | 174.5 | **171.0 (98.0 %)** | 169.8 (97.3 %) | 165.0 (97.9 % of n4) | 173.6 (98.5 % of n4) | 196.3 (97.6 % of n4) | 152.3 (98.0 % of n4) | 0.247 |
+| bonsai dspark | long requests | moderate | n4 176.0 | 176.0 | **172.1 (97.8 %)** | 169.8 (96.5 %) | 167.0 (98.1 % of n4) | 173.9 (97.8 % of n4) | 197.7 (97.6 % of n4) | 151.8 (97.7 % of n4) | 0.252 |
+| qwen3.8 dflash2 | per request | moderate | n6 136.6 | 136.6 | **135.0 (98.8 %)** | 135.0 (98.8 %) | 126.7 (96.5 % of n6) | 137.5 (99.3 % of n6) | 175.0 (100.0 % of n6) | 114.3 (99.8 % of n6) | 0.250 |
+| qwen3.8 dflash2 | within requests | moderate | n6 138.9 | 138.9 | **136.3 (98.2 %)** | 136.2 (98.1 %) | 129.1 (96.3 % of n6) | 139.6 (99.2 % of n6) | 172.9 (98.9 % of n6) | 113.2 (98.7 % of n6) | 0.236 |
+| qwen3.8 dflash2 | long requests | moderate | n6 140.6 | 140.6 | **138.4 (98.4 %)** | 138.3 (98.4 %) | 131.9 (97.0 % of n6) | 139.7 (100.0 % of n6) | 175.3 (98.0 % of n6) | 114.1 (98.7 % of n6) | 0.257 |
+
+The round's gate (Qwen3.6 and Gemma-4, moderate confidence): at least the best single fixed length over the mixed
+sessions, and prose and code within 2 % of their own best fixed length: met on every session (Qwen3.6 100.2-101.2 %,
+code and prose 99.1-100.0 % of their best; Gemma-4 102.7-104.0 %, code 100.1-101.8 %, prose 98.4-98.9 %). Without the
+gate the same controller gives 98.4-100.3 %. The claim rests on the confidence: a weak one gains ~0-1.4 points, an
+uninformative one or none gives exactly the no-gate result (the skill test), a sharp one 2.5-7 points. The GPU jobs
+record each window's confidences and outcomes (below) to measure the real one. The block drafters' verify is nearly
+flat, so the gate has little to cut there: within -0.1 to +1.3 points of no gate. Elsewhere nothing moved below round
+4: the replay cases above (incumbent 98.9 %, student 98.4 %, incumbent -> student 98.2 %, Qwen Q4 / Granite 96.4 /
+95.3 % of no draft, BF16 98.7 %), the off-and-back, quit, drift and estimate tests.
+
+**Trace.** `LLAMA_SPEC_AUTO_TRACE=<file>` appends a JSON line per window: slot, request, width, the plan (verify and
+request lengths), drafted, verified and accepted tokens, the shadow and left-out outcomes, the draft's confidences (the
+drafted tokens, then any the gate computed and left out) and the draft and window times. With `--no-spec-draft-auto-gate`
+the confidences are recorded without cutting: an unbiased sample of a drafter's calibration at the controller's
+widths.
+
 ### Logs
 
 At the end of a request: `spec auto: windows by draft length: 0:3 1:120 2:5; now 1` (info). Every 10 s of use, and at
@@ -459,7 +572,10 @@ own with its sample count), the drafted share per position, the verify time per 
 count (the estimate used, then in brackets each width's own settled samples and location where it has any), and the
 predicted tok/s of every length. Round 4: the end-of-request line adds the draft context's catch-ups (`draft
 catch-ups 3 (412 tokens)`), and the estimates add whether drafting is off (with the next burst and the back-off), the
-quits and bursts, and the shadow drafts' share of the time at width 0 with their measured cost each.
+quits and bursts, and the shadow drafts' share of the time at width 0 with their measured cost each. Round 5: the
+estimates add the gate (windows gated of those with confidences, the skill and the outcomes it rests on, tokens kept
+and left out, the calibrated acceptance per confidence bin, prior-only bins in brackets), and the acceptance per
+position shows the slot's, the request window's and the recent window's estimates (`window`, `recent`).
 
 ### Cost
 
@@ -470,7 +586,9 @@ a 9-60 ms window. Shadow drafts cost one draft step in 5 % of the windows once s
 close (at most 0.5 % of the time; at width 0 at most 3 %); the draft context also processes that step (its KV rows past
 the verified ones are dropped as for any rejected draft token), and an MTP chained draft runs a chain one step longer,
 whose graph shape differs from the plain window's. Probes cost the rate difference of a neighbouring width for 8 windows
-and two switch penalties now and then.
+and two switch penalties now and then. Round 5: the gate's thresholds at every window, 2.8 us at a cap of 6 and 8.9 us
+at 16 (`test-spec-auto`); an autoregressive drafter computes one token past the last it keeps (its confidence decides),
+as a p-min stop does.
 
 ### Tests
 
@@ -511,6 +629,11 @@ and two switch penalties now and then.
   tokens; two slots generating at once complete; a context shift after the slot quit catches the draft context up
   first (logged) and gives the no-draft run's tokens; draft-mtp pinned to width 3 under a cap of 6 gives the same
   tokens and draft statistics as fixed n3, request by request. `test-dspark-legacy`: the rebuild rollover's plan.
+- Round 5: the gate's step and cut; the controller's calibration of an overconfident drafter (every bin within 0.08,
+  skill 0.26) and the skill test that keeps an uninformative confidence from gating (skill 0.003, no window gated);
+  the gate's cost; the content sessions (gated, above). Server: `test_draft_auto_gate_trace`, the gate on and off with
+  the trace: the tokens equal the no-draft run's, every window's line parses, every drafted token has its confidence,
+  nothing is left out with the gate off.
 
 ### Limits
 
@@ -537,6 +660,12 @@ and two switch penalties now and then.
   above), as for every existing draft-vs-no-draft test.
 - `--spec-draft-n-min` above the longest live length discards every draft (warned at start).
 - Model-free: it does not know about an expert cache's hit rate; it measures the window times that result.
+- Round 5: what the gate earns depends on how well a drafter's confidence predicts acceptance: modelled in the replay,
+  measured by the GPU traces. Its calibration is one table for every position and text (~256 samples of memory), and
+  its look-ahead assumes the next tokens' confidences are distributed as at that position lately (positions computed
+  only when the gate went on: a little optimistic). A cut below the cap pays the switch penalty twice in its cost, so
+  on near-flat verify costs (a block drafter on the card) it rarely cuts. A request's first windows are not gated until
+  the costs are measured (two widths, three switch episodes) and the confidence has proven itself (64 outcomes).
 
 ## 2. Reading a streamed table ahead (`--lazy-mode stream`)
 

@@ -133,7 +133,10 @@ changes, require:
 - `--spec-draft-auto` (server, off by default) picks the draft length of every
   verify window from measured acceptance and window times, up to
   `--spec-draft-n-max`; greedy texts can then differ between runs at near-ties
-  (`docs/development/spec-auto-and-stream-prefetch.md`).
+  (`docs/development/spec-auto-and-stream-prefetch.md`). With it, each draft
+  stops where the drafter's calibrated confidence per token no longer pays
+  (`--no-spec-draft-auto-gate` turns that off); `LLAMA_SPEC_AUTO_TRACE=<file>`
+  writes a JSON line per verify window.
 - `--reasoning off` is useful for clients that do not want thinking output.
 
 ## Documentation map
