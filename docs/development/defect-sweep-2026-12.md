@@ -60,6 +60,9 @@ library: 0 of 2 with an F16 cache).
 
 ## CI
 
+- **No push build of `main`.** `main` only fast-forwards to a head a dispatch run has already built, so its push build
+  repeated that run (the push of this round's head: 19 min, the same result as the dispatch at the same commit). The
+  push trigger keeps `integration/**` and `int/**`; a run on `main` is a manual dispatch. (Added after the review.)
 - **Compiler cache.** The push run of `332742de2` failed after 32 s: `ggml-org/ccache-action` unpacks the Windows
   ccache zip with `unzip` from Git's shell, which `windows-2022` image `20261207.389.1` no longer has (exit 127); the
   dispatch run of the same commit an hour earlier had image `20261129.381.1`. The workflow now installs the same

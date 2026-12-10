@@ -42,8 +42,9 @@ on:
         required: false
         default: '61-real;120a-real'
   push:
+    # not main: main only moves by fast-forward to a head this workflow has already built by dispatch, so a push
+    # build of main repeated that run (about 20 minutes of runner time each); dispatch a run on main when needed
     branches:
-      - main
       - 'integration/**'
       - 'int/**'
     # only changes that can change the binaries; documentation-only pushes do not build
