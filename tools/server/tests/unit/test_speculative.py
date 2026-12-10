@@ -358,6 +358,72 @@ def test_draft_auto_lags_draft_model():
     assert sum(c for _, c in counts) > 0, lines    # ... and a later draft call caught it up within a request
 
 
+@pytest.mark.parametrize("gate", [True, False])
+def test_draft_auto_gate_trace(gate: bool):
+    # --spec-draft-auto's confidence gate (on by default; --no-spec-draft-auto-gate) cuts each draft where the drafter's
+    # confidence per token no longer pays; it never changes the output (greedy: the target's own tokens). With
+    # LLAMA_SPEC_AUTO_TRACE every window is a JSON line: the draft's confidences (the drafted tokens, then any the gate
+    # computed and left out), the outcome and the times; the per-request log line counts the gate's windows
+    import json
+    import os
+    import tempfile
+    global server
+    prompts = [
+        "I believe the meaning of life is",
+        "Once upon a time there was a little girl who",
+    ]
+
+    def request(prompt: str) -> dict:
+        return {"prompt": prompt, "temperature": 0.0, "top_k": 1, "n_predict": 160, "return_tokens": True}
+
+    server.model_draft = None  # the reference: no draft
+    server.spec_type = None
+    server.start()
+    reference = []
+    for prompt in prompts:
+        res = server.make_request("POST", "/completion", data=request(prompt))
+        assert res.status_code == 200
+        reference.append(res.body["tokens"])
+    server.stop()
+
+    create_server()
+    server.spec_draft_n_min = None
+    server.spec_draft_auto = True
+    server.spec_draft_auto_gate = gate
+    fd, trace = tempfile.mkstemp(suffix=".jsonl")
+    os.close(fd)
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
+    os.environ["LLAMA_SPEC_AUTO_TRACE"] = trace
+    try:
+        server.start()
+        for _ in range(2):
+            for prompt, tokens in zip(prompts, reference):
+                res = server.make_request("POST", "/completion", data=request(prompt))
+                assert res.status_code == 200
+                assert res.body["tokens"] == tokens
+        _wait_log(server.log_path, "spec auto: windows by draft length:", 2 * len(prompts))
+        server.stop()
+    finally:
+        del os.environ["LLAMA_SPEC_AUTO_TRACE"]
+    with open(trace, encoding="utf-8") as f:
+        windows = [json.loads(line) for line in f if line.strip()]
+    os.remove(trace)
+    os.remove(server.log_path)
+    assert len(windows) > 50, len(windows)
+    drafted = [w for w in windows if w["drafted"] > 0]
+    assert drafted, "no window drafted"
+    for w in windows:
+        assert 0 <= w["accepted"] <= w["verified"] <= w["n_verify"] <= w["n_req"], w
+        assert w["drafted"] <= w["n_req"], w
+        assert all(0.0 <= c <= 1.0 for c in w["conf"]), w
+        # every drafted token has its confidence (draft-simple's top probability)
+        assert len(w["conf"]) >= min(w["drafted"], 16), w
+        assert w["excl"] in (-1, 0, 1) and w["shadow"] in (-1, 0, 1), w
+        if not gate:
+            assert w["excl"] == -1, w  # nothing is left out without the gate
+
+
 def test_draft_auto_continued_prompt():
     # a request that continues the last one (its prompt is the last prompt and answer, then more): the draft context
     # left behind at the last request's end catches up the reused positions when this one starts; the output is the

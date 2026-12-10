@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-auto.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -46,6 +47,34 @@
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
+// --spec-draft-auto round 5: a drafted token's confidence for the gate (its probability among the drafter's candidates;
+// the top one's when it is not among the first few)
+static float common_spec_conf_of(const llama_token_data_array * cur_p, llama_token id) {
+    const size_t n = std::min<size_t>(cur_p->size, 32);
+    for (size_t i = 0; i < n; ++i) {
+        if (cur_p->data[i].id == id) {
+            return cur_p->data[i].p;
+        }
+    }
+    return cur_p->size > 0 ? cur_p->data[0].p : 0.0f;
+}
+
+// a block drafter's draft through the gate: the best prefix of its tokens within the window's cap
+static void common_spec_gate_cut(const common_speculative_draft_params & dp, llama_tokens & result,
+                                 const std::vector<float> & conf) {
+    if (!dp.gate || result.empty()) {
+        return;
+    }
+    int32_t n = (int32_t) std::min(result.size(), conf.size());
+    if (dp.n_max > 0) {
+        n = std::min<int32_t>(n, dp.n_max);
+    }
+    const int32_t keep = dp.gate->cut(conf.data(), result.data(), n);
+    if (keep < n) {
+        result.resize(keep);
+    }
+}
+
 // ARC-LAB: LLAMA_MTP_DRAFT_LOG=<file> appends one JSON line per MTP draft step (position predicted, depth, top 3 candidates
 // with probabilities, whether p_min stopped the draft) plus a "begin" line per request, for offline acceptance / tree
 // simulation (arctune, 2026-10-05).
@@ -1430,6 +1459,18 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     continue;
                 }
 
+                // --spec-draft-auto: the window's confidence gate keeps the token while it pays
+                int32_t gate_go = 2;
+                if (auto * g = dparams.at(seq_id).gate) {
+                    gate_go = g->step(common_spec_conf_of(cur_p, id), id);
+                    if (gate_go == 0) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+
+                        continue;
+                    }
+                }
+
                 common_sampler_accept(smpl, id, true);
 
                 auto & dp = dparams.at(seq_id);
@@ -1441,7 +1482,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if ((params.n_max <= (int) result.size()) ||
+                if ((params.n_max <= (int) result.size()) || gate_go == 1 ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -1965,6 +2006,18 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                     continue;
                 }
 
+                // --spec-draft-auto: the window's confidence gate keeps the token while it pays
+                int32_t gate_go = 2;
+                if (auto * g = dparams.at(seq_id).gate) {
+                    gate_go = g->step(cur_p->data[0].p, id);
+                    if (gate_go == 0) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+
+                        continue;
+                    }
+                }
+
                 common_sampler_accept(smpl, id, true);
 
                 auto & dp = dparams.at(seq_id);
@@ -1972,7 +2025,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size() ||
+                if (params.n_max <= (int) result.size() || gate_go == 1 ||
                         (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -2144,6 +2197,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     bool is_dspark = false;
+    bool dspark_conf = false; // the DSpark draft has a confidence head (the gate reads it)
     bool prompt_lookup = false;
     std::vector<llama_tokens> lookup_prompts;
     int32_t selector_beam_width = 1;
@@ -2346,14 +2400,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         GGML_ASSERT(mask_token_id != LLAMA_TOKEN_NULL &&
                     "draft model has no mask token: check tokenizer.ggml.mask_token_id and tokenizer.ggml.model (a 'none' stub skips the vocab) in the GGUF");
 
-        if (is_dspark && this->params.p_min > 0.0f) {
+        if (is_dspark) {
             char buf[16] = {};
             const bool has_conf =
                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
                 std::strcmp(buf, "true") == 0;
-            if (!has_conf) {
+            if (!has_conf && this->params.p_min > 0.0f) {
                 throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
             }
+            // --spec-draft-auto's gate reads the confidence head where there is one, else the top probability
+            dspark_conf = has_conf;
         }
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
@@ -3034,11 +3090,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         beams = std::move(expanded);
                     }
                     int32_t predecessor = 0;
+                    std::vector<float> gate_conf;
                     for (size_t step = 0; step < beams.front().slots.size(); ++step) {
                         const float * row    = lattice + (size_t) (beg + step + 1) * n_embd_dec;
                         const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
                         const int32_t slot   = beams.front().slots[step];
-                        if (params.p_min > 0.0f) {
+                        if (params.p_min > 0.0f || dp.gate) {
                             float sum = 0.0f;
                             for (int32_t k = 0; k < selector_top_k; ++k) {
                                 sum += std::exp(scores[k] - scores[slot]);
@@ -3046,10 +3103,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             if (1.0f / sum < params.p_min) {
                                 break;
                             }
+                            gate_conf.push_back(1.0f / sum);
                         }
                         result.push_back((llama_token) row[slot]);
                         predecessor = slot;
                     }
+                    common_spec_gate_cut(dp, result, gate_conf);
                     if (result.size() < (size_t) params.n_min) {
                         result.clear();
                     }
@@ -3071,6 +3130,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 std::vector<float>   probs;
                 std::vector<int32_t> sorted_idx;
+                std::vector<float>   gate_conf;
 
                 int32_t predecessor = 0;
                 for (int32_t i = 1; i < (is_dflash2 ? n_block_tokens : params.n_max + 1); ++i) {
@@ -3080,7 +3140,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     predecessor = (int32_t) std::distance(scores,
                             std::max_element(scores, scores + top_k));
-                    if (params.p_min > 0.0f || sample) {
+                    if (params.p_min > 0.0f || sample || dp.gate) {
                         // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                         probs.resize(top_k);
                         float sum = 0.0f;
@@ -3095,6 +3155,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             probs[k] /= sum;
                         }
                     }
+
                     if (sample) {
                         // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
                         sorted_idx.resize(top_k);
@@ -3119,7 +3180,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                         }
                     }
+                    if (dp.gate) {
+                        // the chosen candidate's softmax among the selector's top k (the sampled one's when sampling)
+                        gate_conf.push_back(probs.empty() ? 1.0f : probs[predecessor]);
+                    }
                     result.push_back((llama_token) row[predecessor]);
+                }
+
+                common_spec_gate_cut(dp, result, gate_conf);
+                if (sample && dp.result_q->size() > result.size()) {
+                    dp.result_q->resize(result.size());
                 }
 
                 if (result.size() < (size_t) params.n_min) {
@@ -3131,9 +3201,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
+            std::vector<float> gate_conf;
             if (is_dspark) {
                 // DSpark: read from the first draft slot, truncate below the confidence threshold
-                const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+                const float * conf = params.p_min > 0.0f || (dp.gate && dspark_conf) ?
+                    llama_get_embeddings_nextn(ctx_dft) : nullptr;
                 // bonus-anchor drafts read the mask positions only, like DFlash
                 const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
@@ -3154,6 +3226,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
 
                     const llama_token id = cur_p->data[0].id;
+
+                    if (dp.gate) {
+                        gate_conf.push_back(conf ? conf[(size_t) idx * n_embd_dec] : cur_p->data[0].p);
+                    }
 
                     common_sampler_accept(smpl, id, true);
 
@@ -3178,11 +3254,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         break;
                     }
 
+                    if (dp.gate) {
+                        gate_conf.push_back(cur_p->data[0].p);
+                    }
+
                     common_sampler_accept(smpl, id, true);
 
                     result.push_back(id);
                 }
             }
+
+            // --spec-draft-auto: the window's confidence gate keeps the block's best prefix
+            common_spec_gate_cut(dp, result, gate_conf);
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
@@ -3530,6 +3613,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto & dp      = dparams[0];
         auto & d       = deferred[0];
         if (!dp.drafting || d.catchup_failed) {
+            return false;
+        }
+        // --spec-draft-auto's confidence gate stops token by token: the loop
+        if (dp.gate && dp.gate->on) {
             return false;
         }
 
@@ -4152,6 +4239,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
+                // --spec-draft-auto: the window's confidence gate keeps the token while it pays
+                int32_t gate_go = 2;
+                if (auto * g = dparams.at(seq_id).gate) {
+                    gate_go = g->step(common_spec_conf_of(cur_p, id), id);
+                    if (gate_go == 0) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+
+                        continue;
+                    }
+                }
+
                 common_sampler_accept(smpl, id, true);
 
                 auto & dp = dparams.at(seq_id);
@@ -4164,7 +4263,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // the global cap (with LAB_SPEC_DRAFT_N_MAX) and the caller's per-draft cap (the server's depth-dependent draft size)
-                if (std::min((int) params.n_max, common_lab_knob("LAB_SPEC_DRAFT_N_MAX", params.n_max)) <= (int) result.size() ||
+                if (gate_go == 1 || std::min((int) params.n_max, common_lab_knob("LAB_SPEC_DRAFT_N_MAX", params.n_max)) <= (int) result.size() ||
                         (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;

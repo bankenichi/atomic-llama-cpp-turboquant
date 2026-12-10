@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+struct common_spec_gate;
+
 struct common_speculative;
 
 // Real media has different implications for each speculative algorithm. Keep
@@ -215,6 +217,11 @@ struct common_speculative_draft_params {
     // n_max is the live draft length of this window (--spec-draft-auto): drafters that run a fixed number of steps
     // regardless of the cap (the MTP chained draft) stop at it too. Without it the cap only truncates the result.
     bool n_max_live = false;
+
+    // the window's confidence gate (--spec-draft-auto, common/speculative-auto.h): drafters with a confidence per
+    // token report it and stop where the gate says (autoregressive: token by token; block drafters: the block's best
+    // prefix); nullptr: no gate. The n-gram drafters have no confidence and ignore it
+    common_spec_gate * gate = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

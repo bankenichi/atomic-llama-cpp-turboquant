@@ -4403,6 +4403,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_AUTO"));
     add_opt(common_arg(
+        {"--spec-draft-auto-gate"},
+        {"--no-spec-draft-auto-gate"},
+        string_format("with --spec-draft-auto: stop each draft where the drafter's confidence per token no longer pays "
+                      "(draft-simple, EAGLE-3, MTP, DFlash, DFlash2 and DSpark; the threshold follows the measured "
+                      "rate, costs and the confidence's calibration; --spec-draft-p-min still applies as a floor) "
+                      "(default: %s)",
+                      params.speculative.draft.auto_gate ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.auto_gate = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_AUTO_GATE"));
+    add_opt(common_arg(
         {"--spec-draft-auto-max"}, "N",
         string_format("longest draft --spec-draft-auto picks, capped by --spec-draft-n-max (default: %d)",
                       params.speculative.draft.auto_max),

@@ -327,6 +327,7 @@ struct server_slot {
     struct spec_auto_state {
         common_spec_auto_window w;                 // the window, filled as it runs
         llama_token shadow  = LLAMA_TOKEN_NULL;    // the draft token past the verified ones
+        llama_token excl    = LLAMA_TOKEN_NULL;    // the first token the confidence gate left out
         int64_t     t0      = 0;                   // the window's start
         int         task_id = -1;                  // the request it belongs to
         double      t_catch_up = 0.0;              // ms the draft context took to catch up before this window's draft
@@ -335,6 +336,7 @@ struct server_slot {
         bool        shared  = false;               // the draft call served other slots too
     } spec_auto_win;
     std::vector<int32_t> spec_auto_hist;           // this request's windows by verify length
+    common_spec_gate spec_gate;                    // the window's confidence gate (the drafter applies it)
     int64_t spec_auto_t_log = 0;                   // the last periodic log line
     bool    spec_auto_shadow = true;               // shadow drafts allowed by the drafters (see the slot init)
 
@@ -427,6 +429,7 @@ struct server_slot {
         }
         a.w.t_window_ms = task && a.task_id == task->id ? (now - a.t0) / 1000.0 : -1.0;
         spec_auto->observe(a.w);
+        spec_auto_trace(a);
         a.done = false;
         // the estimates every 10 s of use (-lv 4)
         if (now - spec_auto_t_log > 10*1000*1000) {
@@ -435,11 +438,38 @@ struct server_slot {
         }
     }
 
+    // LLAMA_SPEC_AUTO_TRACE=<file>: one JSON line per window (the plan, the draft's confidences, the outcome, the
+    // times) for offline replays of the controller and the gate's calibration
+    static FILE * spec_auto_trace_file() {
+        static FILE * f = [] {
+            const char * p = std::getenv("LLAMA_SPEC_AUTO_TRACE");
+            return p && *p ? std::fopen(p, "a") : nullptr;
+        }();
+        return f;
+    }
+
+    void spec_auto_trace(const spec_auto_state & a) const {
+        FILE * f = spec_auto_trace_file();
+        if (!f) {
+            return;
+        }
+        std::string c;
+        for (int32_t k = 0; k < a.w.n_conf; ++k) {
+            c += string_format(k ? ",%.4f" : "%.4f", (double) a.w.conf[k]);
+        }
+        fprintf(f, "{\"slot\": %d, \"task\": %d, \"width\": %d, \"n_verify\": %d, \"n_req\": %d, \"drafted\": %d, "
+                "\"verified\": %d, \"accepted\": %d, \"shadow\": %d, \"excl\": %d, \"conf\": [%s], \"t_draft\": %.3f, "
+                "\"t_window\": %.3f, \"cost_ok\": %d}\n", id, a.task_id, spec_auto->width(), a.w.n_verify, a.w.n_req,
+                a.w.n_drafted, a.w.n_verified, a.w.n_accepted, a.w.shadow, a.w.excl, c.c_str(), a.w.t_draft_ms,
+                a.w.t_window_ms, a.w.cost_ok ? 1 : 0);
+        fflush(f);
+    }
+
     // plan this step's window: the draft length to ask for (0: decode without a draft this step)
     int32_t spec_auto_plan(int32_t limit, bool shadow_ok, int64_t now) {
         auto & a = spec_auto_win;
         a = {};
-        const auto plan = spec_auto->plan(limit, shadow_ok);
+        const auto plan = spec_auto->plan(limit, shadow_ok, &spec_gate);
         a.w.n_verify = plan.n_verify;
         a.w.n_req    = plan.n_req;
         a.t0         = now;
@@ -459,6 +489,11 @@ struct server_slot {
         a.w.n_accepted = n_accepted;
         if (a.shadow != LLAMA_TOKEN_NULL && n_verified == a.w.n_verify && n_accepted == n_verified) {
             a.w.shadow = next == a.shadow ? 1 : 0;
+        }
+        // the token the gate left out, right after the drafted ones: the target's next token says whether it would
+        // have been accepted (like a shadow token)
+        if (a.excl != LLAMA_TOKEN_NULL && n_verified == a.w.n_drafted && n_accepted == n_verified) {
+            a.w.excl = next == a.excl ? 1 : 0;
         }
         a.w.cost_ok = !a.shared && batch_size == n_verified + 1;
         a.active    = false;
@@ -1867,6 +1902,7 @@ private:
                 ap.n_max = std::min(params_base.speculative.draft.auto_max, common_speculative_n_max(spec.get()));
                 ap.n_min = std::max(0, std::min(params_base.speculative.draft.n_min, ap.n_max));
                 ap.seed  = 0x5eedu + (uint32_t) i;
+                ap.gate  = params_base.speculative.draft.auto_gate;
                 // n-gram drafters adapt their own length to how much of their last draft was accepted: a shadow
                 // token (drafted, not verified) would read to them as rejected, so they get no shadow drafts
                 for (const auto t : common_speculative_get_types(spec.get())) {
@@ -4443,6 +4479,7 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                             /* .n_max_live = */ slot.spec_auto != nullptr,
+                            /* .gate     = */ slot.spec_auto ? &slot.spec_gate : nullptr,
                         };
 
                         drafting.push_back(&slot);
@@ -4474,6 +4511,17 @@ private:
                 a.w.n_drafted  = (int32_t) draft.size();
                 a.w.t_draft_ms = t_draft_us / 1000.0 + a.t_catch_up;
                 a.shared       = drafting.size() > 1;
+                // the drafter's confidences (the kept tokens, then those it computed and the gate left out), and the
+                // first one left out. Only when the draft is the gate's: a draft cut afterwards (by n_min) or made by
+                // a drafter without a confidence (an n-gram one, alone or after a gated drafter that kept nothing)
+                // does not pair with them
+                const auto & g = slot.spec_gate;
+                const bool own = (int32_t) draft.size() == g.n_keep;
+                a.w.n_conf = own ? std::min<int32_t>(g.n_conf, common_spec_gate::CAP) : 0;
+                for (int32_t k = 0; k < a.w.n_conf; ++k) {
+                    a.w.conf[k] = g.conf[k];
+                }
+                a.excl = own && g.excl_id >= 0 ? (llama_token) g.excl_id : LLAMA_TOKEN_NULL;
                 if ((int32_t) draft.size() > a.w.n_verify) {
                     a.shadow = draft[a.w.n_verify];
                     draft.resize(a.w.n_verify);

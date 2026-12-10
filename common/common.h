@@ -359,6 +359,9 @@ struct common_params_speculative_draft {
     // default: the length then depends on timing, and greedy texts can change at near-ties when it does.
     bool    auto_len = false;
     int32_t auto_max = 6;
+    // with auto_len: each window's draft stops where the drafter's confidence per token no longer pays (the gate, see
+    // common/speculative-auto.h), for drafters that have a confidence
+    bool    auto_gate = true;
 
     // stop drafting once the sequence is this long (0 = never). Measured when a deep verify batch ran on the
     // vector FA kernel and the draft context grew with the conversation (Bonsai 2 27B on a 4070: +85% at zero

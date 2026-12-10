@@ -117,6 +117,7 @@ class ServerProcess:
     spec_draft_window: int | None = None
     spec_draft_auto: bool | None = None
     spec_draft_auto_max: int | None = None
+    spec_draft_auto_gate: bool | None = None
     no_ui: bool | None = None
     jinja: bool | None = None
     reasoning_format: Literal['deepseek', 'none', 'nothink'] | None = None
@@ -286,6 +287,8 @@ class ServerProcess:
             server_args.append("--spec-draft-auto" if self.spec_draft_auto else "--no-spec-draft-auto")
         if self.spec_draft_auto_max is not None:
             server_args.extend(["--spec-draft-auto-max", self.spec_draft_auto_max])
+        if self.spec_draft_auto_gate is not None:
+            server_args.append("--spec-draft-auto-gate" if self.spec_draft_auto_gate else "--no-spec-draft-auto-gate")
         if self.spec_draft_n_ubatch:
             server_args.extend(["--spec-draft-n-ubatch", self.spec_draft_n_ubatch])
         if self.spec_draft_n_gpu_layer:

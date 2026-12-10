@@ -787,6 +787,140 @@ void test_overhead() {
     }
 }
 
+// round 5: the confidence gate, directly: what step() and cut() keep, the controller's calibration of an overconfident
+// drafter, the skill test that keeps an uninformative confidence from gating, and the cost of the gate's thresholds
+void test_gate() {
+    common_spec_gate g;
+    // off: records every confidence, keeps every token
+    g.begin();
+    for (int k = 0; k < 4; ++k) {
+        CHECK(g.step(0.5f, 100 + k) == 2, "gate off: token %d not kept", k);
+    }
+    CHECK(g.n_conf == 4 && g.n_keep == 4 && g.excl_id == -1, "gate off: %d recorded, %d kept, excluded %d", g.n_conf,
+          g.n_keep, g.excl_id);
+    // on: the calibration is the bin's own confidence; keep while Q_k >= 0.3, draft on while Q_k >= 0.4
+    g.begin();
+    g.on = true;
+    for (int b = 0; b < common_spec_gate::BINS; ++b) {
+        g.acc[b] = common_spec_gate::bin_mid(b);
+    }
+    for (int k = 0; k <= common_spec_gate::CAP + 1; ++k) {
+        g.th_in[k] = 0.3f;
+        g.th_go[k] = 0.4f;
+    }
+    // 0.9, 0.9, 0.6 keep (Q 0.895, 0.80, 0.44), the next 0.6 (Q 0.24) is left out and recorded
+    const float cs[4] = { 0.9f, 0.9f, 0.6f, 0.6f };
+    int r = 2, k = 0;
+    for (; k < 4 && r == 2; ++k) {
+        r = g.step(cs[k], 200 + k);
+    }
+    CHECK(r == 0 && g.n_keep == 3 && g.excl_id == 203 && g.n_conf == 4, "gate step: r %d, kept %d, excluded %d, "
+          "recorded %d", r, g.n_keep, g.excl_id, g.n_conf);
+    // 0.9 then 0.5 (Q 0.38): kept, but the next is not drafted (nothing left out)
+    g.begin();
+    CHECK(g.step(0.9f, 1) == 2 && g.step(0.5f, 2) == 1 && g.excl_id == -1, "gate step: keep and stop");
+    // a block: the best prefix of Q_1 + .. + Q_W - cost[W] (costs 0.35 per token: the third token's 0.44 pays, the
+    // fourth's 0.24 does not)
+    g.begin();
+    for (int j = 0; j <= common_spec_gate::CAP + 1; ++j) {
+        g.cost[j] = 0.35f * j;
+    }
+    const int32_t ids[4] = { 300, 301, 302, 303 };
+    const int32_t keep = g.cut(cs, ids, 4);
+    CHECK(keep == 3 && g.excl_id == 303 && g.n_conf == 4, "gate cut: kept %d, excluded %d, recorded %d", keep,
+          g.excl_id, g.n_conf);
+
+    // the controller learns the calibration of a drafter that reports sqrt(a) for a token accepted with probability a
+    // (overconfident), from the verified tokens up to the first rejection; its skill is clear. A drafter whose
+    // confidence says nothing about its tokens: skill near 0, and the gate stays off
+    for (const bool informative : { true, false }) {
+        common_spec_auto ctl(params_for(0, 6, 31));
+        std::mt19937 rng(32);
+        auto u = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); };
+        double sum_a[common_spec_gate::BINS] = {}, n_a[common_spec_gate::BINS] = {};
+        common_spec_gate gg;
+        int gated = 0;
+        for (int i = 0; i < 6000; ++i) {
+            const auto plan = ctl.plan(100, true, &gg);
+            gated += plan.gated ? 1 : 0;
+            common_spec_auto_window w;
+            w.n_verify = plan.n_verify;
+            w.n_req    = plan.n_req;
+            w.n_drafted  = plan.n_req;
+            w.n_verified = plan.n_verify;
+            int acc = 0;
+            bool alive = true;
+            for (int j = 1; j <= plan.n_req && j <= common_spec_gate::CAP; ++j) {
+                const double a = 0.2 + 0.8 * u();
+                const double c = informative ? std::sqrt(a) : std::sqrt(0.2 + 0.8 * u());
+                w.conf[w.n_conf++] = (float) c;
+                const bool ok = u() < a;
+                if (alive && j <= plan.n_verify) {
+                    const int b = common_spec_gate::bin_of((float) c);
+                    sum_a[b] += a;
+                    n_a[b]   += 1.0;
+                    if (ok) {
+                        acc++;
+                    } else {
+                        alive = false;
+                    }
+                }
+            }
+            w.n_accepted  = acc;
+            w.t_draft_ms  = plan.n_req > 0 ? 1.0 + 0.5 * plan.n_req : 0.0;
+            w.t_window_ms = w.t_draft_ms + 10.0 + 0.5 * plan.n_verify;
+            ctl.observe(w);
+        }
+        double worst = 0.0;
+        for (int b = 0; b < common_spec_gate::BINS; ++b) {
+            if (informative && n_a[b] >= 200) {
+                worst = std::max(worst, std::fabs(ctl.calibration(b) - sum_a[b] / n_a[b]));
+            }
+        }
+        printf("gate calibration (%s confidence): skill %.3f, worst bin off by %.3f, %d of 6000 windows gated\n",
+               informative ? "overconfident" : "uninformative", ctl.gate_skill(), worst, gated);
+        if (informative) {
+            CHECK(worst < 0.08, "gate calibration: a bin off by %.3f", worst);
+            CHECK(ctl.gate_skill() > 0.05, "gate skill %.3f with an informative confidence", ctl.gate_skill());
+        } else {
+            CHECK(ctl.gate_skill() < 0.03, "gate skill %.3f with an uninformative confidence", ctl.gate_skill());
+            CHECK(gated < 300, "an uninformative confidence gated %d of 6000 windows", gated);
+        }
+    }
+
+    // the gate's thresholds at every window: a live loop with an informative confidence (accepted tokens report
+    // 0.9-0.99, the rejected one below 0.3), at n_max 6 and 16; plan + observe, the gate set each time
+    for (const int n_max : { 6, 16 }) {
+        common_spec_auto ctl(params_for(0, n_max));
+        sim sm(5);
+        const scenario s = n_max > 6 ? block_drafter() : flat();
+        common_spec_gate gg;
+        using clk = std::chrono::steady_clock;
+        clk::duration spent{};
+        int64_t gated = 0;
+        const int n = 100000;
+        for (int i = 0; i < n; ++i) {
+            const auto t0   = clk::now();
+            const auto plan = ctl.plan(100, true, &gg);
+            const auto t1   = clk::now();
+            int tokens; double ms;
+            auto w = sm.run(s, plan, tokens, ms);
+            for (int j = 1; j <= w.n_drafted && j <= common_spec_gate::CAP; ++j) {
+                w.conf[w.n_conf++] = j <= w.n_accepted ? 0.9f + 0.09f * (float) sm.u() : 0.3f * (float) sm.u();
+            }
+            const auto t2 = clk::now();
+            ctl.observe(w);
+            spent += (t1 - t0) + (clk::now() - t2);
+            gated += plan.gated ? 1 : 0;
+        }
+        const double us = std::chrono::duration<double, std::micro>(spent).count() / n;
+        printf("controller cost with the gate at n_max %2d: %.3f us per window (%lld of %d windows gated)\n", n_max, us,
+               (long long) gated, n);
+        CHECK(gated > n / 2, "the gate set in %lld of %d windows with an informative confidence", (long long) gated, n);
+        CHECK(us < 50.0, "controller cost with the gate %.3f us per window at n_max %d", us, n_max);
+    }
+}
+
 void test_estimates() {
     // after a long stable run the estimates match the simulated truth
     const scenario s = host_bound();
@@ -990,6 +1124,9 @@ struct replay_costs {
     double spill       = 0.0;
     double catch_fixed = 0.0;
     double catch_tok   = 0.0;
+    // round 5: a block drafter (DFlash, DSpark): one pass computes every token of the draft (the draft time does not
+    // grow with its length), and the gate keeps the best prefix of the block
+    bool   block       = false;
 };
 
 // fitted as above (the last width and step extrapolated)
@@ -1050,13 +1187,65 @@ static replay_costs gpu_like(replay_costs c, double rebuild) {
     return c;
 }
 
-// a policy: the controller, a fixed length, or the per-request oracle
+// the drafter's confidence per token (round 5, the gate). A drafted token's acceptance given the tokens before it
+// accepted, a, varies around the profile's p_k as Beta(kappa p_k, kappa (1 - p_k)) (kappa small: a few hard tokens
+// among easy ones; large: every token alike), and the drafter's confidence c has logit(c) = gamma logit(a) +
+// N(0, sigma^2): gamma > 1 is an overconfident drafter, which the controller's calibration must learn. kappa = 0: the
+// drafter has no confidence (an n-gram drafter: nothing to gate); informative = false: c comes from an independent draw
+// of a (a confidence that says nothing about its token). The fixed lengths draft without a gate, so their rates are the
+// profiles' whatever the model
+struct conf_model {
+    const char * name  = "no confidence";
+    double kappa = 0.0;
+    double sigma = 0.6;
+    double gamma = 1.3;
+    bool   informative = true;
+};
+
+static const conf_model CONF_NONE = {};
+// the replay's default for drafters with a confidence: tokens that differ, an overconfident drafter, a noisy
+// confidence (assumed: there is no per-token trace of the GPU models yet; the round-5 GPU jobs record one)
+static const conf_model CONF_MODERATE = { "moderate (kappa 3, sigma 0.6, gamma 1.3)", 3.0, 0.6, 1.3, true };
+static const conf_model CONF_STRONG   = { "strong (kappa 1.5, sigma 0.3, gamma 1.3)", 1.5, 0.3, 1.3, true };
+static const conf_model CONF_WEAK     = { "weak (kappa 8, sigma 1.2, gamma 1.3)",     8.0, 1.2, 1.3, true };
+static const conf_model CONF_NOISE    = { "uninformative (kappa 3, independent)",     3.0, 0.6, 1.3, false };
+
+// a request: segments of text, each with its acceptance profile p_1 .. p_6 and its category (-1: none). The measured
+// profiles are one segment per request; round 5's content switches put several in one request
+struct segment {
+    int            tokens;
+    const double * p;
+    int            cat;
+};
+
+struct mixed_request {
+    std::vector<segment> segs;
+    int tokens() const {
+        int t = 0;
+        for (const auto & s : segs) {
+            t += s.tokens;
+        }
+        return t;
+    }
+};
+
+static std::vector<mixed_request> as_requests(const request_profile * prof, int first, int last) {
+    std::vector<mixed_request> out;
+    for (int i = first; i < last; ++i) {
+        out.push_back({ { { prof[i].tokens, prof[i].p, -1 } } });
+    }
+    return out;
+}
+
+// a policy: the controller, a fixed length, or the per-segment oracle
 struct policy {
     virtual ~policy() = default;
     virtual void on_request(int /*i*/) {}
+    virtual void on_segment(const double * /*p*/) {}  // the text changes (the oracle's per-segment best)
     virtual common_spec_auto_plan plan(int limit) = 0;
     virtual bool has_head() const { return true; }
     virtual void observe(const common_spec_auto_window &) {}
+    virtual common_spec_gate * gate() { return nullptr; }
 };
 
 struct fixed_policy : policy {
@@ -1070,25 +1259,25 @@ struct fixed_policy : policy {
     }
 };
 
-// the expected tokens per ms of request profile pr at fixed n under costs c (no rebuilds within a request)
-static double profile_rate(const request_profile & pr, int n, const replay_costs & c) {
+// the expected tokens per ms of profile p at fixed n under costs c (no rebuilds within a request)
+static double profile_rate(const double * p, int n, const replay_costs & c) {
     double e = 1.0, r = 1.0;
     for (int k = 1; k <= n; ++k) {
-        r *= pr.p[k - 1];
+        r *= p[k - 1];
         e += r;
     }
     return e / (c.verify[n + 1] + (n > 0 ? c.draft[n] : 0.0));
 }
 
+// the best fixed length of each segment, known in advance
 struct oracle_policy : fixed_policy {
-    const request_profile * prof;
-    const replay_costs *    costs;
-    int                     cap;
-    oracle_policy(const request_profile * prof, const replay_costs * costs, int cap) : fixed_policy(0), prof(prof), costs(costs), cap(cap) {}
-    void on_request(int i) override {
+    const replay_costs * costs;
+    int                  cap;
+    oracle_policy(const replay_costs * costs, int cap) : fixed_policy(0), costs(costs), cap(cap) {}
+    void on_segment(const double * p) override {
         n = 0;
         for (int m = 1; m <= cap; ++m) {
-            if (profile_rate(prof[i], m, *costs) > profile_rate(prof[i], n, *costs)) {
+            if (profile_rate(p, m, *costs) > profile_rate(p, n, *costs)) {
                 n = m;
             }
         }
@@ -1097,10 +1286,12 @@ struct oracle_policy : fixed_policy {
 
 struct auto_policy : policy {
     common_spec_auto ctl;
+    common_spec_gate g;
     explicit auto_policy(const common_spec_auto_params & p) : ctl(p) {}
     void on_request(int) override { ctl.on_request(); }
-    common_spec_auto_plan plan(int limit) override { return ctl.plan(limit, true); }
+    common_spec_auto_plan plan(int limit) override { return ctl.plan(limit, true, &g); }
     void observe(const common_spec_auto_window & w) override { ctl.observe(w); }
+    common_spec_gate * gate() override { return &g; }
 };
 
 struct replay_stats {
@@ -1110,6 +1301,7 @@ struct replay_stats {
     double shadow_ms = 0.0;   // ms of shadow draft steps
     double catch_ms  = 0.0;   // ms of catch-ups of a drafter left behind, within the decode
     double end_tok   = 0.0;   // tokens a drafter left behind had not seen at the requests' ends (never fed)
+    double cat_tokens[4] = {}, cat_ms[4] = {}; // per content category (the windows that start in it)
     std::vector<double> win_by_n = std::vector<double>(8, 0.0);
     void add(const replay_stats & o) {
         tokens += o.tokens;
@@ -1119,46 +1311,136 @@ struct replay_stats {
         shadow_ms += o.shadow_ms;
         catch_ms  += o.catch_ms;
         end_tok   += o.end_tok;
+        for (int k = 0; k < 4; ++k) {
+            cat_tokens[k] += o.cat_tokens[k];
+            cat_ms[k]     += o.cat_ms[k];
+        }
         for (size_t i = 0; i < win_by_n.size(); ++i) { win_by_n[i] += o.win_by_n[i]; }
     }
     double rate() const { return ms > 0.0 ? 1000.0 * tokens / ms : 0.0; } // tok/s
+    double cat_rate(int k) const { return cat_ms[k] > 0.0 ? 1000.0 * cat_tokens[k] / cat_ms[k] : 0.0; }
 };
 
-// serve the requests [first, last) of prof under costs c with policy pol; one rng per (seed, request) so that every
-// policy meets the same luck request by request as far as its draws go
-static replay_stats replay(policy & pol, const request_profile * prof, int first, int last, const replay_costs & c,
-                           uint32_t seed) {
+// serve the requests under costs c with policy pol; one rng per (seed, request) so that every policy meets the same
+// luck request by request as far as its draws go. With a confidence model (cm.kappa > 0) the drafter reports a
+// confidence per token and the policy's gate (the controller's) cuts its drafts: token by token, or for a block drafter
+// (c.block) the best prefix of the block
+static replay_stats replay_core(policy & pol, const std::vector<mixed_request> & reqs, const replay_costs & c,
+                                uint32_t seed, const conf_model & cm = CONF_NONE) {
     replay_stats st;
     int prev_width = -1;
     int since      = 0; // windows at the current verify width since it changed (1: the first)
     int req_since  = -1; // since, while the width has not changed since the request started
-    for (int i = first; i < last; ++i) {
+    const bool has_conf = cm.kappa > 0.0;
+    for (int i = 0; i < (int) reqs.size(); ++i) {
         std::mt19937 rng(seed * 7919u + (uint32_t) i);
         std::mt19937 rng_t(seed * 104729u + (uint32_t) i); // the times' own stream (policies draw differently)
+        std::mt19937 rng_c(seed * 15485863u + (uint32_t) i); // the confidences' own stream
         auto u = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); };
         auto ut = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng_t); };
         auto jitter = [&] { return std::max(0.5, 1.0 + std::normal_distribution<double>(0.0, c.noise)(rng_t)); };
+        auto beta = [&](double p) {
+            if (p >= 0.999 || p <= 0.001) {
+                return p >= 0.999 ? 1.0 : 0.0;
+            }
+            const double x = std::gamma_distribution<double>(cm.kappa * p, 1.0)(rng_c);
+            const double y = std::gamma_distribution<double>(cm.kappa * (1.0 - p), 1.0)(rng_c);
+            return x + y > 0.0 ? x / (x + y) : p;
+        };
+        auto conf_of = [&](double a) {
+            const double ac = std::clamp(a, 1e-4, 1.0 - 1e-4);
+            const double z  = cm.gamma * std::log(ac / (1.0 - ac)) + std::normal_distribution<double>(0.0, cm.sigma)(rng_c);
+            return (float) (1.0 / (1.0 + std::exp(-z)));
+        };
         pol.on_request(i);
-        int remaining = prof[i].tokens - 1;
+        const mixed_request & rq = reqs[i];
+        int remaining = rq.tokens() - 1;
+        int produced_req = 1; // the first token comes from the prompt
+        int seg = 0;
+        int seg_end = rq.segs[0].tokens;
+        pol.on_segment(rq.segs[0].p);
         const double tok0 = st.tokens, ms0 = st.ms;
         int hist[8] = {};
         bool prev_call = false; // the previous window had a draft call (the prompt: no)
         int  lag_tok   = 0;     // tokens a drafter left behind has not seen
         while (remaining > 0) {
+            while (produced_req >= seg_end && seg + 1 < (int) rq.segs.size()) {
+                seg++;
+                seg_end += rq.segs[seg].tokens;
+                pol.on_segment(rq.segs[seg].p);
+            }
+            const double * p   = rq.segs[seg].p;
+            const int      cat = rq.segs[seg].cat;
+            auto pk = [&](int k) { return p[std::min(k, 6) - 1]; }; // position k's acceptance (1-based)
             const auto plan = pol.plan(remaining - 1);
             common_spec_auto_window w;
             w.n_verify   = plan.n_verify;
             w.n_req      = plan.n_req;
-            w.n_drafted  = plan.n_req;              // no p-min stops in the measured runs
-            w.n_verified = std::min(w.n_drafted, plan.n_verify);
             int acc = 0;
-            while (acc < w.n_verified && u() < prof[i].p[acc]) {
-                acc++;
+            int steps = plan.n_req; // draft steps run (a block drafter: one call whatever its length)
+            if (!has_conf) {
+                w.n_drafted  = plan.n_req;              // no p-min stops in the measured runs
+                w.n_verified = std::min(w.n_drafted, plan.n_verify);
+                while (acc < w.n_verified && u() < pk(acc + 1)) {
+                    acc++;
+                }
+                if (plan.n_req > plan.n_verify && acc == plan.n_verify) {
+                    w.shadow = u() < pk(plan.n_verify + 1) ? 1 : 0;
+                }
+            } else {
+                // every position's outcome and confidence, then the draft through the gate
+                bool  o[9]  = {};
+                float cf[9] = {};
+                const int n_pos = std::min(plan.n_req, 8);
+                for (int k = 1; k <= n_pos; ++k) {
+                    const double a = beta(pk(k));
+                    o[k]  = u() < a;
+                    cf[k] = conf_of(cm.informative ? a : beta(pk(k)));
+                }
+                int n_d = n_pos, excl_k = -1;
+                common_spec_gate * g = pol.gate();
+                if (g && n_pos > 0) {
+                    if (c.block) {
+                        int32_t ids[8];
+                        for (int k = 1; k <= n_pos; ++k) {
+                            ids[k - 1] = k;
+                        }
+                        n_d    = g->cut(cf + 1, ids, n_pos);
+                        excl_k = n_d < n_pos ? n_d + 1 : -1;
+                    } else {
+                        n_d   = 0;
+                        steps = 0;
+                        for (int k = 1; k <= n_pos; ++k) {
+                            steps++;
+                            const int32_t r = g->step(cf[k], k);
+                            if (r == 0) {
+                                excl_k = k;
+                                break;
+                            }
+                            n_d++;
+                            if (r == 1) {
+                                break;
+                            }
+                        }
+                    }
+                    w.n_conf = std::min<int32_t>(g->n_conf, common_spec_gate::CAP);
+                    for (int k = 0; k < w.n_conf; ++k) {
+                        w.conf[k] = g->conf[k];
+                    }
+                }
+                w.n_drafted  = n_d;
+                w.n_verified = std::min(n_d, plan.n_verify);
+                while (acc < w.n_verified && o[acc + 1]) {
+                    acc++;
+                }
+                if (plan.n_req > plan.n_verify && n_d > plan.n_verify && acc == plan.n_verify) {
+                    w.shadow = o[plan.n_verify + 1] ? 1 : 0;
+                }
+                if (excl_k > 0 && excl_k == n_d + 1 && n_d == w.n_verified && acc == n_d) {
+                    w.excl = o[excl_k] ? 1 : 0;
+                }
             }
             w.n_accepted = acc;
-            if (plan.n_req > plan.n_verify && acc == plan.n_verify) {
-                w.shadow = u() < prof[i].p[plan.n_verify] ? 1 : 0;
-            }
             const int width = w.n_verified + 1;
             w.t_draft_ms = 0.0;
             // a separate draft model (see replay_costs::sync): fed unless the window has no draft call and the server
@@ -1167,7 +1449,7 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
             const bool model = pol.has_head();
             const bool fed   = model && (call || !c.lag);
             if (plan.n_req > 0) {
-                w.t_draft_ms = c.draft[plan.n_req] * jitter();
+                w.t_draft_ms = c.draft[c.block ? plan.n_req : std::max(1, steps)] * jitter();
                 if (c.p_out_draft > 0.0 && ut() < c.p_out_draft) {
                     w.t_draft_ms *= 2.0 + 6.0 * ut();
                 }
@@ -1207,30 +1489,39 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
                 st.extra_req += req_since == since - 1 ? x : 0.0;
                 req_since = req_since == since - 1 ? since : -1;
             }
-            if (plan.n_req > plan.n_verify) {
+            if (plan.n_req > plan.n_verify && !c.block) {
                 st.shadow_ms += c.draft[plan.n_req] - c.draft[plan.n_verify];
             }
             prev_width = width;
             w.t_window_ms = w.t_draft_ms + t_v;
             // TEST_SPEC_AUTO_TRACE=<seed>: the controller's window lengths of that seed on stderr, "request:length[s]"
-            // (s: a shadow draft), to see how it moves request by request
+            // (s: a shadow draft; /d: d tokens drafted, the gate's cut), to see how it moves request by request
             static const char * trace = getenv("TEST_SPEC_AUTO_TRACE");
             static const char * trace_case = getenv("TEST_SPEC_AUTO_CASE");
             if (trace && seed == (uint32_t) atoi(trace) && dynamic_cast<auto_policy *>(&pol) &&
                 (!trace_case || strcmp(trace_case, c.name) == 0)) {
-                fprintf(stderr, "%d:%d%s ", i, plan.n_verify, plan.n_req > plan.n_verify ? "s" : "");
+                fprintf(stderr, "%d:%d%s", i, plan.n_verify, plan.n_req > plan.n_verify ? "s" : "");
+                if (w.n_drafted < plan.n_req) {
+                    fprintf(stderr, "/%d", w.n_drafted);
+                }
+                fprintf(stderr, " ");
             }
             const int produced = std::min(acc + 1, remaining);
             remaining -= produced;
+            produced_req += produced;
             st.tokens += produced;
             st.ms     += w.t_window_ms;
+            if (cat >= 0) {
+                st.cat_tokens[cat] += produced;
+                st.cat_ms[cat]     += w.t_window_ms;
+            }
             st.win_by_n[std::min(plan.n_verify, 7)] += 1.0;
             hist[std::min(plan.n_verify, 7)]++;
             pol.observe(w);
         }
         // TEST_SPEC_AUTO_REQ=<seed>: every policy's tok/s per request of that seed and its windows by length (stderr)
-        static const char * reqs = getenv("TEST_SPEC_AUTO_REQ");
-        if (reqs && seed == (uint32_t) atoi(reqs)) {
+        static const char * reqs_env = getenv("TEST_SPEC_AUTO_REQ");
+        if (reqs_env && seed == (uint32_t) atoi(reqs_env)) {
             auto * fp = dynamic_cast<fixed_policy *>(&pol);
             fprintf(stderr, "[%s %s req %2d] %7.2f tok/s |", c.name,
                     dynamic_cast<auto_policy *>(&pol) ? "auto " : (dynamic_cast<oracle_policy *>(&pol) ? "orac " : (fp && fp->n == 4 ? "n4   " : (fp && fp->n == 1 ? "n1   " : "fixed"))),
@@ -1251,6 +1542,11 @@ static replay_stats replay(policy & pol, const request_profile * prof, int first
         }
     }
     return st;
+}
+
+static replay_stats replay(policy & pol, const request_profile * prof, int first, int last, const replay_costs & c,
+                           uint32_t seed, const conf_model & cm = CONF_NONE) {
+    return replay_core(pol, as_requests(prof, first, last), c, seed, cm);
 }
 
 // 32 seeds: across 16 the replay rates moved by +-0.3 points between controller variants of equal merit (seed noise)
@@ -1310,7 +1606,7 @@ static double replay_case(const char * label, const request_profile * prof, cons
             best_extra = st.ms > 0.0 ? st.extra / st.ms : 0.0;
         }
     }
-    const auto orc = replay_seeds([&](int) { return std::unique_ptr<policy>(new oracle_policy(prof, &c, cap)); }, prof,
+    const auto orc = replay_seeds([&](int) { return std::unique_ptr<policy>(new oracle_policy(&c, cap)); }, prof,
                                   0, n_prof, c);
     replay_stats au;
     double switches = 0.0, rebuild = 0.0, shifts = 0.0, quits = 0.0, bursts = 0.0;
@@ -1507,6 +1803,238 @@ static void test_replay() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Round 5: content type. Round 4's GPU runs (24 prompts in 4 interleaved categories x 160 tokens, reasoning on) showed
+// the best fixed length differs by category on two draft-mtp setups, and auto too slow to step down on low-acceptance
+// text. Per category, p_1 = S_1 and p_k = b delta^(k - 2) fitted to the fixed runs' accepted tokens per window S_2..S_4
+// (S_n over the category's 6 requests; p_5, p_6 continue p_4 by 0.97 where the fit grows); the costs fitted so that the
+// replay's expected rate at each fixed n equals the measured one (verify(1): the no-draft run; draft: the auto runs'
+// measured calls). Per category, the fitted fixed rates are within 1-3 % of the measured ones.
+//   - Qwen3.6-35B-A3B, native MTP, --n-cpu-moe 28: no draft 72.6, n1 90.8, n2 98.2, n3 98.6, n4 96.9 tok/s; per
+//     category code n2 95.3, structured n4 100.2, maths n3-4 106.6, prose n2-3 95.8;
+//   - Gemma-4 26B-A4B + MTP head, --n-cpu-moe 14: no draft 66.3, n1 83.8, n2 92.9, n3 93.8, n4 93.6; code n3 96.9,
+//     structured n4 99.7, maths n4 109.5, prose n2 85.1.
+// Two block drafters for the gate's block cut (one pass drafts every token; verify nearly flat):
+//   - Ternary Bonsai 27B + DSpark (drafts 4 at most): no draft 96.0, n2 166.2, n3 167.9, n4 185.9;
+//   - Qwen3.8-27B + DFlash2: no draft 59.7, n2 98.0, n4 131.4, n6 148.2.
+// Categories: 0 code, 1 structured, 2 maths, 3 prose
+static const char * CAT_NAME[4] = { "code", "structured", "maths", "prose" };
+
+static const double QWEN36_CAT_P[4][6] = {
+    { 0.878, 0.788, 0.709, 0.638, 0.574, 0.517 },
+    { 0.912, 0.775, 0.814, 0.854, 0.828, 0.803 },
+    { 0.931, 0.842, 0.817, 0.792, 0.768, 0.745 },
+    { 0.838, 0.784, 0.713, 0.649, 0.591, 0.538 },
+};
+static const double GEMMA4_CAT_P[4][6] = {
+    { 0.860, 0.794, 0.826, 0.859, 0.833, 0.808 },
+    { 0.889, 0.794, 0.834, 0.875, 0.849, 0.823 },
+    { 0.923, 0.901, 0.901, 0.901, 0.874, 0.848 },
+    { 0.735, 0.726, 0.632, 0.550, 0.478, 0.416 },
+};
+static const double BONSAI_CAT_P[4][6] = {
+    { 0.850, 0.720, 0.749, 0.779, 0.810, 0.842 },
+    { 0.730, 0.990, 0.812, 0.666, 0.546, 0.448 },
+    { 0.880, 0.880, 0.880, 0.880, 0.880, 0.880 },
+    { 0.790, 0.700, 0.728, 0.757, 0.787, 0.819 },
+};
+static const double QWEN38_CAT_P[4][6] = {
+    { 0.810, 0.780, 0.749, 0.719, 0.690, 0.662 },
+    { 0.820, 0.800, 0.768, 0.737, 0.708, 0.679 },
+    { 0.870, 0.940, 0.884, 0.831, 0.781, 0.734 },
+    { 0.780, 0.680, 0.666, 0.653, 0.640, 0.627 },
+};
+
+static replay_costs qwen36_costs() {
+    return { "qwen3.6 mtp", { 0, 13.86, 19.84, 24.60, 29.30, 33.23, 38.89, 41.52 },
+             { 0, 0.96, 1.85, 2.50, 3.22, 3.88, 4.67, 5.31 }, 0.0, 0.03 };
+}
+
+static replay_costs gemma4_costs() {
+    return { "gemma-4 mtp", { 0, 15.17, 21.43, 26.03, 30.85, 34.92, 38.75, 43.43 },
+             { 0, 0.65, 1.19, 1.81, 2.36, 2.92, 3.51, 4.08 }, 0.0, 0.03 };
+}
+
+static replay_costs bonsai_costs() {
+    replay_costs c = { "bonsai dspark", { 0, 10.41, 11.29, 12.16, 15.12, 15.54, 15.54, 15.54 },
+                       { 0, 2.72, 2.72, 2.72, 2.72, 2.72, 2.72, 2.72 }, 0.0, 0.03 };
+    c.block = true;
+    return c;
+}
+
+static replay_costs qwen38_costs() {
+    replay_costs c = { "qwen3.8 dflash2", { 0, 16.75, 19.29, 21.83, 21.89, 21.95, 21.95, 21.95 },
+                       { 0, 3.40, 3.40, 3.40, 3.40, 3.40, 3.40, 3.40 }, 0.0, 0.03 };
+    c.block = true;
+    return c;
+}
+
+// the sessions: (a) per request, as measured: 24 requests x 160 tokens, the categories interleaved; (b) within the
+// request: 12 requests of 4 segments each (every category once, in a rotating order, 32-96 tokens each); (c) long
+// requests: 4 requests of 16 segments (a long reasoning with code blocks, lists and prose, ~1,000 tokens each)
+static std::vector<mixed_request> session_per_request(const double (&P)[4][6]) {
+    std::vector<mixed_request> out;
+    for (int i = 0; i < 24; ++i) {
+        out.push_back({ { { 160, P[i % 4], i % 4 } } });
+    }
+    return out;
+}
+
+static const int SEG_LEN[6] = { 48, 96, 64, 32, 80, 40 };
+
+static std::vector<mixed_request> session_within(const double (&P)[4][6]) {
+    std::vector<mixed_request> out;
+    for (int i = 0; i < 12; ++i) {
+        mixed_request rq;
+        for (int s = 0; s < 4; ++s) {
+            const int cat = (i + 3 * s) % 4;
+            rq.segs.push_back({ SEG_LEN[(i + s) % 6], P[cat], cat });
+        }
+        out.push_back(rq);
+    }
+    return out;
+}
+
+static std::vector<mixed_request> session_long(const double (&P)[4][6]) {
+    std::vector<mixed_request> out;
+    for (int i = 0; i < 4; ++i) {
+        mixed_request rq;
+        for (int s = 0; s < 16; ++s) {
+            const int cat = (i * 7 + s * 3 + s / 4) % 4;
+            rq.segs.push_back({ SEG_LEN[(i + s) % 6], P[cat], cat });
+        }
+        out.push_back(rq);
+    }
+    return out;
+}
+
+// one policy on a session over every seed
+template <typename make_t>
+static replay_stats replay_session(const make_t & make, const std::vector<mixed_request> & reqs,
+                                   const replay_costs & c, const conf_model & cm) {
+    replay_stats all;
+    for (int s = 0; s < REPLAY_SEEDS; ++s) {
+        auto pol = make(s);
+        all.add(replay_core(*pol, reqs, c, 1000u + (uint32_t) s, cm));
+    }
+    return all;
+}
+
+struct content_result {
+    double best_fixed = 0.0;      // the best single fixed length over the session
+    int    best_n     = 0;
+    double cat_best[4] = {};      // per category, the best fixed length's rate there
+    int    cat_best_n[4] = {};
+    double oracle = 0.0;          // the best fixed length of every segment, known in advance
+    double gated = 0.0, nogate = 0.0;
+    double gated_cat[4] = {};
+    double nogate_cat[4] = {};
+};
+
+// auto (the gate on and off) against every fixed length and the per-segment oracle on one session; per category too
+static content_result content_case(const char * label, const std::vector<mixed_request> & reqs, const replay_costs & c,
+                                   int cap, const conf_model & cm) {
+    content_result res;
+    printf("content %-34s %-24s tok/s over %d seeds:", c.name, label, REPLAY_SEEDS);
+    for (int n = 0; n <= cap; ++n) {
+        const auto st = replay_session([&](int) { return std::unique_ptr<policy>(new fixed_policy(n)); }, reqs, c, cm);
+        printf(" n%d %.1f", n, st.rate());
+        if (st.rate() > res.best_fixed) {
+            res.best_fixed = st.rate();
+            res.best_n     = n;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (st.cat_rate(k) > res.cat_best[k]) {
+                res.cat_best[k]   = st.cat_rate(k);
+                res.cat_best_n[k] = n;
+            }
+        }
+    }
+    res.oracle = replay_session([&](int) { return std::unique_ptr<policy>(new oracle_policy(&c, cap)); }, reqs, c, cm).rate();
+    replay_stats g, ng;
+    double gated_windows = 0.0, kept = 0.0, left = 0.0, skill = 0.0;
+    for (int s = 0; s < REPLAY_SEEDS; ++s) {
+        auto_policy pg(replay_params(cap, s));
+        const auto gs = replay_core(pg, reqs, c, 1000u + (uint32_t) s, cm);
+        g.add(gs);
+        gated_windows += pg.ctl.n_gated();
+        skill += pg.ctl.gate_skill();
+        kept += pg.ctl.n_gate_kept();
+        left += pg.ctl.n_gate_left();
+        auto pp = replay_params(cap, s);
+        pp.gate = false;
+        auto_policy pn(pp);
+        const auto ns = replay_core(pn, reqs, c, 1000u + (uint32_t) s, cm);
+        ng.add(ns);
+        // TEST_SPEC_AUTO_SEEDS=<case name>: each seed's rate with the gate and without (stderr)
+        static const char * seeds_env = getenv("TEST_SPEC_AUTO_SEEDS");
+        if (seeds_env && strcmp(seeds_env, c.name) == 0) {
+            fprintf(stderr, "[%s %s seed %d] gate %.2f, no gate %.2f, gated windows %lld, left out %lld\n", c.name,
+                    label, s, gs.rate(), ns.rate(), (long long) pg.ctl.n_gated(), (long long) pg.ctl.n_gate_left());
+        }
+    }
+    res.gated  = g.rate();
+    res.nogate = ng.rate();
+    for (int k = 0; k < 4; ++k) {
+        res.gated_cat[k]  = g.cat_rate(k);
+        res.nogate_cat[k] = ng.cat_rate(k);
+    }
+    printf(" | oracle %.1f | auto %.1f = %.1f %% of n%d (no gate %.1f = %.1f %%); gate kept %.2f, left out %.2f tokens "
+           "per gated window, skill %.3f | per category, auto / no gate / best fixed:", res.oracle, res.gated,
+           100.0 * res.gated / res.best_fixed, res.best_n, res.nogate, 100.0 * res.nogate / res.best_fixed,
+           kept / std::max(1.0, gated_windows), left / std::max(1.0, gated_windows), skill / REPLAY_SEEDS);
+    for (int k = 0; k < 4; ++k) {
+        printf(" %s %.1f / %.1f / n%d %.1f (%.1f %%)", CAT_NAME[k], res.gated_cat[k], res.nogate_cat[k],
+               res.cat_best_n[k], res.cat_best[k], 100.0 * res.gated_cat[k] / std::max(1e-9, res.cat_best[k]));
+    }
+    printf(" [%s]\n", cm.name);
+    return res;
+}
+
+static void test_replay_content() {
+    // the round's claim on the two setups whose best length depends on the content: at least the best single fixed
+    // length over the mixed session, and prose and code within 2 % of their own best fixed length
+    static const double CONTENT_GATE  = 1.00;
+    static const double CATEGORY_GATE = 0.98;
+    struct setup {
+        const double (*P)[6];
+        replay_costs c;
+        int cap;
+        bool gated; // the round's gate applies (the two draft-mtp setups)
+    };
+    const setup setups[] = {
+        { QWEN36_CAT_P, gpu_like(qwen36_costs(), 0.5), 6, true },
+        { GEMMA4_CAT_P, gpu_like(gemma4_costs(), 0.5), 6, true },
+        { BONSAI_CAT_P, gpu_like(bonsai_costs(), 2.6), 4, false },
+        { QWEN38_CAT_P, gpu_like(qwen38_costs(), 2.4), 6, false },
+    };
+    for (const auto & su : setups) {
+        const double (&P)[4][6] = *reinterpret_cast<const double (*)[4][6]>(su.P);
+        const auto per_req = session_per_request(P);
+        const auto within  = session_within(P);
+        const auto lng     = session_long(P);
+        const struct { const char * label; const std::vector<mixed_request> * reqs; } sessions[] = {
+            { "per request", &per_req }, { "within requests", &within }, { "long requests", &lng },
+        };
+        for (const auto & se : sessions) {
+            const auto r = content_case(se.label, *se.reqs, su.c, su.cap, CONF_MODERATE);
+            if (su.gated && se.reqs != &lng) {
+                CHECK(r.gated >= CONTENT_GATE * r.best_fixed, "content %s %s: auto %.2f < %.2f x best fixed n%d %.2f",
+                      su.c.name, se.label, r.gated, CONTENT_GATE, r.best_n, r.best_fixed);
+                for (int k : { 0, 3 }) {
+                    CHECK(r.gated_cat[k] >= CATEGORY_GATE * r.cat_best[k], "content %s %s: %s %.2f < %.2f x its best "
+                          "fixed n%d %.2f", su.c.name, se.label, CAT_NAME[k], r.gated_cat[k], CATEGORY_GATE,
+                          r.cat_best_n[k], r.cat_best[k]);
+                }
+            }
+        }
+        // how it depends on the drafter's confidence (not gated): sharper, noisier, none that means anything, none
+        for (const conf_model * cm : { &CONF_STRONG, &CONF_WEAK, &CONF_NOISE, &CONF_NONE }) {
+            content_case("within requests", within, su.c, su.cap, *cm);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1547,6 +2075,7 @@ int main() {
     test_regime(hb, fl, 0, 6, "regime: host-bound -> flat");
 
     test_replay();
+    test_replay_content();
     test_off_and_back();
     test_quit_across_requests();
     test_no_false_shifts();
@@ -1557,6 +2086,7 @@ int main() {
     test_limits();
     test_determinism();
     test_estimates();
+    test_gate();
     test_overhead();
 
     if (g_failures) {

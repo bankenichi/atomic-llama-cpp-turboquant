@@ -9,13 +9,20 @@
 // acceptance
 //
 
-// the slot's long-run estimate follows all its windows slowly; a request's own estimate is the mean of its first
-// samples, then a moving average over ~ALPHA_REQ^-1 samples: long enough that near ties between two widths do not flip
-// on noise in a long request, while jumps are left to the shift test below
-static constexpr double ALPHA_ACC   = 0.03;
-// where a request starts: the slot's history over more requests (a single low-acceptance request must not set it)
-static constexpr double ALPHA_LONG = 0.005;
-static constexpr double ALPHA_REQ   = 1.0 / 48;
+// Acceptance per position, three sliding windows: the slot's last ~ALPHA_ACC^-1 windows (across requests; in the blend
+// it bridges a request's start, see K_SLOT), the request's moving average over ~ALPHA_REQ^-1 windows (long enough that
+// near ties do not flip on noise), and round 5's recent one over ~ALPHA_REC^-1 windows, which gives a fast way down
+// (rejection is the costly mistake). Both request estimates start afresh with each request (REQ_CARRY, REC_CARRY: the
+// replay's interleaved requests lost 2-3 points when the last request's text carried over). Jumps within a request are
+// the shift test's (below)
+static constexpr double  ALPHA_ACC  = 0.03;
+// a new request's start width only: the slot's history over several requests (the last request's text is a poor guess
+// of the next one's: starting from it cost 2-3 points on the replay's interleaved requests)
+static constexpr double  ALPHA_LONG = 0.005;
+static constexpr double  ALPHA_REQ  = 1.0 / 48;
+static constexpr double  ALPHA_REC  = 1.0 / 16;
+static constexpr int32_t REQ_CARRY  = 0;
+static constexpr int32_t REC_CARRY  = 0;
 // a text change within a request: two one-sided CUSUM tests on the first position's acceptance, each summing (while
 // positive) the log-likelihood ratio of p0 -/+ SHIFT_STEP against p0, the request's estimate before the sample; either
 // past SHIFT_H restarts the request's estimates (after at least SHIFT_MIN samples). With SHIFT_H 7 a stationary text
@@ -29,10 +36,13 @@ static constexpr double  SHIFT_H      = 7.0;
 static constexpr int32_t SHIFT_MIN    = 8;
 static constexpr int64_t SHIFT_RECENT = 6;
 static constexpr int32_t SHIFT_RESTART_N = 4;
-// in the blend: the prior counts as PRIOR_W windows, the slot's history as at most K_SLOT, the request as at most W_REQ
+// in the blend: the prior counts as PRIOR_W windows, the slot's last ~ALPHA_ACC^-1 windows as at most K_SLOT (they
+// dilute the conservative prior of a position sampled only by shadow drafts), the decisions' estimate as at most W_REQ,
+// the recent one W_REC
 static constexpr double PRIOR_W     = 2.0;
 static constexpr double K_SLOT      = 4.0;
 static constexpr double W_REQ       = 48.0;
+static constexpr double W_REC       = 16.0;
 // the prior: conservative (a cold slot does not draft long on hope)
 static constexpr double PRIOR_R1    = 0.5;   // the first position
 static constexpr double PRIOR_RATIO = 0.6;   // each next position, relative to the one before
@@ -105,6 +115,30 @@ static constexpr int32_t OUTLIER_RUN   = 3;
 // least ZERO_MIN samples of the first position in the request; leaving it needs little (Z_FROM_ZERO)
 static constexpr double  Z_MOVE      = 1.0;
 static constexpr double  Z_ACC       = 0.5; // the share of the acceptance's standard error in a move's test
+// round 5, asymmetry: a move down (shorter drafts: rejection is the costly mistake) may also pass on the recent
+// estimates alone, with Z_DOWN of their wider error and FAST_MIN more gain (a near tie must not trigger it); a move up
+// needs the request's longer estimates as before
+static constexpr double  Z_DOWN      = 1.0;
+static constexpr double  FAST_MIN    = 0.02;
+// the gate: the calibration per bin is a moving average of the known outcomes over ~CAL_MEM samples, starting from
+// CAL_PRIOR samples of the bin's own confidence (a drafter is trusted until its outcomes say otherwise); the confidence
+// distribution per position over ~CDIST_MEM tokens; the look-ahead's value on GATE_GRID points of Q
+static constexpr double  CAL_MEM     = 256.0;
+static constexpr double  CAL_PRIOR   = 4.0;
+static constexpr double  CDIST_MEM   = 64.0;
+static constexpr int32_t GATE_GRID   = 33;
+// the gate cuts only while the calibrated confidence predicts the outcomes better than their mean: its skill (one less
+// the ratio of the two squared errors, each prediction made before its outcome is learnt) at least SKILL_MIN over
+// ~CAL_MEM samples, after SKILL_N of them. A confidence that says nothing about its token (an uninformative head) would
+// only cut drafts at random: there the width alone decides, as without a gate
+static constexpr double  SKILL_MIN   = 0.03;
+static constexpr int32_t SKILL_N     = 64;
+static constexpr int32_t GATE_PEN_N  = 3;
+// the gate's rate: a window's tokens over its time, averaged over ~RUN_MEM windows (the long-run rate R* that every
+// token must beat whatever the text: maximising tokens over time across texts is maximising tokens - R* time in each),
+// once RUN_MIN windows are in (before: the controller's predicted rate at the gate's cap)
+static constexpr double  RUN_MEM     = 512.0;
+static constexpr int32_t RUN_MIN     = 32;
 // exploration: a width whose point estimate wins but whose test fails for want of its own samples (fewer than
 // EXPLORE_MIN) is probed, at most once per EXPLORE_GAP windows; a stale neighbour is probed only when it is near (its
 // point estimate within NEAR_STALE of the current width's)
@@ -339,21 +373,29 @@ void common_spec_auto::ema::add(double x, double alpha) {
 void common_spec_auto::pos_est::add(double x, int64_t now) {
     slot.add(x, ALPHA_ACC);
     slot_long.add(x, ALPHA_LONG);
+    n_all++;
     req_n++;
-    const double a = std::max(ALPHA_REQ, 1.0 / req_n);
-    req_v += a * (x - req_v);
+    req_v += std::max(ALPHA_REQ, 1.0 / req_n) * (x - req_v);
+    rec_n++;
+    rec_v += std::max(ALPHA_REC, 1.0 / rec_n) * (x - rec_v);
     fast   = req_n == 1 ? x : fast + ALPHA_FAST * (x - fast);
     last   = now;
+}
+
+void common_spec_auto::pos_est::new_request() {
+    req_n = std::min(req_n, REQ_CARRY);
+    rec_n = std::min(rec_n, REC_CARRY);
 }
 
 void common_spec_auto::pos_est::restart(int64_t now) {
     if (req_n > 0 && now - last <= SHIFT_RECENT) {
         // sampled lately: its fast average is the best guess of the new text
-        req_v = fast;
+        req_v = rec_v = fast;
         req_n = std::min<int32_t>(req_n, 2);
+        rec_n = std::min<int32_t>(rec_n, 2);
     } else {
-        // not sampled lately: its fast average is as old as its request estimate; the slot's history stands in
-        new_request();
+        // not sampled lately: what it holds is from the old text; the prior stands in
+        req_n = rec_n = 0;
     }
 }
 
@@ -361,10 +403,104 @@ double common_spec_auto::pos_est::evidence() const {
     return std::min<double>(slot.n, K_SLOT) + std::min<double>(req_n, W_REQ);
 }
 
+double common_spec_auto::pos_est::evidence_rec() const {
+    return std::min<double>(rec_n, W_REC);
+}
+
 double common_spec_auto::pos_est::value(double prior) const {
     const double ks = std::min<double>(slot.n, K_SLOT);
     const double kr = std::min<double>(req_n, W_REQ);
     return (PRIOR_W * prior + ks * slot.v + kr * req_v) / (PRIOR_W + ks + kr);
+}
+
+double common_spec_auto::pos_est::value_rec(double prior) const {
+    const double kr = std::min<double>(rec_n, W_REC);
+    return (PRIOR_W * prior + kr * rec_v) / (PRIOR_W + kr);
+}
+
+//
+// the gate
+//
+
+// the bins' upper edges: finer near 1, where most of a good drafter's tokens are
+static const float GATE_EDGES[common_spec_gate::BINS - 1] = { 0.2f, 0.35f, 0.5f, 0.6f, 0.7f, 0.8f, 0.87f, 0.92f,
+                                                              0.95f, 0.975f, 0.99f };
+
+int32_t common_spec_gate::bin_of(float c) {
+    int32_t b = 0;
+    while (b < BINS - 1 && c > GATE_EDGES[b]) {
+        b++;
+    }
+    return b;
+}
+
+float common_spec_gate::bin_mid(int32_t b) {
+    const float lo = b == 0 ? 0.0f : GATE_EDGES[b - 1];
+    const float hi = b == BINS - 1 ? 1.0f : GATE_EDGES[b];
+    return 0.5f * (lo + hi);
+}
+
+void common_spec_gate::begin() {
+    n_conf  = 0;
+    n_keep  = 0;
+    excl_id = -1;
+    q       = 1.0;
+}
+
+int32_t common_spec_gate::step(float c, int32_t id) {
+    const int32_t k = n_keep + 1;
+    if (k > CAP) {
+        n_keep++;
+        return 2; // past the gated positions: kept, as without the gate
+    }
+    if (n_conf <= CAP) {
+        conf[n_conf++] = c;
+    }
+    if (!on) {
+        n_keep++;
+        return 2;
+    }
+    const double qk = q * acc[bin_of(c)];
+    if (qk < th_in[k]) {
+        excl_id = id;
+        return 0;
+    }
+    q = qk;
+    n_keep++;
+    return qk >= th_go[k] ? 2 : 1;
+}
+
+int32_t common_spec_gate::cut(const float * c, const int32_t * ids, int32_t n) {
+    n = std::max<int32_t>(0, n);
+    const int32_t m = std::min<int32_t>(n, CAP);
+    n_conf = 0;
+    for (int32_t i = 0; i < m; ++i) {
+        conf[n_conf++] = c[i];
+    }
+    if (!on) {
+        n_keep = n;
+        return n;
+    }
+    // the best prefix: Q_1 + .. + Q_W tokens expected, cost[W] tokens' worth of time
+    int32_t best   = 0;
+    double  best_g = -cost[0];
+    double  qq = 1.0, sum = 0.0;
+    for (int32_t k = 1; k <= m; ++k) {
+        qq  *= acc[bin_of(c[k - 1])];
+        sum += qq;
+        const double g = sum - cost[k];
+        if (g > best_g) {
+            best_g = g;
+            best   = k;
+            q      = qq;
+        }
+    }
+    if (best == m && n > m) {
+        best = n; // the gated positions all kept: the rest as without the gate
+    }
+    n_keep  = best;
+    excl_id = best < n ? ids[best] : -1;
+    return best;
 }
 
 //
@@ -386,6 +522,184 @@ common_spec_auto::common_spec_auto(const common_spec_auto_params & p) : params(p
     n_cur = std::clamp(n_cur, params.n_min, params.n_max);
     left  = params.block;
     quit_backoff = QUIT_FIRST;
+}
+
+void common_spec_auto::calibrate() const {
+    if (cal_ok) {
+        return;
+    }
+    // each bin: its outcomes' average with CAL_PRIOR samples of its own confidence; then made non-decreasing over the
+    // bins (pooled adjacent violators, weighted by the samples' worth): a drafter more confident is not accepted less
+    constexpr int32_t B = common_spec_gate::BINS;
+    double v[B], wt[B];
+    int32_t len[B];
+    int32_t nb = 0;
+    for (int32_t b = 0; b < B; ++b) {
+        const double n  = std::min<double>(cal[b].n, CAL_MEM);
+        const double x  = (CAL_PRIOR * common_spec_gate::bin_mid(b) + n * cal[b].v) / (CAL_PRIOR + n);
+        v[nb]   = x;
+        wt[nb]  = CAL_PRIOR + n;
+        len[nb] = 1;
+        nb++;
+        while (nb >= 2 && v[nb - 2] > v[nb - 1]) {
+            const double w2 = wt[nb - 2] + wt[nb - 1];
+            v[nb - 2]   = (wt[nb - 2] * v[nb - 2] + wt[nb - 1] * v[nb - 1]) / w2;
+            wt[nb - 2]  = w2;
+            len[nb - 2] += len[nb - 1];
+            nb--;
+        }
+    }
+    int32_t b = 0;
+    for (int32_t i = 0; i < nb; ++i) {
+        for (int32_t j = 0; j < len[i]; ++j) {
+            cal_acc[b++] = (float) std::clamp(v[i], 0.0, 1.0);
+        }
+    }
+    cal_ok = true;
+}
+
+void common_spec_auto::cal_add(float c, bool ok) {
+    const int32_t b = common_spec_gate::bin_of(c);
+    const double  x = ok ? 1.0 : 0.0;
+    calibrate();
+    const double a  = 1.0 / CAL_MEM;
+    const double pc = cal_acc[b];
+    const double pm = acc_mean.n > 0 ? acc_mean.v : 0.5;
+    err_cal.add((pc - x) * (pc - x), a);
+    err_mean.add((pm - x) * (pm - x), a);
+    acc_mean.add(x, a);
+    cal[b].add(x, a);
+    cal_ok = false;
+}
+
+bool common_spec_auto::gate_ready() const {
+    // the confidence must predict (see SKILL_MIN), and the costs a cut saves and pays must be measured: two verify
+    // widths with settled windows (before that the line's prior prices a width at a quarter of a window, and a block
+    // drafter on flat costs would cut for nothing) and the switch penalty (GATE_PEN_N episodes; a cut changes the shape)
+    ensure_fits();
+    return err_mean.n >= SKILL_N && gate_skill() >= SKILL_MIN && vfit.keys >= 2 && penalty_n >= GATE_PEN_N;
+}
+
+double common_spec_auto::gate_skill() const {
+    return err_mean.n > 0 && err_mean.v > 1e-9 ? 1.0 - err_cal.v / err_mean.v : 0.0;
+}
+
+double common_spec_auto::calibration(int32_t bin) const {
+    calibrate();
+    return cal_acc[std::clamp<int32_t>(bin, 0, common_spec_gate::BINS - 1)];
+}
+
+void common_spec_auto::set_gate(common_spec_gate & g, int32_t cap, double R) const {
+    constexpr int32_t CAP = common_spec_gate::CAP;
+    constexpr int32_t B   = common_spec_gate::BINS;
+    cap = std::clamp<int32_t>(cap, 1, CAP);
+    calibrate();
+    g.on = true;
+    for (int32_t b = 0; b < B; ++b) {
+        g.acc[b] = cal_acc[b];
+    }
+    // what each step costs in tokens (the rate times its time): verifying the k-th token (width k -> k + 1), drafting
+    // it (the first step is paid with the call; a block drafter's further ones are free: its draft time does not grow
+    // with the steps), and a draft cut below the cap: its verify shape differs from the cap's, which the next windows
+    // mostly have, so it pays the switch penalty twice (away and back). Charging it against the previous window's
+    // shape instead made the gate stick at whatever width it last cut to
+    const double pen2 = 2.0 * R * rebuild_ms();
+    auto stop_cost = [&](int32_t k) { return k < cap ? -pen2 : 0.0; }; // S_k: stopping with k tokens kept
+    double dv[CAP + 2] = {}, dd[CAP + 2] = {};
+    const double v1 = verify_ms(1);
+    g.cost[0] = (float) pen2;
+    for (int32_t k = 1; k <= CAP + 1; ++k) {
+        if (k <= cap) {
+            dv[k]     = R * (verify_ms(k + 1) - verify_ms(k));
+            dd[k]     = k >= 2 ? R * std::max(0.0, draft_ms(k) - draft_ms(k - 1)) : 0.0;
+            g.cost[k] = (float) (R * (verify_ms(k + 1) - v1) + (k < cap ? pen2 : 0.0));
+        } else {
+            g.cost[k]  = 1e9f; // past the cap: never kept
+            g.th_in[k] = 2.0f;
+            g.th_go[k] = 2.0f;
+        }
+    }
+    // the distribution of the calibrated acceptance of the token at position k (from the confidences seen there; a
+    // position not seen borrows the one before it)
+    auto dist = [&](int32_t k, double * p) {
+        int32_t j = std::min(k, CAP);
+        while (j > 1 && cdist_n[j] < 1.0) {
+            j--;
+        }
+        if (cdist_n[j] < 1.0) {
+            return false;
+        }
+        for (int32_t b = 0; b < B; ++b) {
+            p[b] = cdist[j][b] / cdist_n[j];
+        }
+        return true;
+    };
+    // W_k(Q): the best value from here, having kept k tokens at Q, against nothing more (stop now: S_k; or draft the
+    // next token, keep it when it pays, and go on from there). On a grid of Q, from the cap down; W_cap = 0
+    double W[2][GATE_GRID];
+    double C[GATE_GRID]; // drafting on, before the max with stopping
+    auto interp = [&](const double * Wk, double q) {
+        const double x = std::clamp(q, 0.0, 1.0) * (GATE_GRID - 1);
+        const int32_t i = std::min<int32_t>((int32_t) x, GATE_GRID - 2);
+        return Wk[i] + (x - i) * (Wk[i + 1] - Wk[i]);
+    };
+    auto first_q = [&](const auto & f) {
+        // the smallest Q on [0, 1] where f(Q) >= 0 (f non-decreasing), interpolated between grid points; 2: never
+        double prev = f(0.0);
+        if (prev >= 0.0) {
+            return 0.0;
+        }
+        for (int32_t i = 1; i < GATE_GRID; ++i) {
+            const double q = (double) i / (GATE_GRID - 1);
+            const double y = f(q);
+            if (y >= 0.0) {
+                return q - (y / std::max(1e-12, y - prev)) / (GATE_GRID - 1);
+            }
+            prev = y;
+        }
+        return 2.0;
+    };
+    std::fill(W[cap % 2], W[cap % 2] + GATE_GRID, 0.0);
+    g.th_go[cap] = 2.0f;
+    g.th_in[cap] = (float) first_q([&](double q) { return q - dv[cap] - stop_cost(cap - 1); });
+    double p[B];
+    const bool any = dist(1, p);
+    for (int32_t k = cap - 1; k >= 1; --k) {
+        const double * Wn = W[(k + 1) % 2];
+        double *       Wk = W[k % 2];
+        const double   Sk = stop_cost(k);
+        if (!any || !dist(k + 1, p)) {
+            // nothing seen yet: go on (the cap stops the draft), keep a token on its own merit
+            std::fill(Wk, Wk + GATE_GRID, Sk);
+            g.th_go[k] = 0.0f;
+            g.th_in[k] = (float) first_q([&](double q) { return q - dv[k] + Sk - stop_cost(k - 1); });
+            continue;
+        }
+        for (int32_t i = 0; i < GATE_GRID; ++i) {
+            const double q = (double) i / (GATE_GRID - 1);
+            double ev = 0.0;
+            for (int32_t b = 0; b < B; ++b) {
+                if (p[b] <= 0.0) {
+                    continue;
+                }
+                const double q2 = q * cal_acc[b];
+                ev += p[b] * std::max(q2 - dv[k + 1] + interp(Wn, q2), Sk);
+            }
+            C[i]  = ev - dd[k + 1];
+            Wk[i] = std::max(Sk, C[i]);
+        }
+        g.th_go[k] = (float) first_q([&](double q) { return interp(C, q) - Sk - 1e-9; });
+        g.th_in[k] = (float) first_q([&](double q) { return q - dv[k] + interp(Wk, q) - stop_cost(k - 1); });
+    }
+}
+
+double common_spec_auto::rate_rec(int32_t n) const {
+    if (!probs_med_ok) {
+        fill_probs(true, pr_slot, pd_slot);
+        probs_med_ok = true;
+    }
+    const double t = ms_of(n, pd_slot);
+    return t > 0.0 ? tokens_of(n, pr_slot) / t : 0.0;
 }
 
 double common_spec_auto::shadow0_cost() const {
@@ -542,7 +856,7 @@ double common_spec_auto::draft_ms(int32_t s) const {
     return PRIOR_DRAFT_MS * s;
 }
 
-common_spec_auto_plan common_spec_auto::plan(int32_t limit, bool shadow_ok) {
+common_spec_auto_plan common_spec_auto::plan(int32_t limit, bool shadow_ok, common_spec_gate * gate) {
     common_spec_auto_plan res;
     res.n_verify = std::max<int32_t>(0, std::min(n_cur, limit));
     res.n_req    = res.n_verify;
@@ -556,38 +870,71 @@ common_spec_auto_plan common_spec_auto::plan(int32_t limit, bool shadow_ok) {
                               (is_cold() ? SHADOW_BUDGET0 : SHADOW_BUDGET);
         const double step   = n_cur == 0 ? shadow0_cost() : std::max(1e-3, draft_ms(n_cur + 1) - draft_ms(n_cur));
         const double cap    = budget * expected_ms(n_cur) / step;
-        bool near = rate_up() >= SHADOW_NEAR * rate(n_cur);
-        if (near && warm && r[n_cur + 1].slot.n >= START_SAMPLES) {
-            // the slot's long run says whether the next length is ever competitive here
-            fill_probs(true, pr_slot, pd_slot);
-            const double tu = ms_of(n_cur + 1, pd_slot), tc = ms_of(n_cur, pd_slot);
-            near = tu > 0.0 && tc > 0.0 &&
-                   tokens_of(n_cur + 1, pr_slot) / tu >= SHADOW_NEAR * tokens_of(n_cur, pr_slot) / tc;
-        }
+        // round 5: judged on the recent estimates alone (the next length may pay on this text and not on the last)
+        const bool   near   = rate_up() >= SHADOW_NEAR * rate(n_cur);
         const double want   = near ? SHADOW_HALF / (SHADOW_HALF + r[n_cur + 1].evidence()) : 0.0;
         const double p      = n_cur == 0 ? std::min(SHADOW_MAX0, cap) : std::min(std::max(want, SHADOW_FLOOR), cap);
         if (std::uniform_real_distribution<double>(0.0, 1.0)(rng) < p) {
             res.n_req = n_cur + 1;
         }
     }
+
+    // the confidence gate for this draft (see common_spec_gate): its cap is the request (a shadow token is kept or left
+    // out as it would be at that width), its thresholds from the current rate and costs
+    if (gate) {
+        gate->begin();
+        gate->on = false;
+        const bool ready = params.gate && res.n_req > 0 && n_cur > 0 && gate_ready();
+        if (ready && !probing && !bursting) {
+            // the gate cuts the drafts that do not pay, so its cap is one past the width: the position past it, which a
+            // shadow draft would sample now and then, is verified whenever its token pays (a cap at the longest width
+            // drafted too far on the replay's prose and code, where a noisy confidence keeps tokens it should not)
+            res.n_verify = res.n_req = std::max(res.n_req, std::min(std::min(params.n_max, n_cur + 1), limit));
+        }
+        if (ready) {
+            // the rate the gate's tokens must beat: the slot's long-run rate R* (maximising tokens over time across
+            // texts is maximising tokens - R* time in each); before RUN_MIN timed windows the predicted rate at the cap
+            double R = rate(std::min(res.n_req, params.n_max));
+            if (run_ms.n >= RUN_MIN && run_ms.v > 0.0) {
+                R = run_tok.v / run_ms.v;
+            }
+            if (R > 0.0) {
+                set_gate(*gate, res.n_req, R);
+                res.gated = true;
+                gated_now = true;
+            }
+        }
+    }
     return res;
 }
 
-void common_spec_auto::fill_probs(bool slot_only, std::vector<double> & pr, std::vector<double> & pd) const {
+void common_spec_auto::fill_probs(bool rec, std::vector<double> & pr, std::vector<double> & pd) const {
     const int32_t n_pos = (int32_t) r.size();
     pr.assign(n_pos, 1.0);
     pd.assign(n_pos, 1.0);
     for (int32_t k = 1; k < n_pos; ++k) {
         // unseen: the drafter continues as at the last position
-        // the slot's long run with PRIOR_W samples of the prior (a few lucky windows do not read as certainty)
-        auto with_prior = [](const pos_est & e, double prior) {
-            return (PRIOR_W * prior + e.slot.n * e.slot_long.v) / (PRIOR_W + e.slot.n);
-        };
-        const double vd = slot_only && d[k].slot.n > 0 ? with_prior(d[k], pd[k - 1]) : d[k].value(pd[k - 1]);
+        const double vd = rec ? d[k].value_rec(pd[k - 1]) : d[k].value(pd[k - 1]);
         pd[k] = std::min(pd[k - 1], vd);
         // unseen: the prior (a share of the position before); never above the position before or the drafting
         const double prior = k == 1 ? PRIOR_R1 : pr[k - 1] * PRIOR_RATIO;
-        const double vr    = slot_only && r[k].slot.n > 0 ? with_prior(r[k], prior) : r[k].value(prior);
+        const double vr    = rec ? r[k].value_rec(prior) : r[k].value(prior);
+        pr[k] = std::max(0.0, std::min({ vr, pr[k - 1], pd[k] }));
+    }
+}
+
+void common_spec_auto::fill_probs_start(std::vector<double> & pr, std::vector<double> & pd) const {
+    const int32_t n_pos = (int32_t) r.size();
+    pr.assign(n_pos, 1.0);
+    pd.assign(n_pos, 1.0);
+    // the slot's long run with PRIOR_W samples of the prior (a few lucky windows do not read as certainty)
+    auto with_prior = [](const pos_est & e, double prior) {
+        return (PRIOR_W * prior + e.slot.n * e.slot_long.v) / (PRIOR_W + e.slot.n);
+    };
+    for (int32_t k = 1; k < n_pos; ++k) {
+        pd[k] = std::min(pd[k - 1], d[k].slot.n > 0 ? with_prior(d[k], pd[k - 1]) : pd[k - 1]);
+        const double prior = k == 1 ? PRIOR_R1 : pr[k - 1] * PRIOR_RATIO;
+        const double vr    = r[k].slot.n > 0 ? with_prior(r[k], prior) : prior;
         pr[k] = std::max(0.0, std::min({ vr, pr[k - 1], pd[k] }));
     }
 }
@@ -678,7 +1025,7 @@ double common_spec_auto::rate_up() const {
     return (expected_tokens(k) + bonus) / t;
 }
 
-double common_spec_auto::gain_se(int32_t m, int32_t n, bool full_acc) const {
+double common_spec_auto::gain_se(int32_t m, int32_t n, bool full_acc, bool rec) const {
     if (m == n) {
         return 0.0;
     }
@@ -696,7 +1043,7 @@ double common_spec_auto::gain_se(int32_t m, int32_t n, bool full_acc) const {
         }
     }
     const double var_x = std::max(0.0, s2 - sp * sp);
-    const double ev    = r[hi].evidence() + PRIOR_W;
+    const double ev    = (rec ? r[hi].evidence_rec() : r[hi].evidence()) + PRIOR_W;
     // log E(hi) - log E(lo) = log(1 + X / E(lo)), whose derivative in X is 1 / E(hi)
     const double u_e   = std::sqrt(var_x / ev) / std::max(1e-9, expected_tokens(hi));
     // costs: the difference of the two widths' verify and draft times
@@ -725,18 +1072,18 @@ int32_t common_spec_auto::block_len(int32_t n) const {
 }
 
 int32_t common_spec_auto::best_measured() const {
-    // judged on the slot's own estimates: between requests there is no request evidence, and the prior would only pull
+    // judged on the slot's long run (a new text: the last request's estimates are a poor guess): the prior would only pull
     // the well-measured slot values down. Only widths measured well count (each position seen START_SAMPLES times,
     // the time predicted from two measured widths or measured itself)
     std::vector<double> pr, pd;
-    fill_probs(true, pr, pd);
+    fill_probs_start(pr, pd);
     ensure_fits();
     int32_t best   = -1;
     double  best_r = -1.0;
     for (int32_t n = params.n_min; n <= params.n_max; ++n) {
         bool ok = n == 0 ? w1_measured() : (vfit.keys >= 2 || vkeys[n + 1].n >= 3);
         for (int32_t k = 1; k <= n && ok; ++k) {
-            ok = r[k].slot.n >= START_SAMPLES;
+            ok = r[k].n_all >= START_SAMPLES;
         }
         if (!ok) {
             continue;
@@ -763,7 +1110,7 @@ int32_t common_spec_auto::best_measured() const {
         // hysteresis: the current width stays unless the best is ahead by min_gain
         bool ok = vfit.keys >= 2 || vkeys[n_cur + 1].n >= 3;
         for (int32_t k = 1; k <= n_cur && ok; ++k) {
-            ok = r[k].slot.n >= START_SAMPLES;
+            ok = r[k].n_all >= START_SAMPLES;
         }
         if (ok) {
             const double t = ms_of(n_cur, pd);
@@ -926,11 +1273,12 @@ void common_spec_auto::on_request() {
     shape_lost = false;
     ep_on      = false;
     probs_ok   = false;
+    probs_med_ok = false;
+    prev_verified = -1;
     reset_shift();
-    for (auto & e : r) { e.new_request(); }
-    for (auto & e : d) { e.new_request(); }
-    // the request starts at the best width measured so far (the request's first window rebuilds the graph anyway); a
-    // cold slot keeps its conservative start
+    // the request starts at the best width measured so far, on the last text's longer estimates (the request's first
+    // window rebuilds the graph anyway); a cold slot keeps its conservative start. Then the estimates are weighed down:
+    // the new text takes over within a few windows
     if (warm) {
         const int32_t b = best_measured();
         if (b >= 0 && b != n_cur) {
@@ -938,6 +1286,9 @@ void common_spec_auto::on_request() {
             switches++;
         }
     }
+    for (auto & e : r) { e.new_request(); }
+    for (auto & e : d) { e.new_request(); }
+    probs_med_ok = false;
     if (n_cur > 0) {
         quit = false; // a request that starts drafting
     }
@@ -950,6 +1301,7 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
     windows++;
     req_windows++;
     probs_ok = false;
+    probs_med_ok = false;
     fits_ok  = false; // the keys' weights age with every window
 
     const int32_t plan_verify = std::max(0, w.n_verify);
@@ -983,6 +1335,50 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
         }
     }
 
+    // the drafter's confidences (the gate): the distribution per position, and the calibration from every token whose
+    // outcome is known: the verified ones up to the first rejection, then (everything verified accepted) the token past
+    // them, a shadow token or the first one the gate left out
+    const int32_t nc = std::min<int32_t>(w.n_conf, common_spec_gate::CAP);
+    if (nc > 0) {
+        conf_windows++;
+        const double a = 1.0 / CDIST_MEM;
+        for (int32_t k = 1; k <= nc; ++k) {
+            double * h = cdist[k];
+            for (int32_t b = 0; b < common_spec_gate::BINS; ++b) {
+                h[b] *= 1.0 - a;
+            }
+            h[common_spec_gate::bin_of(w.conf[k - 1])] += 1.0;
+            cdist_n[k] = cdist_n[k] * (1.0 - a) + 1.0;
+        }
+        const int32_t nv = std::min(w.n_verified, nc);
+        for (int32_t k = 1; k <= nv; ++k) {
+            const bool ok = w.n_accepted >= k;
+            cal_add(w.conf[k - 1], ok);
+            if (!ok) {
+                break;
+            }
+        }
+        if (w.n_accepted >= w.n_verified && w.n_verified < nc) {
+            int32_t x = -1;
+            if (w.n_drafted > w.n_verified) {
+                x = shadowed ? w.shadow : -1;  // the shadow token
+            } else {
+                x = w.excl;                    // the gate left this one out
+            }
+            if (x >= 0) {
+                cal_add(w.conf[w.n_verified], x > 0);
+            }
+        }
+        cal_ok = false;
+    }
+    if (gated_now) {
+        gate_windows++;
+        gate_kept += w.n_drafted;
+        gate_left += std::max(0, w.n_req - w.n_drafted);
+    }
+    gated_now     = false;
+    prev_verified = w.n_verified + 1;
+
     // the text changed within the request (see SHIFT_H): the request's estimates restart from the recent samples, so
     // the width follows within a few windows (down to 0 or back from it)
     if (x1 >= 0.0 && p0_n >= SHIFT_MIN) {
@@ -1002,8 +1398,9 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
             const double  m   = (dn ? cus_dn_sum : cus_up_sum) / std::max(1, cnt);
             for (auto & e : r) { e.restart(windows); }
             for (auto & e : d) { e.restart(windows); }
-            r[1].req_v = m;
+            r[1].req_v = r[1].rec_v = m;
             r[1].fast  = m;
+            r[1].rec_n = std::clamp<int32_t>(cnt, 1, SHIFT_RESTART_N);
             // worth at most SHIFT_RESTART_N samples: the stretch since the test last stood at 0 can reach back into
             // the old text, and the new samples must take over quickly
             r[1].req_n = std::clamp<int32_t>(cnt, 1, SHIFT_RESTART_N);
@@ -1102,6 +1499,11 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
         shadow0_has = false;
     }
     prev_req = w.n_req;
+    // the slot's achieved rate over its last ~RUN_MEM windows (timed ones): the rate the gate's tokens must beat
+    if (timed) {
+        run_tok.add(w.n_accepted + 1.0, 1.0 / RUN_MEM);
+        run_ms.add(w.t_window_ms, 1.0 / RUN_MEM);
+    }
 
     switched = false;
     first    = false;
@@ -1142,7 +1544,15 @@ int32_t common_spec_auto::best_move(bool known_only, int32_t * explore) const {
         // straight back to the width this request just left: that move's penalty is paid again
         const double rev = m == last_from ? pi : 0.0;
         const double gp = g - pi - rev - params.min_gain; // the point estimate's net gain
-        const double score = gp - z * gain_se(m, n_cur, strict0 || n_cur == 0);
+        double score = gp - z * gain_se(m, n_cur, strict0 || n_cur == 0);
+        // round 5: the recent estimates (the request's last ~16 windows) give a fast way down on their own, with
+        // FAST_MIN more gain and Z_DOWN of their wider error (a stretch of rejections need not wait for the request's
+        // longer average). Not to width 0: that has its own rule
+        if (n_cur > 0 && !strict0 && !up && m > 0) {
+            const double rr = rate_rec(n_cur);
+            const double gr = rr > 0.0 ? rate_rec(m) / rr - 1.0 : 0.0;
+            score = std::max(score, gr - pi - rev - params.min_gain - FAST_MIN - Z_DOWN * gain_se(m, n_cur, false, true));
+        }
         if (score > best) {
             best   = score;
             target = m;
@@ -1195,12 +1605,13 @@ void common_spec_auto::decide() {
             // the text changed: the request's estimates start from the burst's windows (the extrapolated positions
             // with little weight), so the next decisions do not read the old text into the new one
             for (int32_t k = 1; k < (int32_t) r.size() && k < (int32_t) pb.size(); ++k) {
-                r[k].req_v = pb[k];
+                r[k].req_v = r[k].rec_v = pb[k];
                 r[k].fast  = pb[k];
-                r[k].req_n = k <= here ? std::max(burst_win, 2) : 2;
+                r[k].req_n = r[k].rec_n = k <= here ? std::max(burst_win, 2) : 2;
             }
             reset_shift();
             probs_ok = false;
+            probs_med_ok = false;
             last_from    = 0; // the burst was the move
             if (probe_restarted) {
                 cost_regime(here + 1);
@@ -1407,6 +1818,18 @@ std::string common_spec_auto::describe() const {
              zero_ms > 0.0 ? 100.0 * shadow0_ms / zero_ms : 0.0, zero_ms, shadow0_cost(), shadow0.n > 0 ? "" :
              ", not measured");
     s += buf;
+    // the gate: windows gated, tokens kept and left out, the calibration per confidence bin (prior-only bins in brackets)
+    if (conf_windows > 0) {
+        snprintf(buf, sizeof(buf), " gate %lld of %lld windows with confidences (skill %.3f over %d outcomes), %lld "
+                 "tokens kept, %lld left out, acceptance by confidence", (long long) gate_windows,
+                 (long long) conf_windows, gate_skill(), err_mean.n, (long long) gate_kept, (long long) gate_left);
+        s += buf;
+        for (int32_t b = 0; b < common_spec_gate::BINS; ++b) {
+            snprintf(buf, sizeof(buf), cal[b].n > 0 ? " %.2f" : " (%.2f)", calibration(b));
+            s += buf;
+        }
+        s += " |";
+    }
     s += " acc/pos";
     for (int32_t k = 1; k <= params.n_max + 1 && k < (int32_t) r.size(); ++k) {
         snprintf(buf, sizeof(buf), r[k].evidence() > 0 ? " %.2f" : " (%.2f)", prob_r(k));
@@ -1417,9 +1840,14 @@ std::string common_spec_auto::describe() const {
         snprintf(buf, sizeof(buf), r[k].slot.n > 0 ? " %.2f" : " -", r[k].slot.v);
         s += buf;
     }
-    s += ") (request";
+    s += ") (window";
     for (int32_t k = 1; k <= params.n_max + 1 && k < (int32_t) r.size(); ++k) {
         snprintf(buf, sizeof(buf), r[k].req_n > 0 ? " %.2f/%d" : " -", r[k].req_v, r[k].req_n);
+        s += buf;
+    }
+    s += ") (recent";
+    for (int32_t k = 1; k <= params.n_max + 1 && k < (int32_t) r.size(); ++k) {
+        snprintf(buf, sizeof(buf), r[k].rec_n > 0 ? " %.2f/%d" : " -", r[k].rec_v, r[k].rec_n);
         s += buf;
     }
     s += ") | drafted/pos";
