@@ -54,7 +54,7 @@ switch ($Stack) {
         $mmproj = Join-Path $modelRoot 'mmproj-gemma-4-26B-A4B-it-qat-heretic-BF16.gguf'
         $arguments = @(
             '--model', $model,
-            '--cache-type-k', 'turbo4', '--cache-type-v', 'turbo2',
+            '--cache-type-k', 'turbo4', '--cache-type-v', 'turbo3',
             '--n-cpu-moe', 14,
             '--mmproj', $mmproj,
             '--spec-type', 'draft-mtp', '--model-draft', $draft,

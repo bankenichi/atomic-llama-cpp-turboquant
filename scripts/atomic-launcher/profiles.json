@@ -47,7 +47,7 @@
         "draft_model_file": "mtp-gemma-4-26B-A4B-it.gguf",
         "mmproj_file": "mmproj-gemma-4-26B-A4B-it-qat-heretic-BF16.gguf",
         "cache_type_k": "turbo4",
-        "cache_type_v": "turbo2",
+        "cache_type_v": "turbo3",
         "draft_cache_type_k": "turbo3",
         "draft_cache_type_v": "turbo3",
         "n_cpu_moe": 14,
