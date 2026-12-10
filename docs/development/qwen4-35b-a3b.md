@@ -31,10 +31,8 @@ gives the tokenizer.
 The vector file holds one unit direction per layer (1-39, the model card's "N/H/T" refusal directions, cycled). In
 llama.cpp's stock add mode it would be *added*; the card projects it out:
 
-| `--cvec-mode` | after each layer in the range, every residual row `h` |
-|---|---|
-| `add` (default, stock) | `h <- h + d` |
-| `project` | `h <- h - |d| (h . v) v`, `v = d / |d|` (a unit `d` is removed from `h`) |
+- `add` (default, stock): after each layer in the range, every residual row `h <- h + d`
+- `project`: `h <- h - ‖d‖ (h · v) v` with `v = d / ‖d‖` (a unit `d` is removed from `h`)
 
 `d` is the sum of the scaled files' `direction.<layer>` rows, as the stock loader builds it. `--cvec-dir single:L`
 uses layer L's direction on every layer of the range (project mode). On `qwen4exp` the vector acts after the layer's
@@ -50,20 +48,26 @@ it can share a batch; the last layer of a model that crops its rows to the outpu
 The server makes that call for every slot when a vector is loaded, and a request's `"control_vector": false` (alias
 `"experimental_speed_projection": false`, the card's name) runs it on the stock model. Cached state is tagged with the
 setting it was computed with, like a LoRA config: a slot's cached prompt of the other setting is cleared at launch, the
-host prompt cache and the slot selection skip states of the other setting.
+host prompt cache and the slot selection skip states of the other setting. Slot files (`--slot-save-path`) do not
+record the setting, so a slot whose prompt ran with the vector off is not saved (an error says why), and a restored
+slot counts as steered. With a vector loaded the server always runs the masked graph (a mat-vec, two broadcast
+multiplies and a subtraction per steered layer, or a repeat, a multiply and an add in add mode); its cost on the GPU is
+one of the round's measurements.
 
 `--control-vector-scaled` now takes the scale after the *last* colon, so a Windows path with a drive letter works.
 
-Tests (`test-cvec`, on the fixed-seed llama and qwen4exp models of `test-llama-archs`; the fixture has two layers, so
-one layer is steered):
+Tests (`test-cvec`, on fixed-seed llama and qwen4exp models of `test-llama-archs` with four layers, CPU backend; with
+the last token as the only output, layers 1-2 read the per-token mask and the cropped last layer its output rows in
+the same graph):
 
 - add mode through the mask equals the stock add mode bit for bit;
 - a sequence switched off equals a context without a vector bit for bit (add and project);
-- after the steered layer every residual row is `pre - |d| (pre . v) v` against a double reference (worst relative
-  error 1.3e-8 on llama, 1.1e-8 on the four qwen4exp streams);
+- after each steered layer every residual row is `pre - |d| (pre . v) v` against a double reference (worst relative
+  error 8.4e-9 on llama, 1.1e-8 on the four qwen4exp streams, three steered layers each);
 - project mode with the mask equals it without the mask bit for bit, with every token as an output and with the last
   token only (the cropped last layer);
-- two sequences in one batch, one on and one off, each give their single-sequence logits (within 1e-8).
+- two sequences in one batch, one on and one off, each follow their own setting (asserted: within 1 % of the distance
+  between the two settings' logits).
 
 `test-server-spec-state` checks that the prompt cache never hands a state of one setting to a request of the other.
 
@@ -77,9 +81,11 @@ order, f32 norms and conv kernels, bf16 or Q4_0 selector codebooks, behind a tex
 (`gguf-py/gguf/scripts/gguf_dflash2_pack.py`) writes the GGUF that `convert_hf_to_gguf.py` writes for the same
 checkpoint, copying every tensor's bytes: nothing is dequantized or requantized. Every value the pack records is checked
 against the drafter's `config.json`, which supplies what the pack does not (causal attention, the sliding-window
-layers, the context length, the rotary width); the tokenizer comes from the target. `--to-pack` writes the pack back:
-the release's pack round-trips byte for byte (sha256 equal), and `test-dflash2-pack` checks that, the names, shapes,
-metadata and refusals on a synthetic pack.
+layers, the context length, the rotary width); what the HF converter would also write but no pack needs so far (RoPE
+scaling, an input embedding scale, bidirectional attention) is refused, not dropped. The tokenizer comes from the
+target. `--to-pack` writes the pack back: the release's pack round-tripped byte for byte (sha256 equal; checked by
+hand, the pack is not in the repository), and `test-dflash2-pack` checks the round trip, the names, shapes, metadata
+and refusals on a synthetic pack written in Strata's layout.
 
 The RadixArk drafter, like SGLang's DFlash taps, reads each target layer's *block input*: the next layer's attention
 input after its hyper-connection mix and per-stream norm, not the mean of the streams leaving the layer (Strata's
@@ -122,3 +128,25 @@ The projection mode, the DF2P layout, the block-input tap and the STRP format fo
 projection mode derives from (`01-qwen4exp-cvec-hooks.patch`, `02-cvec-projection-mode.patch` of an
 `experimental-speed-projection` package); they were not found in public. The `qwen4exp` hook is upstream llama.cpp
 (#33786). See `NOTICE.md`.
+
+## Review
+
+An independent review (Claude Sonnet 5.5, read-only,
+[`reviews/2026-12-qwen4-35b-support--claude-sonnet-5.5.md`](reviews/2026-12-qwen4-35b-support--claude-sonnet-5.5.md),
+committed unedited) of `3770d4f7a..652e4eb5e` approved with fixes: three should-fix items, no must-fix. Outcomes:
+
+| Item | Outcome |
+|---|---|
+| 1 slot files do not carry the control vector setting | Fixed: with a vector loaded, a slot whose prompt ran with it off is not saved (an error says why); a restored slot counts as steered |
+| 2 the two-layer fixture steered only the cropped last layer | Fixed: `test-llama-archs --n-layer`, a 4-layer fixture for `test-cvec` (three steered layers; the mask and its output rows in one graph; the shorter range runs) |
+| 3 the converter dropped what the HF converter would write | Fixed: RoPE scaling, an input embedding scale and bidirectional attention are refused; no invented context length |
+| 4 `--tap auto` on a free-text source | A pack without a source needs `--tap`; the decision is logged |
+| 5 the round trip is tested on the tool's own writer | Noted above: the release's pack was checked by hand (not in the repository) |
+| 6 the server always runs the masked graph | Documented; its cost on the GPU is measured in the round's GPU jobs |
+| 7 CPU-only tests | The GPU behaviour is the round's GPU jobs; noted |
+| 8, 9 expert profile: a wrong doc pointer; allocation before a size check | Fixed: the pointer; the file size and a bound on the pair count are checked before anything is allocated (tests added) |
+| 10 `--control-vector-scaled` messages, `--cvec-dir` env | Fixed: the scale must parse entirely, with the format message; `LLAMA_ARG_CVEC_DIR` |
+| 11 docs: a table with `\|d\|`, the mixed-batch bound, the round-trip claim | Fixed |
+| 12 the block-input tap is context-wide | Noted: one drafter per target context in the server; a second drafter wanting the stream mean would get the block input |
+| 13, 14 multi-sequence tokens, thread safety | Documented in `llama.h` (first sequence; not thread-safe against a running decode) |
+| 15, 16 attribution, checks found fine | Nothing to do |
