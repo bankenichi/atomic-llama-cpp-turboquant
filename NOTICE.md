@@ -40,6 +40,23 @@ of its parent projects.
   feature with the converged scheduler, but the original mechanism and reported
   benchmark work are credited to that source.
 
+- Control vector projection mode, DFlash2 pack format, block-input tap and expert
+  profile format: **Strata** (MIT, Copyright (c) 2026 Niko1221 and the Strata
+  contributors; [repository](https://github.com/Niko1221/Strata), and the
+  [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata) fork that the
+  Qwen4-35B-A3B GSQ-RCO model card names). No Strata code is copied: this fork
+  reimplements the behaviour its sources describe (`engine/include/strata/kernels/cvec.hpp`
+  and the loader in `engine/src/program/generate.cpp` for `--cvec-mode project`,
+  `--cvec-dir` and the per-request `experimental_speed_projection` switch;
+  `terminal/tools/dflash2_pack.py` for the DF2P pack layout;
+  `engine/include/strata/core/tap_plan.hpp` for the block-input tap;
+  `terminal/tools/make_profile.py` for the STRP expert profile). Strata's comments
+  derive its projection mode from the llama.cpp patches `01-qwen4exp-cvec-hooks.patch`
+  and `02-cvec-projection-mode.patch` of an `experimental-speed-projection` package;
+  those patches were not found in public, so the design is credited to that package
+  through Strata. The qwen4exp control vector hook itself is upstream llama.cpp
+  ([PR #33786](https://github.com/ggml-org/llama.cpp/pull/33786)).
+
 Git history is the authoritative per-line/per-commit attribution record. Imported
 commits and merge ancestry must not be squashed merely to make the history look
 local.
@@ -58,6 +75,9 @@ local.
 | Media-aware speculative decoding | Upstream EAGLE3 ([PR #18039](https://github.com/ggml-org/llama.cpp/pull/18039)), DFlash/DSpark, and MTP drivers; Atomic mmproj/speculation coexistence direction by Biogenic Ooze at commit `ead60fb4f` | Per-implementation media policies, compact EAGLE/draft-simple position domains, retained-image MTP bridging, and isolated failure finalization |
 | Expert upload overlap and mmap host pinning | thecodacus branch linked above | Windows `GetSystemInfo` page handling and this fork's env-gated integration |
 | Gemma 4 vision, context-shift, prompt-cache, and coexistence fixes | This personal fork, built on upstream mtmd and AtomicBot model work | Owner-specific integration and regression coverage |
+| Control vector projection mode (`--cvec-mode project`, `--cvec-dir`) and per-request switch | Strata (MIT) and, through its comments, the `experimental-speed-projection` llama.cpp patches; the qwen4exp hook is upstream llama.cpp | Reimplemented as a ggml graph op sequence with a per-sequence mask input; prompt-cache states tagged by the setting |
+| DFlash2 pack to GGUF, block-input tap | Strata's DF2P pack writer and tap plan (MIT); the drafter is RadixArk/Qwen4-35B-A3B-Dflash2 | `gguf-dflash2-pack` converter (bytes copied unchanged, round trip), `dflash.tap_block_input` metadata and the qwen4exp capture |
+| Expert profile reader | Strata's STRP profile format (MIT) | `common/expert-profile.h` reader only |
 | Launcher configuration UI | [`bankenichi/llama-config-ui`](https://github.com/bankenichi/llama-config-ui), retained as a separately versioned submodule with its original Git history | Typed Atomic launcher adapter, feature validation, managed lifecycle, profiles, diagnostics, and tests |
 
 Named contributor summary (non-exhaustive; Git history remains authoritative):
