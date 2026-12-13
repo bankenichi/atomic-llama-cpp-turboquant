@@ -55,6 +55,12 @@ bool ggml_cuda_basalt_wgemm_supported(const ggml_tensor * op, int cc) {
     if (K % 128 != 0 || rows % 16 != 0 || a->ne[2] != 1 || a->ne[3] != 1 || !ggml_is_contiguous(a)) {
         return false;
     }
+    // FP8 keeps the whole K in each block (no split-K), so the blocks are the 16-row tiles: fewer tiles than SMs leave
+    // the card partly idle (a Basalt pack's hc down projection, K 8192 into 256 rows: 16 blocks, 7.2 us against 6.8 us
+    // on ggml-cuda's path; the hc up projection, K 256 into 8192 rows: 4.0 us against 16.6 us)
+    if (rows/16 < ggml_cuda_info().devices[ggml_cuda_get_device()].nsm) {
+        return false;
+    }
     // the activations: F32 rows of K values, the columns of a 3D/4D src1 flattened
     const int64_t T = b->ne[1]*b->ne[2]*b->ne[3];
     if (T < 1 || T > k_basalt_wgemm_max_cols || b->nb[0] != sizeof(float) ||

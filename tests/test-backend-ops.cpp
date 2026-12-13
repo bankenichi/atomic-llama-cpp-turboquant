@@ -16036,9 +16036,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_I8, GGML_TYPE_F32, 136, 33, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, 2));
     }
     // FP8 E4M3 weights at decode widths with a scale per tensor or per row: CUDA runs Basalt's window_gemm where its
-    // targets are built (up to 16 columns, K a multiple of 128, rows of 16), the scale folded in; 17 columns take
-    // ggml-cuda's own path. Shapes: a Basalt pack's hc projections (K 256 into 8192 rows, K 8192 into 256), and K 384
-    // into 144 rows (the narrowest K slice, rows not a multiple of 64)
+    // targets are built (up to 16 columns, K a multiple of 128, at least one 16-row tile per SM), the scale folded in;
+    // 17 columns and narrower matrices take ggml-cuda's own path. Shapes: a Basalt pack's hc projections (K 256 into
+    // 8192 rows: window_gemm; K 8192 into 256 rows: ggml-cuda), and K 384 into 144 rows
     for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{8192, 256}, {256, 8192}, {144, 384}}) {
         for (int64_t n : {1, 3, 8, 16, 17}) {
             for (int scale_gran : {1, 2}) {
