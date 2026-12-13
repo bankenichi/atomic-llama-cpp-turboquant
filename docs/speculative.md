@@ -298,6 +298,17 @@ For embedded NextN, omit `--model-draft`; the target file is reopened through th
 draft architecture automatically. The historical `mtp`/`nextn` speculative type
 names and `--draft-max`/`--draft-block-size` options are not accepted.
 
+**Draft vocabulary.** A qwen35 or qwen4exp file may carry a reduced output head for
+the NextN block: `blk.N.nextn.draft_head.weight` (`[n_embd, n_draft]`, any matmul
+type, with an optional `.scale`) and `blk.N.nextn.draft_head_ids.weight` (I32
+`[n_draft]`, the target token id of each row). The draft step then computes logits
+for those rows only and scatters them into a full-vocabulary row whose other entries
+are `-inf`, so a draft token is always one of the listed ids. Verification still uses
+the target's full head, so the output is unchanged; only acceptance can differ.
+`LLAMA_MTP_DRAFT_HEAD_OFF=1` ignores the reduced head and drafts over the full one
+(for comparisons). DFlash drafts take the same idea through their own `output.weight`
+plus a `d2t` tensor of target ids.
+
 See [`../MTP.md`](../MTP.md) and [`../NEXTN.md`](../NEXTN.md).
 
 ### LiliCorr (`draft-lilicorr`)

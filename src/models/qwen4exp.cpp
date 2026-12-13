@@ -336,6 +336,16 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
+        // optional draft vocabulary: the output head's rows of the K tokens the head may propose (Basalt's
+        // mtp/draft_vocab), with their vocabulary ids; the same tensors as qwen35's trimmed draft head
+        if (const ggml_tensor * dh = ml.get_tensor_meta(tn(LLM_TENSOR_NEXTN_DRAFT_HEAD, "weight", il).str().c_str())) {
+            const int64_t n_draft_vocab = dh->ne[1];
+            nextn.draft_head     = create_tensor(tn(LLM_TENSOR_NEXTN_DRAFT_HEAD,     "weight", il), { n_embd, n_draft_vocab }, mtp_flags);
+            nextn.draft_head_ids = create_tensor(tn(LLM_TENSOR_NEXTN_DRAFT_HEAD_IDS, "weight", il), { n_draft_vocab },         mtp_flags);
+            if (nextn.draft_head_ids && nextn.draft_head_ids->type != GGML_TYPE_I32) {
+                throw std::runtime_error(format("%s must be I32", nextn.draft_head_ids->name));
+            }
+        }
     }
 }
 
@@ -690,7 +700,22 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    static const bool draft_head_off = getenv("LLAMA_MTP_DRAFT_HEAD_OFF") != nullptr;
+    if (layer.nextn.draft_head && layer.nextn.draft_head_ids && !draft_head_off) {
+        // logits for the draft vocabulary only, scattered into a full-vocabulary row of -inf: the head reads K rows
+        // of the output head instead of n_vocab, and the target still verifies every draft, so only the set of
+        // tokens the head can propose changes
+        const int64_t n_k   = layer.nextn.draft_head->ne[1];
+        const int64_t n_out = cur->ne[1];
+        const int64_t n_voc = model.output->ne[1];
+        ggml_tensor * lk   = build_lora_mm(layer.nextn.draft_head, cur); // [K, n_out]
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_voc, n_out), -INFINITY);
+        full = ggml_set_rows(ctx0, full, ggml_reshape_3d(ctx0, lk, 1, n_k, n_out),
+                             ggml_reshape_2d(ctx0, layer.nextn.draft_head_ids, n_k, 1));
+        cur = ggml_reshape_2d(ctx0, full, n_voc, n_out);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
