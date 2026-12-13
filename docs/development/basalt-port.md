@@ -799,6 +799,145 @@ the op from 23.3 to 20.0 ms per graph, under 1 % of a ubatch, at the KLD floor. 
 conv, the q/k norms, the recurrence and the closing gated norm (about 70 ms for 16k against the fork's 360 in the
 trace above). It is step 4.
 
+### K2, step 4: the gated DeltaNet prompt chain on `gdn_recurrence` (shared)
+
+Basalt runs a DeltaNet layer's prompt, from the qkv projection to the gated output norm, as one call of
+`gdn_recurrence` (shared `src/kernels/cuda/gdn_prompt.cu`, in the K0 targets unchanged). It does the 4-tap causal
+conv over the conv history with the SiLU, the q/k L2 norms, the recurrence in 16-token chunks on the tensor cores with
+the state in FP32, and the closing RMS norm with its weight and the output gate. It updates the conv history and the
+state in place. ggml builds the same layer as about 20 nodes (`CONCAT` of the conv state and the transposed qkv, the
+conv-state store, `SSM_CONV`, `SILU`, two L2 norms as `RMS_NORM` + `SCALE`, `GATED_DELTA_NET`, the state store,
+`RMS_NORM`, the weight, the gate), each a kernel or two, with the state and the activations in FP32.
+
+The glue (`ggml-cuda/basalt-gdn.cu`) finds the chain in the graph and runs it as one call:
+
+- **Match.** At each `CONCAT`, forward over the next nodes: ops, sources, views, shapes and strides, with no data
+  read. Keyed on ops and on the geometry Basalt's kernels take, not on the architecture. Three gate forms:
+  `MUL(…, SIGMOID(z))` (qwen4exp), `GLU SWIGLU(z, …)` (qwen35, qwen35moe) and `MUL(…, SILU(z))`.
+- **Conditions** (the kernel's): state size 128, 16 key heads, 32 or 48 value heads, 4 conv taps, F32 activations,
+  one sequence, more than 32 tokens (shorter steps are Basalt's decode window, and keep ggml-cuda's kernels), gates
+  already activated (no raw gates, replay, rows mode or state snapshots), and the L2 norm's epsilon equal to the
+  closing norm's (Basalt takes one). Each condition that fails leaves the chain on ggml-cuda's ops.
+- **Run.** At the `GATED_DELTA_NET` node, the cached state is transposed from ggml's `[head][value][key]` into
+  Basalt's `[key][head][value]`, into the node's own state rows. At the chain's last node, one `gdn_recurrence`
+  call writes the output; the state is then transposed back into its cache cell and the conv history copied into its
+  cell. The other nodes are skipped.
+- **Allocation.** ggml-alloc frees a tensor after its last reader in the graph, so qkv, the gates and z would be
+  reused before the last node reads them. The CUDA backend's `graph_optimize` adds allocation dependencies that keep
+  them (and the `GATED_DELTA_NET` output, which holds the state between the two calls) until the last node. Before
+  recording a chain, the evaluator also checks that no other node between writes those tensors or the two cells. A
+  graph that was allocated another way therefore runs the chain only where that holds.
+- `GGML_CUDA_BASALT_OFF=gdnprompt` keeps ggml-cuda's ops. The hooks in upstream-owned files are listed in
+  `src/basalt/PORTED.md`.
+
+**What the chain assumes, and who else has it** (for the generalization pass after parity):
+
+| Assumption | Why | Models on disk that meet it |
+|---|---|---|
+| The op chain above, with one of the three gate forms | the call fuses all of it | qwen4exp (the pack, Flash-Next), qwen35moe (Qwen3.6-35B-A3B) |
+| State size 128, 16 key heads, 4 taps | Basalt's kernels are compiled for these | all three |
+| 32 or 48 value heads | the two instances Basalt compiles | 32: the pack, Qwen3.6-35B-A3B; 48: Flash-Next |
+| F32 activations and state, one sequence | the kernel's I/O; one state per call | every prompt of one sequence |
+| More than 32 tokens | the window path covers shorter steps | prompt ubatches |
+| One epsilon for the L2 norm and the closing norm | one `eps` argument | all three (both use the model's RMS epsilon) |
+
+Not covered: several sequences in one ubatch (one call per sequence would do it), other head counts (Basalt's
+kernels are templated on the value heads only through these two instances), and raw gates (the fork's `RAW_GATES`
+mode).
+
+Tests: `test-backend-ops -o GDN_PROMPT` builds the chain as the models do against the CPU, for the three gate forms,
+32 and 48 value heads, 32 (below the window: ggml-cuda), 33, 64, 300 and 1,024 tokens, and two chunks in one graph
+whose second reads the first one's stores.
+
+Each of the six forms (three gates, 32 and 48 value heads) logs the `gdn_recurrence` line in a process of its own;
+the 32-token cases do not.
+
+**Numerics.** KLD on the prompt, 2 chunks of 4,096 tokens at ubatch 4,096, streamed, the experts on the host, against
+the same build with `GGML_CUDA_BASALT_OFF=gdnprompt` (the other K2 paths at their defaults):
+
+| Run | Mean KLD | 99.9 % | Same top token |
+|---|---:|---:|---:|
+| The pack: base again | 0.0000 | 0.00006 | 100.00 % |
+| The pack: the chain on `gdn_recurrence` (sigmoid gate, 32 value heads) | 0.0181 | 0.611 | 94.21 % |
+| The pack's floor (ggml-cuda alone at ubatch 2,048 / 1,024, above) | 0.0193 / 0.0191 | 0.451 / 0.521 | 94.90 / 94.24 % |
+| Qwen3.6-35B-A3B Q8_0: the chain (SwiGLU gate, 32 value heads) | 0.0040 | 0.133 | 97.63 % |
+
+The mean sits on the pack's floor; the 99.9 % point is a little above the two floor runs (0.61 against 0.45 and
+0.52). Basalt rounds q and k to BF16 and runs the chunks on tensor cores where ggml-cuda keeps FP32. On the Q8_0
+GGUF the change is below that model's own fusion noise (0.0054, the GGUF section above). The chain is on by default.
+
+**Speed.** Prefill tok/s, the best prefill row (ub 4096, `--moe-stream`, `--moe-host-op`, page-locked), one job, the
+rows interleaved (off, on, off, on; the first launch read the pack cold):
+
+| Row | 16k | 64k | Card peak |
+|---|---:|---:|---:|
+| `GGML_CUDA_BASALT_OFF=gdnprompt` (K2 steps 1-2 defaults) | 4,467 (the cold first launch: 3,067) | 4,292 (the first launch: 4,177) | 14,261-14,480 MiB |
+| The chain on `gdn_recurrence` (default) | 4,756 / 4,839 | 4,536 / 4,598 | 14,250 MiB |
+| Basalt v0.7.2 | 19,481 | 16,852 | 14,995 MiB |
+
+About +7 % at 16k and +6 % at 64k, against the ~290 ms the trace above gives the DeltaNet layers.
+
+**Wall against kernels** (nsys, nodes traced, the 16k fixture on the same row; 16,413 tokens, so per 4,096-token
+ubatch is the prompt figure over 4.007; times under the trace are not speed results):
+
+| Configuration | Wall | Kernel sum | Launches | GPU idle | Copies with no kernel running | Per 4,096-token ubatch: wall / kernels / launches |
+|---|---:|---:|---:|---:|---:|---|
+| `GGML_CUDA_BASALT_OFF=gdnprompt` | 3,192 ms | 2,746 ms | 20,090 | 233 ms | 204 ms | 797 ms / 685 ms / 5,014 |
+| The chain on `gdn_recurrence` (default) | 3,020 ms | 2,514 ms | 19,850 | 279 ms | 223 ms | 754 ms / 627 ms / 4,954 |
+
+Wall minus kernels is the GPU idle plus the copies that run with no kernel beside them. Where the 279 ms of idle go
+(each idle nanosecond charged to the CUDA call the host is in at that moment): waits for the stream ring's copies
+(`cudaEventSynchronize`) 75 ms, stream synchronizations 53 ms, host memory registered and unregistered inside the
+prompt (3 calls) 24 ms, launch calls 20 ms, copy calls 12 ms, and host work outside CUDA calls (graph build,
+scheduling, the host's own ops) 113 ms. The chain removes 232 ms of kernels; the idle grows by 45 ms, mostly waits on
+the copies, which the shorter kernels no longer hide. The launches fall by only 240, about two per chain: the call
+launches several kernels of its own, plus the state transposes in and out and the conv-history copy.
+
+### Round K: the avenues ledger
+
+Targets (owner): prefill at 85 % of Basalt, decode at 90 %, and as close to Basalt as the avenues allow, with every
+avenue tried. Each row is one component of the gap, sized from the two-engine prefill trace (16k prompt, per prompt,
+the fork's best row against Basalt's second prompt), the decode step comparison, and the wall-against-kernel rows.
+A row leaves the ledger only with one of four states: **done** (with its gain), **measured, no gain** (with the
+numbers), **blocked** (with the obstacle and a code reference) or **not tried yet**.
+
+Prefill, 16k prompt (fork at the start of K2: 3,440 ms wall, 2,883 ms of kernels, 21,670 launches; after step 4:
+3,020 ms, 2,514 ms, 19,850; Basalt: 841 ms wall, 866 ms of kernels, 6,643 launches). The component sizes are from the
+trace at the start of K2 unless the row says otherwise:
+
+| # | Component | Fork | Basalt | State |
+|---|---|---:|---:|---|
+| P1 | Routed NVFP4 experts (kernels) | ~820 ms | ~165 ms | **done, opt-in** (`a4prompt`, Basalt's `moe_fp4`: 147 → 46 ms a ubatch with both opt-ins); the default stays on ggml-cuda's MMQ, as Basalt's FP4 activations sit at KLD 0.055 against a floor of 0.019. An 8-bit-activation NVFP4 path is **not tried yet** (next after the scheduler step) |
+| P2 | Dense int8 projections | 310 ms | 125 ms | **done, opt-in** (`i8prompt`, Basalt's `i8::gemm`: 96 → 51 ms a ubatch); default **blocked** on numerics: Basalt rounds a token's activations under one scale (KLD 0.025 against the floor 0.019; `src/prefill/i8_gemm.cu`) |
+| P3 | Dense FP8 projections | ~245 ms | 19 ms | **done** (`fp8prompt` default, at the floor); the FP8 activation quantization (amax and quantize passes, ~180 ms in the trace) that Basalt fuses into `hc_read` is **not tried yet** (Qwen4 chain step) |
+| P4 | Gated DeltaNet | ~360 ms | ~70 ms | **done** (step 4, Basalt's `gdn_recurrence`, default: kernels -232 ms, wall -172 ms per 16k, prefill +7 % / +6 % at 16k / 64k, KLD at the floor) |
+| P5 | Attention (QSA) | ~340 ms | ~190 ms | **not tried yet** (Qwen4 chain step, with the KV layout comparison below) |
+| P6 | Dense BF16 and its input converts | ~130 ms | ~8 ms | **not tried yet** (Qwen4 chain step: the converts, 74 ms) |
+| P7 | Hyper-connections and norms | ~410 ms | ~165 ms | **not tried yet** (Qwen4 chain step) |
+| P8 | Expert copies: 42.4 GB against 10.5 GB; time with no kernel running (after step 4) | 223 ms | | **not tried yet** (step 3, the chunking; decided after the scheduler step) |
+| P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step) |
+| P10 | Launches (after step 4) | 19,850 | 6,643 | tracked per step (fused chains remove launches) |
+| P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |
+
+Decode (conv fixture; Basalt 294.7 tok/s at about 2.6 tokens a verify step):
+
+| # | Component | Fork | Basalt | State |
+|---|---|---:|---:|---|
+| D1 | Verify step at ~3.5 rows | ~9.0 ms | ~8.8 ms with its drafting | **done** (K1: window GEMMs, grouped experts, int8 rows) |
+| D2 | Tokens gained a step (the draft window and rule) | | ~2.6 | **not tried yet** (round C) |
+| D3 | Drafting cost per step | | | **not tried yet** (not measured apart from the step) |
+
+Owed comparisons:
+
+- **KV cache layouts** (with P5): Basalt's `--kv int8` (int8 codes, one FP16 scale per 64 values) against the fork's
+  q8_0 (one F16 scale per 32), q4_0 with the exact tail (`--kv-tail 1024 --kv-head 128`) and F16 as the base, on the
+  pack, same card and context: KLD against F16, KV MiB, prefill and decode tok/s. First check whether Basalt's int8
+  layout as a fork KV type lets its attention readers port unchanged, against bridging from q8_0. Two more rows: an
+  asymmetric pair like Basalt's k8v5 (`-ctk q8_0 -ctv q5_1`, or what stops the CUDA attention path from taking it),
+  and the same pair with the exact tail. Basalt has no exact tail: say what its attention readers need to honour
+  `--kv-tail` (the second pass over the exact slots, the per-query window), and so whether q4_0 with the tail stays on
+  the fork's FlashAttention kernel or gets the tail as a fork addition on Basalt's chain.
+
 ## Not yet ported
 
 - **Round B:** the VRAM budget (`--vram-reserve-mib`), the adaptive tier with heat swaps and its bus budget, elastic KV.
