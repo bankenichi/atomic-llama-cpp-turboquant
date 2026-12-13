@@ -86,25 +86,47 @@ community fixtures. Decode runs conv, struct and prose: 1,200, up to 8,192 and 1
 other two are sampled at temperature 0.6. Prefill runs the 16k and 64k prompts. Basalt v0.7.2 was measured on the
 same card with the same fixtures.
 
-**Logits.** Hosted op at ub 4: KLD 0.0116 ± 0.0016 against today's path. That is within the noise yardstick, the CPU
-share 0.5 at 0.0101 ± 0.0013. Prefill streaming at ub 2048: KLD 0.0, with the same top token at every position.
+**Logits.** Hosted op at ub 4: KLD 0.0116 ± 0.0016 against today's path. The yardstick is today's other way of
+computing misses, the CPU share 0.5: 0.0101 ± 0.0013. The two are within each other's noise, but that yardstick is not
+exposure-matched: it computed 27.6 % of the misses on the CPU, the hosted op all of them. The CPU share 1.0 computes
+every miss on the CPU once the cache is full. Against it, over 2,048 tokens on the build with the review fixes, the
+hosted op is at 0.0174 ± 0.0017 and the yardstick at 0.0148 ± 0.0015: 1.2 combined standard errors apart, within
+noise. Prefill streaming at ub 2048: KLD 0.0, with the same top token
+at every position.
 
-**Decode**, tok/s conv / struct / prose, without drafting unless marked:
+**Decode**, tok/s conv / struct / prose, one run each in one launch series:
 
-| Path | conv | struct | prose |
-|---|---:|---:|---:|
-| Today's path (ub 512) | 60.2 | 85.5 | 72.1 |
-| `--moe-host-op` | 74.9 | 100.9 | 88.5 |
-| `--moe-host-op`, MTP drafting | 86.7 | 141.5 | 99.4 |
-| Basalt v0.7.2 | 294.7 | 695.3 | 239.8 |
+| Path | Drafting | conv | struct | prose |
+|---|---|---:|---:|---:|
+| Today's path (ub 512) | none | 60.2 | 85.5 | 72.1 |
+| `--moe-host-op` | none | 74.9 | 100.9 | 88.5 |
+| Today's path (ub 512) | MTP | 68.3 | 133.9 | 75.7 |
+| `--moe-host-op` | MTP | 86.7 | 141.5 | 99.4 |
+| Basalt v0.7.2, its defaults, thinking off | its own | 294.7 | 695.3 | 239.8 |
+
+Flags: common to the fork rows, `-c 67584 -fa on -ctk q8_0 -ctv q8_0 -ngl 99 -fit off -b 2048 -ub 512
+--moe-cache-mib 8000` with every routed expert in host memory; MTP is `--spec-type draft-mtp --spec-draft-n-max 3
+--spec-draft-n-min 0 --spec-draft-auto`. The hosted op, MTP drafting and the MoE cache are opt-in; ub 512 is the
+default.
+
+On the final round A build (the admission bound and the review fixes), the same four runs gave 61.2 / 82.8 / 70.5,
+80.4 / 102.9 / 91.5, 65.0 / 128.9 / 77.8 and 90.6 / 132.3 / 95.0. Without drafting the hosted op is no slower. With
+MTP, struct fell from 141.5 to 132.3 while the automatic draft length drafted 3,847 tokens against 5,324 before.
+Today's path moved by 3-4 % between the two runs with the same drafts. With single runs this is not resolved.
+
+Only struct is a clean pair: it is greedy, and both paths produce the same 7,230 tokens. There the hosted op gains
+18 % without drafting and 5.7 % with MTP. conv and prose are sampled at 0.6, so the two paths produced different
+text (913 against 1,157 tokens for conv, 902 against 1,026 for prose) with different expert traffic. Their gains,
++23 to +31 %, are indicative only.
 
 **Prefill**, tok/s at 16k / 64k. The cache was warm from the decode fixtures unless marked; the card peak includes
-the desktop. The warm runs also had `--moe-host-op`, which takes only batches of up to 8 tokens. Today's path does
-not use the cache for large batches, so warm or cold matters only to streaming:
+the desktop. The ub 4096 runs also had `--moe-host-op`, which takes only batches of up to 8 tokens. Both paths read
+the cache: today's path copies the cached experts of a large batch from their slots, so a warm cache helps it too:
 
 | Path | 16k | 64k | Card peak |
 |---|---:|---:|---:|
 | Today's path, ub 512 (cold cache) | 415 | 663 | 12,962 MiB |
+| Today's path, ub 512 | 632 | 733 | 12,974 MiB |
 | Today's path, ub 4096 | 2,321 | 2,354 | 13,947 MiB |
 | `--moe-stream`, ub 4096 | 3,525 | 3,490 | 13,931 MiB |
 | `--moe-stream`, ub 4096, page-locked | 4,404 | 4,011 | 13,931 MiB |
@@ -120,10 +142,70 @@ and copied every expert, and struct fell to 93.1 tok/s.
 **What remains.** The fork reaches 20-41 % of Basalt's decode and 23-24 % of its prefill.
 - Decode: one row costs about 7.8 ms of GPU compute. Basalt verifies windows of several rows with its draft rule,
   fused launches and an adaptive tier.
-- Prefill: most of the gain over the default configuration comes from the larger ubatch; streaming adds 1.5× on top
-  (1.7-1.9× page-locked). With page-locked copies the copy stream is no longer the limit. The fork then spends
+- Prefill: against today's path at ub 512 with a warm cache, the best row is 7.0× / 5.5×. Most of that gain comes
+  from the larger ubatch; streaming adds 1.5× on top (1.7-1.9× page-locked). With page-locked copies the copy stream is no longer the limit. The fork then spends
   230-250 µs per prompt token at ub 4096, against Basalt's 51 µs for everything. Basalt's prefill GEMMs and attention
   are the next lever.
+
+## A GGUF model: Qwen3.6-35B-A3B Q8_0
+
+The mechanisms are not specific to packs. The check model is a plain GGUF: Qwen3.6-35B-A3B Q8_0 (36.9 GB,
+`qwen35moe`, 40 MoE layers of 256 experts of 3.3 MB). Settings as above: every routed expert in host memory, an
+8,000 MiB cache (2,508 slots, 23 % of the experts).
+
+**Logits.**
+- Hosted op at ub 4: KLD 0.00212 ± 0.00033 against today's path, against 0.00211 ± 0.00032 for the CPU share 0.5
+  (1,024 tokens). Against the exposure-matched CPU share 1.0 over 2,048 tokens: 0.00476 ± 0.00050 against
+  0.00572 ± 0.00073. All 40 layers are hosted. Prompt eval at ub 4 runs at 150 against 105 tok/s.
+- Prefill streaming: KLD 0.0044 at ub 2048 (two graphs) and 0.0053 at ub 4096 (one graph, every layer streamed).
+  This is a kernel difference, not a data difference:
+  - With `GGML_CUDA_DISABLE_FUSION=1` on both sides, the streamed logits are identical to today's path at both sizes
+    (KLD against today's fused path 0.00535 for both, with the same maximum).
+  - Today's path runs 122 graph splits per ubatch, streaming 2. The scheduler starts a split at each matmul whose
+    weight is a host weight tensor, so today's path cannot use the fused gate/up/GLU MMQ kernel that Q8_0 has. The
+    streamed matmuls read device memory and stay in one split, so they fuse.
+  - The fused kernel accumulates in another order. On this model that moves the logits by about as much as turning
+    today's own fusions off (KLD 0.0054). Perplexity: 5.757 (today's path), 5.766 (streaming), 5.745 (no fusion),
+    each ± 0.30.
+  - The NVFP4 pack takes neither fused kernel, so its streaming KLD is 0.0.
+
+**Speed**, Basalt's fixtures as above, every run at ub 4096 (the hosted op takes only batches of up to 8 tokens), one
+run each in one launch series. Decode in tok/s conv / struct / prose, prefill in tok/s at 16k / 64k:
+
+| Configuration (added flag) | conv | struct | prose | Prefill 16k | 64k | Card peak |
+|---|---:|---:|---:|---:|---:|---:|
+| Today's path, ub 4096 (common flags only) | 34.9 | 25.4 | 46.2 | 1,459 | 1,512 | 13,097 MiB |
+| + hosted op (`--moe-host-op`) | 67.2 | 68.2 | 68.1 | 1,484 | 1,547 | 13,093 MiB |
+| + prefill streaming (`--moe-stream`) | 63.7 | 68.6 | 71.0 | 1,626 | 1,774 | 13,203 MiB |
+
+Common flags: `-c 67584 -fa on -ctk q8_0 -ctv q8_0 -ngl 99 -fit off --moe-cache-mib 8000` with every routed expert in
+host memory (`-ot blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight=CPU`) and `-b 4096 -ub 4096`. None of these is a
+default: the hosted op, streaming and the MoE cache are opt-in, and the default ubatch is 512 (not measured on this
+model). Page-locking (`GGML_CUDA_REGISTER_HOST=1`) is off in all three rows.
+
+- Decode: struct is greedy and all three runs produce the same 7,230 tokens, so it is the clean pair: the hosted op
+  runs it 2.7× as fast. Over all three fixtures, decode rises from 27.8 to 68.1 tok/s (2.4×). conv and prose are
+  sampled, so their texts differ (1,048 / 1,156 / 1,082 and 1,189 / 1,051 / 1,199 tokens).
+- Before the admission bound below, the hosted decode on this model ran at 46.8 / 44.2 / 53.8 tok/s. The bound is
+  the only decode-side change between the two builds. The likely cause is the admitter's copies from pageable host
+  memory, which take the memory bandwidth the expert pool needs.
+- Prefill streaming adds 11 % / 17 %, against 1.5× on the pack. Today's path already copies each host expert
+  matmul's weights to the card at this size; streaming overlaps those copies with compute. This model has 1.9× the
+  pack's expert bytes, copied from pageable memory, so the copies likely dominate and leave less compute to hide them
+  behind. Page-locking (round B) will tell.
+- Prompt evals of the decode fixtures (19 to 98 tokens) take 0.7 to 1.6 s with the hosted op and 0.8 to 4.0 s on
+  today's path.
+
+**A port bug the check found.** Basalt's `lock_resident` raised the working-set minimum by the region plus 512 MiB on
+every call. The hosted MoE locks one range per expert tensor: 40 on the pack, 120 on this GGUF. The hard minimum then
+reached about 60 GiB of 64 GiB, and the first graph failed with CUDA out of memory. The port now adds the margin
+once, and `unlock_resident` lowers the minimum again (both marked in `memory.cpp` and listed in `PORTED.md`).
+
+**A glue bug the check found.** On this model the hosted graphs miss more experts than the link can admit per token
+(about 52 ms per admission batch against 22 ms per token). The admission queue had no bound, so it grew during a long
+generation, and the next prompt waited for all of it: 210 s for 15 tokens after a 7,230-token answer. The queue now
+holds at most two batches; the misses of the graphs beyond are not admitted. On the pack the prompt evals had stayed
+at 0.4-1.4 s, and its decode without drafting is no slower with the bound (above).
 
 ## Not yet ported
 
@@ -133,3 +215,5 @@ and copied every expert, and struct fell to 93.1 tok/s.
 ## Reviews
 
 - Round 1 (profiles, MTP draft vocabulary): [`reviews/2026-12-basalt-port--claude-sonnet-5.5.md`](reviews/2026-12-basalt-port--claude-sonnet-5.5.md).
+- Round A (native load, hosted MoE op, prefill streaming): [`reviews/2026-12-basalt-port-round-a--claude-sonnet-5.5.md`](reviews/2026-12-basalt-port-round-a--claude-sonnet-5.5.md).
+  What was done with each finding is listed in the commits that follow it.

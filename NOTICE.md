@@ -63,10 +63,10 @@ of its parent projects.
   `c696074aa19b348df8efcdf2ce5da31f3a61293e`). These files are copied with their
   upstream paths under `src/basalt/` (the doorbell under `ggml/src/ggml-cuda/basalt/`),
   each with a provenance header; [`src/basalt/PORTED.md`](src/basalt/PORTED.md)
-  lists them and their changes. The licence is in `licenses/LICENSE-basalt`; the
-  JSON library Basalt bundles keeps its own (`licenses/LICENSE-jsonhpp`, Niels
-  Lohmann). The ggml code that Basalt extracted from llama.cpp keeps the ggml
-  authors' notice. The fork's own glue (the hosted MoE op, the prefill streaming
+  lists them and their changes. The licence is in `licenses/LICENSE-basalt`. The
+  ported files contain no other third-party code: the pack reader uses Basalt's own
+  JSON parser. The ggml code that Basalt extracted from llama.cpp keeps the ggml
+  authors' notice (MIT, the licence of this repository). The fork's own glue (the hosted MoE op, the prefill streaming
   ring, the native pack loading) adapts Basalt's designs and says so where it does.
 
 Git history is the authoritative per-line/per-commit attribution record. Imported
