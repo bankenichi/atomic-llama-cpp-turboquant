@@ -10,6 +10,7 @@
 #include "ggml-cuda/basalt-dense.cuh"
 #include "ggml-cuda/basalt-wgemm.cuh"
 #include "ggml-cuda/basalt-experts.cuh"
+#include "ggml-cuda/basalt-factor.cuh"
 #include "ggml-cuda/mul-gathered.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -3924,6 +3925,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // (basalt-experts.cu)
                 if (node->op == GGML_OP_MUL_MAT_ID && !is_concurrent_event_active) {
                     const int consumed = ggml_cuda_basalt_try_experts(*cuda_ctx, cgraph, i);
+                    if (consumed > 0) {
+                        i += consumed - 1;
+                        continue;
+                    }
+                }
+                // the binary-factor (S1_32) routed experts of a decode window, from the gate-up bank's s_pre gather
+                // to the down bank's s_post multiply, on Basalt's frame (basalt-factor.cu)
+                if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active) {
+                    const int consumed = ggml_cuda_basalt_try_factor(*cuda_ctx, cgraph, i);
                     if (consumed > 0) {
                         i += consumed - 1;
                         continue;

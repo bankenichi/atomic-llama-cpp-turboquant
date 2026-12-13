@@ -19,6 +19,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "../src/llama-factored.h" // the binary-factor expert graph, as the model builds it (test_factor_experts)
 
 #include <algorithm>
 #include <atomic>
@@ -8897,6 +8898,104 @@ struct test_moe_blob : public test_case {
     }
 };
 
+// The binary-factor (S1_32) routed experts of the Flash-Next student, built as the model builds them
+// (llm_build_factored_mm_id in src/llama-factored.h, then build_moe_ffn's gate/up views and SwiGLU): per bank the
+// experts' s_pre gathered and multiplied in, sign(V)^T, sign(U), the s_post gathered and multiplied in. At up to 16
+// tokens the CUDA backend runs the whole chain on Basalt's frame (ggml-cuda/basalt-factor.cu; GGML_CUDA_BASALT_LOG=1
+// prints a line), at 17 its per-op path; the CPU runs the ops. Four products in a row with 8-bit activations on both
+// backends (q8_1 on CUDA, the CPU's own vec_dot type), hence the wider bound than one product's 5e-4; a wrong row,
+// expert or scale gives an error of order 1. Written by an AI agent (Claude Opus 5.5).
+struct test_factor_experts : public test_case {
+    const ggml_type type_s; // the scale tables: F16 as the student stores them, or F32
+    const int       n_mats;
+    const int       n_used;
+    const int64_t   n_embd;
+    const int64_t   n_ff;
+    const int64_t   r_gu;
+    const int64_t   r_dn;
+    const int       n_tokens;
+
+    std::string vars() override { return VARS_TO_STR8(type_s, n_mats, n_used, n_embd, n_ff, r_gu, r_dn, n_tokens); }
+    std::string op_desc(ggml_tensor *) override { return "FACTOR_EXPERTS"; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    double max_nmse_err() override { return 2e-3; }
+
+    test_factor_experts(ggml_type type_s, int n_mats, int n_used, int64_t n_embd, int64_t n_ff, int64_t r_gu,
+            int64_t r_dn, int n_tokens)
+        : type_s(type_s), n_mats(n_mats), n_used(n_used), n_embd(n_embd), n_ff(n_ff), r_gu(r_gu), r_dn(r_dn),
+          n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_w) override {
+        auto signs = [&](const char * name, int64_t ne0, int64_t ne1) {
+            ggml_tensor * t = ggml_new_tensor_3d(ctx_w, GGML_TYPE_S1_32, ne0, ne1, n_mats);
+            ggml_set_name(t, name);
+            return t;
+        };
+        auto scales = [&](const char * name, int64_t n) {
+            ggml_tensor * t = ggml_new_tensor_3d(ctx_w, type_s, n, 1, n_mats);
+            ggml_set_name(t, name);
+            return t;
+        };
+        ggml_tensor * v_gu  = signs("v_gu", n_embd, r_gu);
+        ggml_tensor * u_gu  = signs("u_gu", r_gu, 2*n_ff);
+        ggml_tensor * sp_gu = scales("sp_gu", n_embd);
+        ggml_tensor * so_gu = scales("so_gu", 2*n_ff);
+        ggml_tensor * v_dn  = signs("v_dn", n_ff, r_dn);
+        ggml_tensor * u_dn  = signs("u_dn", r_dn, n_embd);
+        ggml_tensor * sp_dn = scales("sp_dn", n_ff);
+        ggml_tensor * so_dn = scales("so_dn", n_embd);
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * gu   = llm_build_factored_mm_id(ctx, v_gu, u_gu, sp_gu, so_gu, x, ids).y;
+        ggml_tensor * gate = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+        ggml_tensor * up   = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], n_ff*gu->nb[0]);
+        ggml_tensor * h    = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * out  = llm_build_factored_mm_id(ctx, v_dn, u_dn, sp_dn, so_dn, h, ids).y;
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue; // the reshapes and the gate/up views
+            }
+            if (t->type == GGML_TYPE_I32) {
+                // distinct experts per token, any of the n_mats
+                std::vector<int32_t> all(n_mats);
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    for (int i = 0; i < n_mats; ++i) {
+                        all[i] = i;
+                    }
+                    std::shuffle(all.begin(), all.end(), rng);
+                    ggml_backend_tensor_set(t, all.data(), r*t->nb[1], t->ne[0]*sizeof(int32_t));
+                }
+            } else if (strcmp(t->name, "sp_gu") == 0 || strcmp(t->name, "so_gu") == 0 ||
+                       strcmp(t->name, "sp_dn") == 0 || strcmp(t->name, "so_dn") == 0) {
+                // positive scales that keep every product's result of order 1: s_pre over the bank's input width,
+                // s_post over its rank
+                const bool gu = t->name[4] == 'u';
+                const int64_t n = t->name[1] == 'p' ? (gu ? n_embd : n_ff) : (gu ? r_gu : r_dn);
+                const float c = 1.0f/sqrtf((float) n);
+                init_tensor_uniform(t, 0.5f*c, 1.5f*c);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Row-scaled int8 rows (I8) whose FP32 row scales follow the codes in one allocation, as a .basalt pack and the model
 // loader place them: with GGML_CUDA_BASALT_ON=i8row CUDA runs up to 8 columns on Basalt's shared native_i8row_mmvq (it reads
 // the scales after the codes), otherwise and wider on dense_sk; the CPU its I8 dot. GGML_CUDA_BASALT_LOG=1 prints a line
@@ -16331,6 +16430,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int n : { 1, 4, 16 }) {
             test_cases.emplace_back(new test_moe_blob(type, type, type, false, 32, 8, 2048, 512, n));
         }
+    }
+    // binary-factor routed experts (test_factor_experts): a small shape with short rank rows (2 and 3 sign words), F16
+    // and F32 scale tables; the Flash-Next student's trunk shape with 32 experts (many entries per expert) and with its
+    // 512 (one entry each); its MTP layer's ranks. 1 and 16 tokens on the Basalt-frame chain, 17 on ggml-cuda's ops.
+    for (ggml_type type_s : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        for (int n : { 1, 16, 17 }) {
+            test_cases.emplace_back(new test_factor_experts(type_s, 16, 4, 256, 128, 64, 96, n));
+        }
+    }
+    for (int n : { 1, 4, 16, 17 }) {
+        test_cases.emplace_back(new test_factor_experts(GGML_TYPE_F16, 32, 10, 2560, 640, 544, 320, n));
+    }
+    for (int n : { 1, 16 }) {
+        test_cases.emplace_back(new test_factor_experts(GGML_TYPE_F16, 512, 10, 2560, 640, 544, 320, n));
+        test_cases.emplace_back(new test_factor_experts(GGML_TYPE_F16, 32, 10, 2560, 640, 384, 224, n));
     }
     // scaled weights sliced out of a larger tensor
     for (ggml_type type : {GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {
