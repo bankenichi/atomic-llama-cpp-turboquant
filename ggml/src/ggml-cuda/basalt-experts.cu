@@ -1,9 +1,15 @@
-// Glue (round K1 of the Basalt port): a routed-expert FFN at decode widths, ggml's MUL_MAT_ID (gate) + MUL_MAT_ID (up)
-// + GLU + MUL_MAT_ID (down), on Basalt's grouped expert kernel native_expert_grouped. Written for the fork; the
-// kernels are Basalt's shared layer, unchanged (basalt/src/kernels/cuda/iq_kernels.cu, target ggml-basalt-kernels;
-// src/basalt/PORTED.md). The plan kernel (basalt-plan.cuh) is glue: it groups the (token, slot) pairs by expert as Basalt's
-// moe_plan does (expert_plan.cu), for any number of experts (moe_plan takes at most 256; a MoE cache bank has more
-// slots).
+// Glue (rounds K1 and K2 of the Basalt port): a routed-expert FFN, ggml's MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU +
+// MUL_MAT_ID (down), on Basalt's expert kernels. Written for the fork; the kernels are Basalt's shared layer
+// (src/basalt/PORTED.md).
+//   decode widths (K1): the grouped expert kernel native_expert_grouped (basalt/src/kernels/cuda/iq_kernels.cu, target
+//     ggml-basalt-kernels). The plan kernel (basalt-plan.cuh) is glue: it groups the (token, slot) pairs by expert as
+//     Basalt's moe_plan does (expert_plan.cu), for any number of experts (moe_plan takes at most 256; a MoE cache bank
+//     has more slots).
+//   prompt widths (K2): NVFP4 experts on the FP4 block-scaled tensor cores, Basalt's prompt path for chunks of
+//     FP4_MIN_TOKENS tokens or more (basalt/src/prefill/moe_fp4.cu, target ggml-basalt-prefill-fp4): the pairs sorted by
+//     expert (moe_sort, expert_plan.cu), the tokens rounded to FP4 once, then per batch of experts the tail-scaled SwiGLU
+//     gate/up product into BF16 H, H rounded to FP4 and the down product (run_batch, the TMA kernels), its rows written
+//     straight to ggml's (token, slot) rows.
 
 #include "basalt-experts.cuh"
 #include "basalt-wgemm.cuh"
@@ -15,11 +21,21 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context &, ggml_cgraph *, int
 #else
 
 #include "basalt-plan.cuh"
+#include "mmq.cuh"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 
 #include <algorithm>
 
-namespace bk = basalt::kernels;
+namespace bk  = basalt::kernels;
+namespace fp4 = basalt::prefill::fp4;
+
+// Basalt's prompt path runs the NVFP4 experts on the FP4 kernels from this many tokens a chunk, its int8 MMQ below
+// (FP4_MIN_TOKENS, src/models/qwen4exp/prefill/layout.hpp; the int8 products are ggml-cuda's MMQ here)
+static constexpr int64_t k_basalt_fp4_min_tokens = 1024;
+// moe_sort takes at most this many experts (kMaxExpert, src/kernels/cuda/expert_plan.cu)
+static constexpr int64_t k_basalt_sort_max_experts = 512;
 
 // Basalt names the formats by their ggml type ids; these are the ids of the types its grouped kernel takes (is_iq in
 // iq_kernels.cu), equal in the fork. Basalt's MXFP8 (46) has no ggml type.
@@ -60,6 +76,7 @@ struct basalt_experts_match {
     ggml_tensor       * down = nullptr;
     int last = -1; // index of the down product's node
     bool merged = false; // gate and up rows from one merged gate_up tensor (gate == up, the gate-up product)
+    bool prompt = false; // a prompt chunk on the FP4 prompt kernels, else a decode window on the grouped kernel
     bk::NativeExpertLayout L;
 };
 
@@ -88,6 +105,28 @@ static bool basalt_scale_ok(const ggml_tensor * mm) {
         return s == nullptr;
     }
     return s != nullptr && s->type == GGML_TYPE_F32 && ggml_nelements(s) == mm->src[0]->ne[2];
+}
+
+// The prompt path's activations are FP4 (W4A4, Basalt's rule from FP4_MIN_TOKENS on): taken where ggml-cuda's MMQ would
+// round this product's activations to 4 bits too (NVFP4 on Blackwell unless the graph or GGML_CUDA_MMQ_PREC asks for
+// 8), or, opted in with GGML_CUDA_BASALT_ON=a4prompt, over a request for 8 bits (a .basalt pack's NVFP4 experts ask
+// for 8: llama-basalt.cpp)
+static bool basalt_prompt_a4(const ggml_tensor * mm, int cc) {
+    const ggml_prec p = ggml_prec_get_src(mm, 1);
+    if (p != GGML_PREC_UNDEFINED && p != GGML_PREC_Q8 && p != GGML_PREC_Q4) {
+        return false; // above 8 bits
+    }
+    if (ggml_cuda_mmq_prec_src1_supported(p) && ggml_cuda_mmq_get_prec_src1(GGML_TYPE_NVFP4, p, cc) == GGML_PREC_Q4) {
+        return true;
+    }
+    return ggml_cuda_basalt_opt_in(cc, "a4prompt");
+}
+
+// The widths Basalt's prompt kernels take on the path run here (fp4::run_batch on its TMA kernels): the token planes'
+// widths (quantize_tokens: 512, 2048, 2560 of those tma_fits takes) and the BF16 H rounding's (512; its 640 is not a
+// TMA width)
+static bool basalt_prompt_widths(int64_t n_embd, int64_t n_ff) {
+    return n_ff == 512 && (n_embd == 512 || n_embd == 2048 || n_embd == 2560) && fp4::tma_fits((int) n_embd, (int) n_ff);
 }
 
 // a merged gate_up product's two halves as the GLU reads them: views of `gu` at 0 (gate) and n_ff floats (up)
@@ -209,11 +248,22 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
             down->ne[1] != n_used || down->ne[2] != T || glu->ne[0] != n_ff) {
         return false;
     }
-    if (T < 1 || T > k_basalt_experts_max_tokens || n_used*T > k_basalt_experts_max_pairs) {
+    // a decode window on the grouped kernel, or a prompt chunk of NVFP4 SwiGLU experts on the FP4 prompt kernels
+    const bool prompt = T >= k_basalt_fp4_min_tokens;
+    if (!prompt && (T < 1 || T > k_basalt_experts_max_tokens || n_used*T > k_basalt_experts_max_pairs)) {
         return false;
     }
-    if (!basalt_scale_ok(gate) || !basalt_scale_ok(up) || !basalt_scale_ok(down) ||
-            !basalt_prec_q8(gate) || !basalt_prec_q8(up) || !basalt_prec_q8(down)) {
+    if (!basalt_scale_ok(gate) || !basalt_scale_ok(up) || !basalt_scale_ok(down)) {
+        return false;
+    }
+    if (prompt) {
+        if (!ggml_cuda_basalt_on(cc, "fp4prompt") || G->type != GGML_TYPE_NVFP4 || U->type != GGML_TYPE_NVFP4 ||
+                D->type != GGML_TYPE_NVFP4 || gop != GGML_GLU_OP_SWIGLU || n_e > k_basalt_sort_max_experts ||
+                !basalt_prompt_widths(n_embd, n_ff) ||
+                !basalt_prompt_a4(gate, cc) || !basalt_prompt_a4(up, cc) || !basalt_prompt_a4(down, cc)) {
+            return false;
+        }
+    } else if (!ggml_cuda_basalt_on(cc, "experts") || !basalt_prec_q8(gate) || !basalt_prec_q8(up) || !basalt_prec_q8(down)) {
         return false;
     }
     // the gate's type decides the scale tail (NVFP4); a NVFP4 up or down needs a NVFP4 gate's tail
@@ -245,6 +295,10 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
     if (((uintptr_t) g0 & 15) != 0 || (G->nb[2] & 15) != 0) {
         return false;
     }
+    // the prompt kernels' tensor maps start each matrix on 16 bytes (tma::launch exits otherwise)
+    if (prompt && (L.down_off % 16 != 0 || L.up_off % 16 != 0)) {
+        return false;
+    }
 
     // nothing outside the pattern reads the gate, up or GLU results
     if (merged) {
@@ -258,26 +312,111 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
             return false;
         }
     }
-    GGML_UNUSED(cc);
-
     m.gate   = gate;
     m.up     = up;
     m.glu    = glu;
     m.down   = down;
     m.last   = idx[nn - 1];
     m.merged = merged;
+    m.prompt = prompt;
     m.L      = L;
     return true;
 }
 
+// A prompt chunk's NVFP4 experts on Basalt's FP4 prompt kernels, as Basalt's prompt path runs a layer's experts
+// (Prefill::Run::Chunk::Experts::fp4_fused, src/models/qwen4exp/prefill/expert_fp4.cpp): the experts are the blobs of
+// gate->src[0] (a pack's experts, a MoE cache bank, a stream ring entry), the pairs grouped by moe_sort in place of
+// Basalt's own grouping, the down rows written to ggml's (token, slot) rows (Batch::dst_ids) in place of Basalt's combine
+static void basalt_experts_prompt(ggml_backend_cuda_context & ctx, const basalt_experts_match & m) {
+    const ggml_tensor * G   = m.gate->src[0];
+    const ggml_tensor * x   = m.gate->src[1];
+    const ggml_tensor * ids = m.gate->src[2];
+    const int64_t N  = G->ne[0];
+    const int64_t FF = G->ne[1];
+    const int     E  = (int) G->ne[2];
+    const int     K  = (int) ids->ne[0];
+    const int     T  = (int) ids->ne[1];
+    const int64_t P  = (int64_t) K*T;
+    cudaStream_t stream = ctx.stream();
+
+    // the router's choices as [T][K] rows (moe_sort's input): build_moe_ffn's are a view of each token's full ranking
+    const int32_t * idp = (const int32_t *) ids->data;
+    ggml_cuda_pool_alloc<int32_t> ids_rows(ctx.pool());
+    if (ids->nb[1] != (size_t) K*sizeof(int32_t)) {
+        ids_rows.alloc(P);
+        CUDA_CHECK(cudaMemcpy2DAsync(ids_rows.get(), K*sizeof(int32_t), ids->data, ids->nb[1], K*sizeof(int32_t), T,
+            cudaMemcpyDeviceToDevice, stream));
+        idp = ids_rows.get();
+    }
+
+    // the pairs sorted by expert: each expert's rows (bounds), each row's token and its (token, slot) output row
+    ggml_cuda_pool_alloc<char>    sort_scratch(ctx.pool(), bk::moe_sort_scratch((int) P, E));
+    ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
+    ggml_cuda_pool_alloc<int32_t> tok(ctx.pool(), P);
+    ggml_cuda_pool_alloc<int32_t> dst(ctx.pool(), P);
+    ggml_cuda_pool_alloc<int32_t> row_expert(ctx.pool(), P);
+    bk::moe_sort(idp, T, K, E, sort_scratch.get(), bounds.get(), tok.get(), dst.get(), row_expert.get(), stream);
+    ggml_cuda_pool_alloc<int32_t> tile_off(ctx.pool(), E + 1);
+    ggml_cuda_pool_alloc<int32_t> blk_off(ctx.pool(), E + 1);
+    ggml_cuda_pool_alloc<int32_t> blk_gate(ctx.pool(), E + 1);
+    fp4::plan_blocks(bounds.get(), E, tile_off.get(), blk_off.get(), stream, blk_gate.get());
+
+    // the tokens rounded to FP4 once (the token planes); H's BF16 rows and FP4 planes, by sorted row
+    ggml_cuda_pool_alloc<char>     a4x(ctx.pool(), fp4::token_bytes(T, N));
+    ggml_cuda_pool_alloc<float>    gsx(ctx.pool(), T);
+    ggml_cuda_pool_alloc<uint16_t> h(ctx.pool(), (size_t) P*FF);
+    ggml_cuda_pool_alloc<char>     a4h(ctx.pool(), fp4::a4_bytes(P, FF, E));
+    ggml_cuda_pool_alloc<float>    gsh(ctx.pool(), fp4::scale_count(P, E));
+    fp4::quantize_tokens((const float *) x->data, T, N, N, a4x.get(), gsx.get(), stream);
+
+    // batches of up to kMaxBatch experts (their blob pointers travel in the kernels' parameters)
+    const uint8_t * base = (const uint8_t *) G->data;
+    for (int e0 = 0; e0 < E; e0 += fp4::kMaxBatch) {
+        fp4::Batch b;
+        b.n = std::min(fp4::kMaxBatch, E - e0);
+        for (int j = 0; j < b.n; ++j) {
+            b.blob[j] = base + (size_t) (e0 + j)*G->nb[2];
+        }
+        b.bounds     = bounds.get() + e0;
+        b.tile_off   = tile_off.get() + e0;
+        b.blk_off    = blk_off.get() + e0;
+        b.blk_gate   = blk_gate.get() + e0;
+        b.ids        = tok.get();
+        b.a4x        = a4x.get();
+        b.gsx        = gsx.get();
+        b.tokens     = T;
+        b.total_rows = P;
+        b.down_off   = m.L.down_off;
+        b.tail_off   = m.L.bytes - 16; // the NVFP4 scale tail {s_gate, s_up, s_down, 0}
+        b.h_bf16     = h.get();
+        b.a4h        = a4h.get();
+        b.gsh        = gsh.get();
+        b.dm         = (float *) m.down->data;
+        b.dst_ids    = dst.get();
+        b.n_embd     = (int) N;
+        b.ff         = (int) FF;
+        fp4::run_batch(b, stream);
+    }
+}
+
 int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_basalt_on(cc, "experts")) {
+    // the device and GGML_CUDA_BASALT_OFF=all here; each path's own switch in basalt_experts_find
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_basalt_on(cc, "all")) {
         return 0;
     }
     basalt_experts_match m;
     if (!basalt_experts_find(cgraph, i, cc, m)) {
         return 0;
+    }
+    if (m.prompt) {
+        ggml_cuda_basalt_log_once("fp4prompt",
+            "moe_fp4 run_batch (TMA) runs the NVFP4 experts with FP4 activations%s, %lld x %lld, %lld experts, %lld tokens",
+            ggml_prec_get_src(m.gate, 1) == GGML_PREC_Q8 ? " over the graph's 8-bit request (GGML_CUDA_BASALT_ON=a4prompt)" : "",
+            (long long) m.gate->src[0]->ne[0], (long long) m.down->src[0]->ne[0], (long long) m.gate->src[0]->ne[2],
+            (long long) m.gate->src[2]->ne[1]);
+        basalt_experts_prompt(ctx, m);
+        return m.last - i + 1;
     }
     ggml_cuda_basalt_log_once(m.merged ? "experts-merged" : "experts",
         "native_expert_grouped runs gate %s, up %s, down %s%s, %lld x %lld, %lld slots, %lld tokens",

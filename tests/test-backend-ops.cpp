@@ -446,6 +446,8 @@ static std::string var_to_str(ggml_prec prec) {
     switch (prec) {
         case GGML_PREC_F32:  return "f32";
         case GGML_PREC_BF16: return "bf16";
+        case GGML_PREC_Q8:   return "q8";
+        case GGML_PREC_Q4:   return "q4";
         default:             return "def";
     }
 }
@@ -8736,22 +8738,26 @@ struct test_moe_blob : public test_case {
     const int64_t   n_ff;
     const int       n_tokens;
     const bool      merged; // one gate_up view of the blob (the gate rows then the up rows), as a merged gate_up tensor
+    const ggml_prec prec_act; // the activations the graph asks for: 8 bits, or 4 (the FP4 prompt experts on Blackwell)
 
     size_t off_up = 0, off_down = 0, bytes = 0, stride = 0;
 
     std::string vars() override {
-        return VARS_TO_STR10(type_gu, type_up, type_d, gelu, n_mats, n_used, n_embd, n_ff, n_tokens, merged);
+        return VARS_TO_STR11(type_gu, type_up, type_d, gelu, n_mats, n_used, n_embd, n_ff, n_tokens, merged, prec_act);
     }
     std::string op_desc(ggml_tensor *) override { return "MOE_BLOB"; }
     bool run_whole_graph() override { return true; }
     bool use_weight_context() override { return true; }
-    // two products with 8-bit activations on both backends, as test_mul_mat_id
-    double max_nmse_err() override { return 5e-4; }
+    // Three products, the activations rounded to 8 bits twice on each backend (the CPU's Q8_0/Q8_K, CUDA's q8_1). Q4_0 at
+    // one token went over 5e-4 in 2 of 83 draws on Basalt's grouped kernel (5.17e-4 and 5.24e-4) and in 0 of 80 on
+    // ggml-cuda's MMVQ, with the same dot (fork_fmts.cuh is vecdotq.cuh's) and the same q8_1 rows: the chain's noise at
+    // 2048 outputs. A wrong row, scale or layout gives 1e-2 or more.
+    double max_nmse_err() override { return prec_act == GGML_PREC_Q4 ? 4e-2 : 1e-3; }
 
     test_moe_blob(ggml_type type_gu, ggml_type type_up, ggml_type type_d, bool gelu, int n_mats, int n_used,
-            int64_t n_embd, int64_t n_ff, int n_tokens, bool merged = false)
+            int64_t n_embd, int64_t n_ff, int n_tokens, bool merged = false, ggml_prec prec_act = GGML_PREC_Q8)
         : type_gu(type_gu), type_up(type_up), type_d(type_d), gelu(gelu), n_mats(n_mats), n_used(n_used),
-          n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens), merged(merged) {
+          n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens), merged(merged), prec_act(prec_act) {
         GGML_ASSERT(n_used <= n_mats);
         GGML_ASSERT(!merged || (type_up == type_gu && type_gu != GGML_TYPE_NVFP4));
         off_up   = (size_t) n_ff*ggml_row_size(type_gu, n_embd);
@@ -8805,7 +8811,10 @@ struct test_moe_blob : public test_case {
 
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
         ggml_set_name(x, "x");
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+        // the router's choices as build_moe_ffn has them: the first n_used of each token's ranking of all n_mats
+        ggml_tensor * ids_all = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n_tokens);
+        ggml_set_name(ids_all, "ids_all");
+        ggml_tensor * ids = ggml_view_2d(ctx, ids_all, n_used, n_tokens, ids_all->nb[1], 0);
         ggml_set_name(ids, "ids");
 
         ggml_tensor * g = nullptr;
@@ -8824,9 +8833,10 @@ struct test_moe_blob : public test_case {
         }
         ggml_tensor * h = gelu ? ggml_geglu_split(ctx, g, u) : ggml_swiglu_split(ctx, g, u);
         ggml_tensor * out = ggml_mul_mat_id_ext(ctx, down_w, h, ids, s[2], nullptr);
-        // 8-bit activations (Basalt's q8_1 rows; ggml-cuda would take 4-bit ones for the FP4 types on Blackwell)
+        // 8-bit activations by default (Basalt's q8_1 rows; ggml-cuda would take 4-bit ones for the FP4 types on
+        // Blackwell); 4-bit asked for the prompt experts' FP4 path
         for (ggml_tensor * mm : { merged ? gu : g, merged ? gu : u, out }) {
-            ggml_prec_set_src(mm, GGML_PREC_Q8, 1);
+            ggml_prec_set_src(mm, prec_act, 1);
         }
         ggml_set_name(out, "out");
         return out;
@@ -16464,6 +16474,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : { 1, 16 }) {
         test_cases.emplace_back(new test_moe_blob(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true, 16, 4, 512, 256, n, true));
     }
+    // prompt chunks of NVFP4 experts (round K2): with 4-bit activations asked, Basalt's FP4 prompt kernels from 1024
+    // tokens (32 experts; 256, two batches of the TMA kernels; a token count off the 64-token tile), at 1023
+    // ggml-cuda's; with 8-bit asked, and for GEGLU (the TMA gate/up kernel is SwiGLU's), ggml-cuda's
+    for (int n : { 1023, 1024, 1100 }) {
+        test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 32, 8, 2048, 512, n, false, GGML_PREC_Q4));
+    }
+    test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 256, 8, 2048, 512, 1100, false, GGML_PREC_Q4));
+    test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 32, 8, 2048, 512, 1024));
+    test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, true, 32, 8, 2048, 512, 1024, false, GGML_PREC_Q4));
     // binary-factor routed experts (test_factor_experts): a small shape with short rank rows (2 and 3 sign words), F16
     // and F32 scale tables; the Flash-Next student's trunk shape with 32 experts (many entries per expert) and with its
     // 512 (one entry each); its MTP layer's ranks. 1 and 16 tokens on the Basalt-frame chain, 17 on ggml-cuda's ops.
