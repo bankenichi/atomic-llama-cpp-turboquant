@@ -57,6 +57,18 @@ of its parent projects.
   through Strata. The qwen4exp control vector hook itself is upstream llama.cpp
   ([PR #33786](https://github.com/ggml-org/llama.cpp/pull/33786)).
 
+- `.basalt` pack reader, CPU expert pool and kernels, GPU-host doorbell, memory
+  locking, and the prefill stream-all size: **Basalt** v0.7.2 (MIT, Copyright (c)
+  2026 Jesús Gulfo; [repository](https://github.com/jesdga95/basalt), commit
+  `c696074aa19b348df8efcdf2ce5da31f3a61293e`). These files are copied with their
+  upstream paths under `src/basalt/` (the doorbell under `ggml/src/ggml-cuda/basalt/`),
+  each with a provenance header; [`src/basalt/PORTED.md`](src/basalt/PORTED.md)
+  lists them and their changes. The licence is in `licenses/LICENSE-basalt`; the
+  JSON library Basalt bundles keeps its own (`licenses/LICENSE-jsonhpp`, Niels
+  Lohmann). The ggml code that Basalt extracted from llama.cpp keeps the ggml
+  authors' notice. The fork's own glue (the hosted MoE op, the prefill streaming
+  ring, the native pack loading) adapts Basalt's designs and says so where it does.
+
 Git history is the authoritative per-line/per-commit attribution record. Imported
 commits and merge ancestry must not be squashed merely to make the history look
 local.
@@ -78,6 +90,7 @@ local.
 | Control vector projection mode (`--cvec-mode project`, `--cvec-dir`) and per-request switch | Strata (MIT) and, through its comments, the `experimental-speed-projection` llama.cpp patches; the qwen4exp hook is upstream llama.cpp | Reimplemented as a ggml graph op sequence with a per-sequence mask input; prompt-cache states tagged by the setting |
 | DFlash2 pack to GGUF, block-input tap | Strata's DF2P pack writer and tap plan (MIT); the drafter is RadixArk/Qwen4-35B-A3B-Dflash2 | `gguf-dflash2-pack` converter (bytes copied unchanged, round trip), `dflash.tap_block_input` metadata and the qwen4exp capture |
 | Expert profile reader | Strata's STRP profile format (MIT) | `common/expert-profile.h` reader only |
+| `.basalt` packs loaded natively; hosted MoE op; prefill streaming | Basalt v0.7.2 (MIT): its pack reader, CPU expert pool and kernels, doorbell, `lock_resident`, and stream-all size are ported (`src/basalt/PORTED.md`); the threaded prefill issue is adapted | `GGML_OP_MOE_HOST` (decomposes to the existing path where unsupported), the MoE cache's ring of lent slots, a pack view for the model loader |
 | Launcher configuration UI | [`bankenichi/llama-config-ui`](https://github.com/bankenichi/llama-config-ui), retained as a separately versioned submodule with its original Git history | Typed Atomic launcher adapter, feature validation, managed lifecycle, profiles, diagnostics, and tests |
 
 Named contributor summary (non-exhaustive; Git history remains authoritative):
@@ -134,6 +147,8 @@ Important provenance-oriented records include:
   — ternary/DSpark/TurboQuant implementation details;
 - [`docs/development/ternary-performance-tuning.md`](docs/development/ternary-performance-tuning.md)
   — exact derivative/sidecar/mmproj identities and the controlled profile sweep;
+- [`docs/development/basalt-port.md`](docs/development/basalt-port.md) and [`src/basalt/PORTED.md`](src/basalt/PORTED.md)
+  — what is ported from Basalt, what is glue, and the measurements;
 - [`docs/development/thecodacus-prefetch-mmap-port.md`](docs/development/thecodacus-prefetch-mmap-port.md)
   — source comparison and port rationale;
 - [`docs/development/launcher-config-ui.md`](docs/development/launcher-config-ui.md)

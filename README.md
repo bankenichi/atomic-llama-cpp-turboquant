@@ -354,6 +354,10 @@ for preserving attribution.
 - [`MTP.md`](MTP.md) — current Gemma/Qwen `draft-mtp` behavior.
 - [`NEXTN.md`](NEXTN.md) — Qwen embedded NextN operation.
 - [`docs/speculative.md`](docs/speculative.md) — generic speculative CLI.
+- [`docs/moe-cache.md`](docs/moe-cache.md) — MoE cache for host-placed experts, the hosted MoE op and prefill
+  streaming.
+- [`docs/development/basalt-port.md`](docs/development/basalt-port.md) — Basalt's mechanisms in the fork and
+  native `.basalt` pack loading.
 - [`docs/development/media-aware-speculative-decoding.md`](docs/development/media-aware-speculative-decoding.md)
   — how every speculative implementation handles image and retained-image turns.
 - [`docs/development/context-shift-with-vision.md`](docs/development/context-shift-with-vision.md)

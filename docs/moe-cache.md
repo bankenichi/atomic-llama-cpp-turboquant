@@ -8,6 +8,8 @@ When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), t
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
 | `--moe-cache-profile FNAME` | warm start: fill the cache before the first token with the experts this profile uses most (default: none, the cache starts empty) |
 | `--moe-cache-profile-save FNAME` | at exit, write the share of the session's tokens that selected each expert, merged with the loaded profile (default: none) |
+| `--moe-host-op` | batches of up to 8 tokens compute the missed experts on a host thread with Basalt's CPU expert pool, in the same split as the cached ones (default: off) [EXPERIMENTAL] |
+| `--moe-stream` | prompt ubatches of 2,048 tokens or more read each layer's experts from a ring of cache slots that a second stream fills ahead of the layer (default: off) [EXPERIMENTAL] |
 
 The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`, but not when they are mmap'd (the default). The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
 
@@ -29,6 +31,22 @@ Three profile formats are read (`src/llama-moe-profile.h`):
 A profile must have the model's number of experts per layer. Layers past the profile's start empty. When the layer count matches neither the model's (a learned file) nor the model's without its NextN blocks (a ranking), the log warns that the profile may be for another model. A missing file starts the cache empty (the first session of a learned profile). A malformed one stops the load.
 
 At exit, the log gives the hit rate of the first 256 lookups (ubatch of 8 tokens or fewer) of each layer, cold or warm, next to the totals. `scripts/moe-cache-tune.py` and the `LLAMA_MOE_CACHE_TRACE` simulator start from an empty cache, so they do not model the warm start.
+
+## Hosted MoE (`--moe-host-op`)
+
+Without it, a decode token whose experts miss the cache splits the graph at each MoE layer: the device stops, the misses are uploaded or computed on the CPU, and the next split starts. With `--moe-host-op`, batches of up to 8 tokens keep one split per graph. In each cached layer, the op `GGML_OP_MOE_HOST` writes the layer's expert ids, and the activations when an expert is not resident, to mapped host memory and rings a doorbell. A host thread computes the missed experts with Basalt's CPU expert pool while the device computes the cached ones, and the device waits for the host rows only in layers that had a miss. The experts missed by a graph enter the cache on a second stream before the next graph; until an upload is done, the pool keeps computing that expert. The host experts of the hosted layers are locked in RAM as Basalt locks its arena.
+
+- A layer takes the op when its experts are plain SwiGLU without biases, clamps, input scales or LoRA, in a type the pool computes: Q5_0, Q5_1, Q8_0, the K-quants Q2_K to Q6_K, the IQ types, MXFP4, and NVFP4 when the experts are a `.basalt` pack's blobs (their scales are in the blob's tail). The log names each layer that does not, and why.
+- The pool needs an x86-64 build with AVX2. The CUDA backend implements the op; on other backends the graph keeps the split path.
+- Prompt ubatches of more than 8 tokens keep the existing path (or `--moe-stream`).
+
+## Prefill streaming (`--moe-stream`)
+
+Without it, a prompt ubatch that the cache does not take copies every used host expert to the device, one tensor at a time, on the compute stream. With `--moe-stream`, ubatches of 2,048 tokens or more (Basalt's stream-all size) read each cached layer's experts from a ring instead. Each device group lends two layers' worth of its cache slots as the ring. An issuer thread copies layer `l + 1`'s experts into the free ring entry on a second stream while layer `l` computes: the cached experts from their slots (device to device), the others from host memory. The matmuls read the ring with the routed ids, so the results are bit-identical to the existing path. Smaller ubatches keep the existing path, and the lent slots return to the cache at the next one.
+
+- Use a large ubatch (`-b 4096 -ub 4096`): each ubatch moves every expert of every layer once, so the copy cost per token falls with the ubatch size. On a 16 GB card, 8,192 did not help over 4,096 and nearly filled the card.
+- The copies from host memory run at full link speed only when the host experts are page-locked: `GGML_CUDA_REGISTER_HOST=1` registers the model mapping with the driver. That pins all of it (RAM the system can no longer page out), so it stays opt-in. Without it, the copies are staged through the driver's pageable path. Measurements and the reasons: [`docs/development/basalt-port.md`](development/basalt-port.md).
+- It needs a device with events and a cache of at least three layers' worth of experts (the ring plus one layer for decode). It is off with the direct-I/O reader, which does not keep the host experts in memory.
 
 ## Picking the arguments
 
