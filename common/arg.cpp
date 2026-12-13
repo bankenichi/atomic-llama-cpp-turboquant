@@ -2871,6 +2871,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-cache-profile"}, "FNAME",
+        "warm start: fill the MoE cache before the first token with the experts this profile uses most: a ranking (Basalt's "
+        "v1 .prof or Strata's STRP format), or frequencies written by --moe-cache-profile-save (default: none, the cache "
+        "starts empty)",
+        [](common_params & params, const std::string & value) {
+            params.moe_cache_profile = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_PROFILE"));
+    add_opt(common_arg(
+        {"--moe-cache-profile-save"}, "FNAME",
+        "at exit, write how often each expert was selected in this session, merged with the profile loaded by "
+        "--moe-cache-profile; give both the same file to keep a learned profile across sessions (default: none)",
+        [](common_params & params, const std::string & value) {
+            params.moe_cache_profile_save = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_PROFILE_SAVE"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

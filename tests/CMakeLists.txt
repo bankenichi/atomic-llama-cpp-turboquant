@@ -316,6 +316,9 @@ set_tests_properties(test-kv-tail PROPERTIES FIXTURES_REQUIRED kv-tail-base-mode
 
 # the reader of Strata's MoE expert profiles (common/expert-profile.h)
 llama_build_and_test(test-expert-profile.cpp LABEL behavior)
+# the MoE cache's expert profiles (src/llama-moe-profile.cpp compiled in, no model): Basalt v1 and STRP rankings,
+# the layer-order ranking, the learned file's round trip, the merge of a session, and the refusals of malformed files
+llama_build_and_test(test-moe-profile.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-profile.cpp LABEL behavior LINK ggml)
 
 # control vector add/project modes and the per-sequence switch: fixed-seed llama and qwen4exp models with 4 layers, so
 # that layers 1-2 read the full per-token mask and the cropped last layer the output rows in the same graph

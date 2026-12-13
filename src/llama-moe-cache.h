@@ -43,7 +43,11 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    // profile: fill the cache before the first token with the experts a profile file uses most (llama-moe-profile.h: a ranking
+    //          in Basalt's v1 or Strata's STRP format, or learned frequencies written by profile_save), nullptr or empty for none
+    // profile_save: at exit, write the frequencies learned in this session, merged with those of the loaded profile
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
+            const char * profile = nullptr, const char * profile_save = nullptr);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached

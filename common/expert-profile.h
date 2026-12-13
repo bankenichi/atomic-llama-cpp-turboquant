@@ -5,7 +5,8 @@
 // most used first, that a MoE cache can be filled from before the first request instead of on first use.
 // Format and the files seen so far: docs/development/qwen4-35b-a3b.md ("Expert profile").
 //
-// This is the reader only: nothing in llama.cpp fills the MoE cache from it yet (a later --moe-cache autotune will).
+// This is a reader for tools; the MoE cache reads these files itself for its warm start (--moe-cache-profile, in
+// src/llama-moe-cache.cpp, next to Basalt's v1 rankings and its own learned frequencies; see docs/moe-cache.md).
 //
 // Layout, little endian (read as host order: a little-endian host is assumed):
 //   char[4]  "STRP"
