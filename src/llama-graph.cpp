@@ -2882,8 +2882,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     // (binary-factor layers do not use the MoE cache yet)
+    // the hosted MoE computes the misses with Basalt's CPU expert pool: plain SwiGLU experts without biases before the
+    // down projection, without the SwiGLU limit and without the amax rescaling of down
+    const bool host_ok = type_op == LLM_FFN_SILU && (gate_up_exps != nullptr || (gate_exps != nullptr && up_exps != nullptr)) &&
+        up_exps_b == nullptr && gate_exps_b == nullptr && gate_up_exps_b == nullptr && !llm_arch_mmid_down_bf16(arch) &&
+        !(gate_exps != nullptr && il >= 0 && hparams.swiglu_clamp_exp[il] > 1e-6f);
     const llama_moe_cache_lookup cache = moe_cache == nullptr || factored ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, host_ok, cur }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 

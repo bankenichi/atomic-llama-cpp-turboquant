@@ -212,6 +212,24 @@ static float ggml_get_op_params_f32(const struct ggml_tensor * tensor, uint32_t 
     return ((const float *)(tensor->op_params))[i];
 }
 
+// GGML_OP_MOE_HOST (see ggml_moe_host_publish)
+enum ggml_moe_host_mode {
+    GGML_MOE_HOST_PUBLISH = 0,
+    GGML_MOE_HOST_GATHER  = 1,
+};
+
+struct ggml_moe_host_params {
+    int32_t mode; // enum ggml_moe_host_mode
+    int32_t il;
+    const struct ggml_moe_host * mh;
+};
+
+static struct ggml_moe_host_params ggml_get_moe_host_params(const struct ggml_tensor * tensor) {
+    struct ggml_moe_host_params p;
+    memcpy(&p, tensor->op_params, sizeof(p));
+    return p;
+}
+
 // [TAG_GGML_PREC]
 // - GGML_OP_MUL_MAT
 //   0 - acc

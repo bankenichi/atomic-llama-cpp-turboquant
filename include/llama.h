@@ -443,6 +443,7 @@ extern "C" {
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         const char * moe_cache_profile;      // warm start: fill the MoE cache from this expert profile before the first token, nullptr = none [EXPERIMENTAL]
         const char * moe_cache_profile_save; // write the expert profile learned in the session here at exit, nullptr = none [EXPERIMENTAL]
+        bool         moe_host_op;            // with the MoE cache: graphs of up to 8 tokens compute the cache misses on a host thread with Basalt's CPU expert pool while the GPU computes the hits [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

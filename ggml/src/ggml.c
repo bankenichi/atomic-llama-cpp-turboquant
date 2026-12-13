@@ -1201,9 +1201,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "GATED_DELTA_NET_REPLAY",
+
+    "MOE_HOST",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1321,9 +1323,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
+
+    "moe_host(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6875,6 +6879,57 @@ struct ggml_tensor * ggml_gated_delta_net_replay(
     result->src[5] = state;
     result->src[6] = rec;
     result->src[7] = ctrl;
+
+    return result;
+}
+
+// ggml_moe_host_publish, ggml_moe_host_gather (see ggml.h)
+struct ggml_tensor * ggml_moe_host_publish(
+        struct ggml_context        * ctx,
+        struct ggml_tensor         * x,
+        struct ggml_tensor         * ids,
+        struct ggml_tensor         * res,
+        const struct ggml_moe_host * mh,
+        int                          il) {
+    GGML_ASSERT(mh != NULL && il >= 0);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && res->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous_rows(x) && x->ne[0] == mh->n_embd && x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == x->ne[1] && ids->ne[2] == 1 && ids->ne[3] == 1 && ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(ids->ne[0] <= mh->n_used && x->ne[1] <= mh->n_tokens);
+    GGML_ASSERT(ggml_is_contiguous(res) && ggml_nelements(res) == res->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 2);
+
+    const struct ggml_moe_host_params p = { GGML_MOE_HOST_PUBLISH, il, mh };
+    ggml_set_op_params(result, &p, sizeof(p));
+
+    result->op     = GGML_OP_MOE_HOST;
+    result->src[0] = x;
+    result->src[1] = ids;
+    result->src[2] = res;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_host_gather(
+        struct ggml_context        * ctx,
+        struct ggml_tensor         * pub,
+        struct ggml_tensor         * hits,
+        const struct ggml_moe_host * mh,
+        int                          il) {
+    GGML_ASSERT(mh != NULL && il >= 0);
+    GGML_ASSERT(pub->op == GGML_OP_MOE_HOST && ggml_get_moe_host_params(pub).mode == GGML_MOE_HOST_PUBLISH);
+    GGML_ASSERT(hits->type == GGML_TYPE_F32 && ggml_is_contiguous(hits));
+    GGML_ASSERT(hits->ne[0] == mh->n_embd && hits->ne[1] == pub->ne[0] && hits->ne[2] == pub->ne[1] && hits->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, hits->ne);
+
+    const struct ggml_moe_host_params p = { GGML_MOE_HOST_GATHER, il, mh };
+    ggml_set_op_params(result, &p, sizeof(p));
+
+    result->op     = GGML_OP_MOE_HOST;
+    result->src[0] = pub;
+    result->src[1] = hits;
 
     return result;
 }

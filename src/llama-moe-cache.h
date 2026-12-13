@@ -17,6 +17,8 @@ struct llama_moe_cache_layer {
     ggml_tensor * down_exps;
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
+    bool          host_ok = false;   // the hosted MoE may compute the misses: plain SwiGLU, no bias before down, no amax rescaling
+    ggml_tensor * cur     = nullptr; // [n_embd, n_tokens] the expert input, for the hosted MoE
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -24,6 +26,7 @@ struct llama_moe_cache_lookup {
     int32_t       il      = -1;
     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+    ggml_tensor * pub     = nullptr; // hosted MoE: the publish of the layer (ggml_moe_host_publish), its misses computed by the host thread
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -46,9 +49,16 @@ public:
     // profile: fill the cache before the first token with the experts a profile file uses most (llama-moe-profile.h: a ranking
     //          in Basalt's v1 or Strata's STRP format, or learned frequencies written by profile_save), nullptr or empty for none
     // profile_save: at exit, write the frequencies learned in this session, merged with those of the loaded profile
+    // host_op: graphs of up to llama_moe_host::max_tokens tokens compute the misses on a host thread with Basalt's CPU
+    //          expert pool while the device computes the hits, in one split (llama-moe-host.h); the experts missed by a
+    //          graph are admitted to the cache before the next one
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            const char * profile = nullptr, const char * profile_save = nullptr);
+            const char * profile = nullptr, const char * profile_save = nullptr, bool host_op = false);
     ~llama_moe_cache();
+
+    // before a graph is computed: with hosted layers, admit the experts missed by the last hosted graph, upload the
+    // residency and start serving the layers of gf; nothing for a graph without hosted layers
+    void hosted_begin(ggml_cgraph * gf);
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;

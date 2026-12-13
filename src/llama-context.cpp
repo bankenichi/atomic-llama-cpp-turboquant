@@ -388,6 +388,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_host_op         = params.moe_host_op;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -686,7 +687,7 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
-                params.moe_cache_profile, params.moe_cache_profile_save);
+                params.moe_cache_profile, params.moe_cache_profile_save, cparams.moe_host_op);
         }
 
         sched_reserve();
@@ -3867,6 +3868,11 @@ ggml_status llama_context::graph_compute(
     sync_pending = true;
     copy_experts.reset();
 
+    // hosted MoE: admit the experts the last graph missed and start the host thread on the layers of this one
+    if (moe_cache) {
+        moe_cache->hosted_begin(gf);
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -5202,6 +5208,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_profile           =*/ nullptr,
         /*.moe_cache_profile_save      =*/ nullptr,
+        /*.moe_host_op                 =*/ false,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

@@ -2871,6 +2871,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-host-op"},
+        "with --moe-cache-mib: batches of up to 8 tokens compute the experts missing from the cache on a host thread "
+        "with Basalt's CPU expert pool while the GPU computes the cached ones, in one split per token; the missed experts "
+        "enter the cache before the next batch (default: off) [EXPERIMENTAL]",
+        [](common_params & params) {
+            params.moe_host_op = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_HOST_OP"));
+    add_opt(common_arg(
         {"--moe-cache-profile"}, "FNAME",
         "warm start: fill the MoE cache before the first token with the experts this profile uses most: a ranking (Basalt's "
         "v1 .prof or Strata's STRP format), or frequencies written by --moe-cache-profile-save (default: none, the cache "

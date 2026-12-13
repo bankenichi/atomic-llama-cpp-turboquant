@@ -467,6 +467,8 @@ extern "C" {
 
         GGML_OP_GATED_DELTA_NET_REPLAY, // ARC-LAB: appended last so the existing op numbers do not move
 
+        GGML_OP_MOE_HOST, // appended last so the existing op numbers do not move
+
         GGML_OP_COUNT,
     };
 
@@ -2614,6 +2616,50 @@ extern "C" {
             struct ggml_tensor  * rec,
             struct ggml_tensor  * ctrl,
             int                   K);
+
+    // hosted MoE: a host thread computes the selected experts that are not in the device cache (the misses) while the
+    // device computes the cached ones (the hits), and the device waits for the host's outputs only in layers with a
+    // miss. The protocol is Basalt's per-token doorbell (ggml-cuda/basalt/doorbell.cuh); the caller owns the memory
+    // and the host thread. Per layer il and publish, in graph order:
+    //   publish: the device writes x and ids to the mailbox of il and the misses to info[4*il + 1], increments
+    //            count[il], stores it in seq[il]
+    //   host:    sees seq[il] change; if there are misses, writes their outputs to y and stores seq[il] in flag[il]
+    //   gather:  if there are misses, the device waits until flag[il] == count[il] (or abort != 0) and reads y
+    struct ggml_moe_host {
+        uint32_t * seq;      // [n_layer] mapped host memory, written by the device
+        uint32_t * flag;     // [n_layer] mapped host memory, written by the host
+        uint32_t * abort;    // mapped host memory, non-zero ends every wait (the outputs are then undefined)
+        int32_t  * info;     // [n_layer][4] mapped host memory: tokens, misses of the last publish
+        int32_t  * ids;      // [n_layer][n_tokens*n_used] mapped host memory: the selected experts
+        float    * x;        // [n_layer][n_tokens*n_embd] mapped host memory: the expert input, written if there are misses
+        float    * y;        // [n_tokens*n_used*n_embd] mapped host memory: the outputs of the misses, other rows unused
+        uint32_t * count;    // [n_layer] device memory, zero at start: the publishes of each layer
+        uint32_t * miss;     // [n_layer] device memory: the misses of the last publish
+        int64_t    n_embd;
+        int64_t    n_used;   // most experts per token
+        int64_t    n_tokens; // most tokens per publish
+    };
+
+    // x: F32 [n_embd, n_tokens], ids: I32 [n_used, n_tokens], res: I32 [n_expert], the slot of each expert of the
+    // layer in the device cache or -1
+    // result: I32 [n_used, n_tokens, 2], plane 0 the slots for ggml_mul_mat_id (0 for a miss), plane 1 1 for a miss
+    // mh must outlive the graph
+    GGML_API struct ggml_tensor * ggml_moe_host_publish(
+            struct ggml_context        * ctx,
+            struct ggml_tensor         * x,
+            struct ggml_tensor         * ids,
+            struct ggml_tensor         * res,
+            const struct ggml_moe_host * mh,
+            int                          il);
+
+    // pub: the result of ggml_moe_host_publish, hits: F32 [n_embd, n_used, n_tokens] the expert outputs computed with
+    // its slots; result: hits with the rows of the misses replaced by the host's outputs
+    GGML_API struct ggml_tensor * ggml_moe_host_gather(
+            struct ggml_context        * ctx,
+            struct ggml_tensor         * pub,
+            struct ggml_tensor         * hits,
+            const struct ggml_moe_host * mh,
+            int                          il);
 
     // DSA lightning indexer
     //

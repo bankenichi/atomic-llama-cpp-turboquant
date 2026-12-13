@@ -656,6 +656,7 @@ struct common_params {
     std::string kv_mean_center_path = "";
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    bool   moe_host_op         = false; // hosted MoE: the cache misses of small batches on a host thread (Basalt's CPU expert pool)
     std::string moe_cache_profile;      // expert profile that fills the MoE cache before the first token (warm start)
     std::string moe_cache_profile_save; // where the expert profile learned in the session is written at exit
 

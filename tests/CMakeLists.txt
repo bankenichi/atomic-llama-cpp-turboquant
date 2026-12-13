@@ -662,9 +662,12 @@ if (TARGET gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
 
-# native .basalt loading: a pack's view against the GGUF basalt_to_gguf.py made from it (needs both files, so no ctest);
+# native .basalt loading: a pack's view against the GGUF a separate pack-to-GGUF converter made from it (needs both files, so no ctest);
 # it compiles the view and the mapping code of libllama, which does not export them
 add_executable(test-basalt-view test-basalt-view.cpp ../src/llama-basalt.cpp ../src/llama-mmap.cpp ../src/llama-impl.cpp)
 target_compile_features(test-basalt-view PRIVATE cxx_std_17)
 target_include_directories(test-basalt-view PRIVATE ../src ../include)
 target_link_libraries(test-basalt-view PRIVATE ggml llama-basalt-port)
+
+# the hosted MoE's op protocol on a GPU backend, with a host thread in the server's role (exits 0 without a GPU)
+llama_build_and_test(test-moe-host.cpp LABEL behavior LINK ggml)
