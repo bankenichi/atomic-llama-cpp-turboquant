@@ -240,6 +240,17 @@ Basalt's own targets, with Basalt's architecture and per-file flags, as C++20 st
   that no target or glue defines fails the link by name. It is not part of the default build.
 - **What is left out.** `src/ngram/ple_reader.cpp` (part of Basalt's `kernels` target): a host-side file reader for
   Basalt's own model files, which the fork reads its own way.
+- **CI does not build them.** The fork's CI job (`.github/workflows/windows-cuda.yml`) pins CUDA 12.8.1 and builds
+  for `61-real;120a-real` (Pascal and Blackwell in one build, which CUDA 13 can no longer do: it dropped sm_61). With
+  a 12.x toolkit the condition above is false (`basalt/CMakeLists.txt` returns at the version check), so CI compiles
+  and tests the fork without the shared targets: every glue file's fallback (`GGML_CUDA_BASALT` undefined) is what CI
+  checks. Qwen4's `dense_sk` (K1 step 1) is part of ggml-cuda's own sources and is compiled in CI for both
+  architectures. Building the shared targets in CI would take a second
+  job or matrix entry: the CUDA 13.0 component archives (cudart, nvcc, cublas, cccl, nvtx, profiler_api, nvml_dev,
+  from `redistrib_13.0.x.json` with their published sha256, as the 12.8.1 list is pinned now), its own toolkit
+  cache key, and `CMAKE_CUDA_ARCHITECTURES=120a-real` only. The runner has no GPU, so that job would check that the
+  targets compile and link (`ggml-basalt-link-check` included) and that the CPU tests pass; the GPU tests stay
+  local. Not changed yet.
 
 ### K1, step 1: the int8 decode projections (`dense_sk`, Qwen4-specific)
 
@@ -249,8 +260,7 @@ type, `I8` (plain row-major int8), and `ggml_mul_mat_ext` takes the row scale as
 Basalt's `dense_sk` with the scale folded in. The CPU computes the same op, so `test-backend-ops` checks it.
 
 `dense_sk` is in Basalt's Qwen4 directory. Basalt's shared layer has an equivalent, `native_i8row_mmvq` in
-`native_mmvq.cu`, which K1 moves this op to once the shared targets are wired (the comparison will be in this
-section).
+`native_mmvq.cu`. Step 4 below wires it and measures it slower on the pack's shapes, so `dense_sk` stays the default.
 
 | Measure (the pack, `--moe-host-op`, RTX 5080) | Before (Q8_0 + scale) | After (`I8` on `dense_sk`) | Code |
 |---|---:|---:|---|
@@ -323,8 +333,8 @@ What the chain must look like, and what keeps ggml-cuda's path:
 
 | Property | Taken | Kept on ggml-cuda |
 |---|---|---|
-| Expert tensors | separate gate, up, down, views of one blob per expert (pack, or the MoE cache's banks) | merged `gate_up` tensors; experts resident on the card as separate GGUF tensors (no cache) |
-| Weight types | Q5_0, Q8_0, Q2_K-Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, MXFP4, NVFP4, Q2_0; down also Q5_1, IQ4_NL | the fork's own types (TQ, Prism, Turbo), FP8, BF16/F16/F32 |
+| Expert tensors | separate gate, up, down, views of one blob per expert (pack, or the MoE cache's banks); since, merged `gate_up` tensors in a blob bank (fork addition, below) | experts resident on the card as separate GGUF tensors (no cache) |
+| Weight types | Q5_0, Q8_0, Q2_K-Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, MXFP4, NVFP4, Q2_0; down also Q5_1, IQ4_NL; since, Q5_1 and IQ4_NL as gate/up and the fork's Q4_0, Q4_1, Q1_0, PQ1_0, PQ2_0, PTQ1_0 (fork additions, below) | TQ1_0, TQ2_0, TQ3_1S, TQ4_1S (obstacle, below), FP8, BF16/F16/F32 |
 | Gate/up types | equal; IQ2_S gate with IQ2_XXS up at n_embd 2560 (Basalt's `gu2` kernels) | other mixes |
 | Activation | SwiGLU, GEGLU (split, not swapped) | SwiGLU-OAI, clamped SwiGLU (a later step), expert biases (an op between the products) |
 | Shape | n_embd a multiple of 256, n_ff a multiple of the down type's block, up to 16 tokens and 1,024 (token, slot) pairs | prefill |
@@ -369,9 +379,346 @@ for NVFP4, Q8_0 and IQ3_XXS), `test-backend-ops -o MUL_MAT -p type_a=f8_e4m3` (1
 By model family: the Qwen4 pack (NVFP4) and Qwen3.6-35B-A3B Q8_0 (MoE cache) are measured above. A `qwen4exp` GGUF
 with IQ2/IQ3 gate and up and IQ4_NL/Q2_0 down (n_embd 2560, n_ff 640) meets every property too, as do other GGUF MoE
 models with separate SwiGLU experts of these types behind a MoE cache. Models stored in the fork's own low-rank types
-(merged `gate_up`, S1_32) do not. gpt-oss does not (expert biases, SwiGLU-OAI), and neither do models whose experts fit
+(merged `gate_up`, S1_32) did not; they do now (the fork additions below). gpt-oss does not (expert biases, SwiGLU-OAI), and neither do models whose experts fit
 on the card without a cache (separate tensors). Off switch:
 `GGML_CUDA_BASALT_OFF=experts`; `GGML_CUDA_BASALT_LOG=1` prints one line when it runs.
+
+### K1, step 4: the int8 rows on `native_i8row_mmvq` (shared), measured slower, opt-in
+
+Basalt's shared int8-row GEMV, `native_i8row_mmvq` (`native_mmvq.cu`, target `kernels`), takes the same products
+as `dense_sk`: int8 codes, an FP32 scale per row, q8_1 activations, up to 320 columns, any K that is a multiple of
+256. It reads the scales right after the codes in one allocation, which is how a pack stores them and how the loader
+places a weight's `.scale` tensor (checked at run time; otherwise `dense_sk`). Wired at 1 to 8 columns, it is
+correct and within noise in quality, but slower than `dense_sk` on every decode shape of the pack except the output
+head. `dense_sk` therefore stays the default. `GGML_CUDA_BASALT_ON=i8row` turns the shared kernel on.
+
+| Output rows (the pack's int8 products) | Calls per token | `dense_sk` | `native_i8row_mmvq` | Change |
+|---|---:|---:|---:|---:|
+| 8,192 | 43 | 0.971 ms | 1.037 ms | +7 % |
+| 2,048 | 43 | 0.557 ms | 0.581 ms | +4 % |
+| 4,096 | 32 | 0.387 ms | 0.445 ms | +15 % |
+| 512 | 108 | 0.274 ms | 0.356 ms | +30 % |
+| 248,320 (the output head) | 1.1 | 0.682 ms | 0.622 ms | -9 % |
+| All decode products | | 2.88 ms | 3.04 ms | +5.7 % |
+
+(Kernel time per decode token, node trace of 256 tokens, the same build with `GGML_CUDA_BASALT_OFF=i8row` and with
+the kernel on.)
+
+| Row (the pack, `--moe-host-op`, no drafting, one build) | Environment | conv | struct | prose | Decode | Prefill 16k | Card peak |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Steps 2 and 3 on, int8 rows on `dense_sk` (the default) | none | 94.4 / 94.3 | 119.7 / 119.8 | 104.4 / 103.3 | 115.2 / 114.7 | 647 / 649 | 13,139 / 13,173 MiB |
+| + `native_i8row_mmvq` | `GGML_CUDA_BASALT_ON=i8row` | 91.9 / - | 115.3 / - | 99.6 / - | 110.1 / 108.1 (-5 %) | 651 / 639 | 13,169 / 13,660 MiB |
+
+(Each row run twice, interleaved. The conv and prose answers differ in length between servers, so their per-fixture
+rates are not paired; struct is the same 7,230 tokens in every run.)
+
+**Quality** (KLD at ubatch 4 against the same build with the shared kernel off): `native_i8row_mmvq`
+0.0116 ± 0.0013 (95.1 % same top token); the fusions-off yardstick 0.0113 ± 0.0012 (95.5 %); the base again 0.
+
+Tests: `test-backend-ops -o MUL_MAT_I8_ROWS` (16 cases with the scales after the codes in one allocation: K 2048 and
+4096, 512 and 136 rows, 1, 3, 8 and 9 columns), the 14 `I8` cases of `-o MUL_MAT`, `test-basalt-dense`.
+
+### K1: the step time against Basalt's verify step
+
+Basalt's 294.7 tok/s on conv is about 113 verify steps a second at about 2.6 tokens a step, about 8.8 ms per step of
+about 3.5 rows (the measurements section). The fork's step at the same widths: `llama-perplexity` on the decode path
+(`llama_decode`, logits for every row, as a verify step), the pack with every routed expert on the host, the MoE
+cache at 8,000 MiB and the hosted MoE op, 4 chunks of 512 tokens at ubatch 1, 2, 4 and 8 (2,048 tokens: 2,048,
+1,024, 512 and 256 steps), build `ccac219e3`. Step time = prompt-eval time / steps.
+
+| Rows per step | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| Every K mechanism (the default) | 6.07 ms | 7.28 ms | 9.55 ms | 12.81 ms |
+| The same, again | 6.14 ms | 7.43 ms | 9.86 ms | 13.24 ms |
+| K off (`GGML_CUDA_BASALT_OFF=all`) | 6.28 ms | 7.56 ms | 10.32 ms | 14.82 ms |
+| K's saving against K off | 3 % | 4 % | 7 % | 14 % |
+| KLD, again against the default | 0.0194 ± 0.0021 | 0.0175 ± 0.0019 | 0.0166 ± 0.0014 | 0.0161 ± 0.0015 |
+| KLD, K off against the default | 0.0180 ± 0.0015 | 0.0219 ± 0.0024 | 0.0180 ± 0.0019 | 0.0172 ± 0.0015 |
+
+At Basalt's window of about 3.5 rows the fork's step is about 9.0 ms (between the 2- and 4-row steps), against
+Basalt's 8.8 ms for a whole step including its drafting. The step itself is therefore no longer where most of the
+decode gap lies: it lies in how many tokens a step gains (Basalt's draft window and rule, round C) and in what the
+drafting costs. K's share grows with the rows: the grouped expert kernel and the window GEMMs take a whole window in
+one launch where ggml-cuda's products scale with the rows.
+
+The KLD rows show that the hosted MoE op is not deterministic from run to run (0.016-0.019 between two runs of the
+same settings): which experts are hits depends on when their admission uploads land, and a miss is computed on the
+host with its own activation rounding. K off is within that spread at every width. (Without the hosted op the same
+comparison is exact: the int8 check above, base against base, 0.)
+
+### K1 on the other models: which mechanisms run, and what they change
+
+`GGML_CUDA_BASALT_LOG=1` on every server; one build (`ccac219e3`), Basalt's fixtures (thinking off; the four models
+share the pack's 248,320-token vocabulary and special ids), each model at its own baseline settings. "K off" is
+`GGML_CUDA_BASALT_OFF=all` with one MoE cache bank per tensor (`LLAMA_MOE_CACHE_BLOBS=0`): the state before K1.
+
+| Model, settings | Row | Mechanisms that ran (log) | conv | struct | prose | Decode | Prefill | Card peak |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.6-35B-A3B Q8_0: 66k, q8_0 KV, every routed expert on the host, MoE cache 8,000 MiB, ub 4096, hosted MoE op | K off | none | 67.4 | 72.0 | 70.2 | 71.2 | 1,481 (16k) | 13,728 |
+| | + blob banks | none | 68.1 | 71.6 | 67.3 | 70.8 | 1,475 | 13,719 |
+| | default | `experts` (Q8_0 gate, up, down) | 68.2 | 70.1 | 71.3 | 70.0 | 1,512 | 13,726 |
+| | K off, again | none | 63.5 | 71.5 | 70.6 | 70.3 | 1,462 | 13,832 |
+| | default, again | `experts` | 61.8 | 71.0 | 68.5 | 69.5 | 1,474 | 13,911 |
+| Flash-Next student: task-38 (128k, ub 128, q4_0 KV with the exact tail, every layer on the card, the 0.5 head at n_max 3) | K off (distorted, below) | none | 72.6 | 113.5 | 14.5 | 109.6 | 46 (4k) | 15,437 |
+| | default | none | 105.9 | 211.7 | 119.1 | 205.7 | 1,421 (4k) | 15,444 |
+| Flash-Next incumbent (IQ2/IQ3 mix): task-38 (128k, ub 128, q4_0 KV with the exact tail, the 0.5 head at n_max 1), experts of blocks 0-41 on the host without a cache, 42-47 on the card (ot41) | K off | none | 25.5 | 30.1 | 25.1 | 28.8 | 85 (4k) | 14,038 |
+| | default | none | 25.7 | 30.3 | 25.5 | 29.0 | 85 | 13,490 |
+| Same, every routed expert on the host, MoE cache 6,144 MiB (c6g) | K off | none | 50.1 | 52.7 | 51.2 | 52.2 | 74 (4k) | 13,630 |
+| | + blob banks | none | 50.9 | 53.4 | 50.7 | 52.8 | 74 | 13,662 |
+| | default | `experts` (first line: IQ2_XS gate and up, IQ4_NL down, 2 rows) | 50.8 | 53.2 | 51.7 | 52.7 | 75 | 13,748 |
+| | K off, again | none | 50.5 | 54.2 | 52.3 | 53.5 | 74 | 13,994 |
+| | default, again | `experts` | 51.7 | 54.0 | 52.3 | 53.5 | 75 | 13,850 |
+
+Decode is Basalt's figure: generated tokens over decode time, summed over the three fixtures.
+
+What kept a mechanism out:
+
+- **Qwen3.6-35B-A3B Q8_0:** no FP8 and no int8 weights, so neither `window_gemm` nor the int8 kernels have work. The
+  grouped expert kernel runs on the MoE cache's blob banks (Q8_0 gate, up and down). Neither decode nor prefill moves
+  beyond the run-to-run spread (default 70.0 and 69.5 tok/s against 71.2 and 70.3 with K off). With every routed
+  expert on the host, the step waits on the host's experts and the transfers, not on the card's expert kernel.
+- **Flash-Next student:** no FP8 or int8 weights, and its routed experts are binary-factor banks (merged `gate_up`,
+  S1_32 sign factors, two products per projection), which `native_expert_grouped` has no format for. No K1 mechanism
+  runs, so both rows run the same kernels. The first server of the job (K off) was distorted: 46 tok/s on the 4k
+  prefill against 1,421, 22.9 tok/s on a 98-token prompt against 693, with the same kernels. Later jobs point to a
+  cold page cache: the first launch of the student after other work is slow throughout, then the next ones are not (a
+  perplexity run's load took 22 s cold against 4.5 s warm, and its prompt went at 45 against 250 tok/s); a node trace
+  of such a first launch shows the GPU idle 90 % of the time and its large kernels about 1.75x slower per launch). The
+  cold prefill costs about 20 ms a prompt token, which fits one read from the memory-mapped model file per token: the
+  token embedding stays on the host and its rows are read on first use. The fork addition below measures the student
+  again, each arm twice, and counts only warm servers.
+- **Flash-Next incumbent:** no FP8 or int8 weights. Every layer's routed experts are IQ2_XXS, IQ2_XS, IQ2_S,
+  IQ3_XXS or IQ3_S gate and up (the same type for both) with an IQ4_NL or Q2_0 down, all formats of the grouped
+  kernel. With the MoE cache (c6g) it runs on the blob banks; the log names it on both "default" servers. Without a
+  cache (ot41) nothing runs: the six card-resident layers keep their experts as three separate tensors, not one blob
+  per expert, and the matcher's layout check (gate, up and down at the blob offsets of one bank) fails; the 42 host
+  layers have no card copy at all. Neither placement moves beyond the run-to-run spread: c6g's greedy struct fixture
+  gives 53.2 and 54.0 tok/s by default against 52.7 and 54.2 with K off. As on the Q8_0 GGUF, the step waits on the
+  host's experts and the transfers; the experts' kernel on the card is a small share of it.
+
+### Fork addition: the binary-factor (S1_32) routed experts on Basalt's frame
+
+The Flash-Next student stores its routed experts as binary-factor banks: per expert and projection,
+W = diag(s_post) sign(U) sign(V)^T diag(s_pre), with sign matrices in `S1_32` (32 signs a word) and F16 scale
+vectors. A layer has two banks: gate-up (V: n_embd to the rank, U: the rank to 2 n_ff) and down. The graph
+(`llm_build_factored_mm_id`, `src/llama-factored.h`) spends 13 ops a layer on them: four `MUL_MAT_ID`, four scale
+gathers, four multiplies and the SwiGLU of the gate-up result's two halves. Basalt has no format for sign factors, and
+a factor bank is two products, not one, so `native_expert_grouped` cannot take them.
+
+Before (node trace of 230 decoded tokens, the student at task-38 settings with the 0.5 head at n_max 3, build
+`ccac219e3`): the routed experts' `mul_mat_vec_q_moe<S1_32>` took 1.61 ms per token, plus 0.26 ms of fused scale
+gathers, about 1.9 ms of 11.3 ms of kernel time (17 %). The trace slows decode, so the share is the figure, not the wall.
+
+What the fork adds (`ggml-cuda/basalt-factor.cu`, all new code, on Basalt's frame):
+
+- **Basalt's frame:** the (token, slot) pairs grouped by expert in `moe_plan`'s order (`basalt-plan.cuh`, the plan
+  `native_expert_grouped` already uses here); a group's weight rows read once and applied to every entry of the group,
+  each row's dot split over lanes and reduced by shuffles (`native_gu_multi_kernel`); the groups strided over the
+  grid's y; q8_1 activations quantized as Basalt and ggml-cuda quantize them.
+- **New:** the sign decode (`vec_dot_s1_32_q8_1`'s unpacking, done once per weight word for all entries); the second
+  product of each bank; the scale vectors folded into the quantization of each bank's input (s_pre) and into the
+  store of its output (s_post); the SwiGLU folded into the down bank's input quantization; sub-warp rows (8 or 16 lanes
+  a row) for the rank rows of 10 to 20 words.
+- One plan, four quantize launches and four row launches a layer, in place of the 13 ops and the quantize launches of
+  ggml-cuda's mat-vecs. The kernels need no Basalt target, so every CUDA build has them (CI's CUDA 12.8 too).
+- **When it runs:** the pattern above at up to 16 tokens and 1,024 pairs, every sign matrix S1_32 with K a multiple of
+  32, F16 or F32 scale tables, SwiGLU in its split form (not swapped), x one F32 row per token, the result read only
+  after the down bank. Keyed on the types and the pattern, not on the architecture. Off switch:
+  `GGML_CUDA_BASALT_OFF=factor`; `GGML_CUDA_BASALT_LOG=1` prints one line when it runs.
+
+Correctness (build `18a1e12ff`): `test-backend-ops -o FACTOR_EXPERTS`, the whole factor-expert graph against the CPU
+at 1, 4, 16 and 17 tokens (17 on ggml-cuda's ops), 14 cases: a small shape with 2- and 3-word rank rows (F16 and F32
+scale tables), the student's trunk (2560 x 640, ranks 544 / 320) with 32 and 512 experts, its MTP layer's ranks (384 /
+224). All pass at 2e-3 NMSE with the kernel, and with it off (ggml-cuda's ops pass the same bound). The existing S1_32
+`MUL_MAT` (52) and `MUL_MAT_ID` (351) cases and the 80 `MOE_BLOB` cases still pass.
+
+KLD on the student (wiki.test, 512 context, 2 chunks, every layer on the card), against the same build with the
+kernel off:
+
+| ubatch | Base (factor off) | Kernel against the base | Yardstick |
+|---:|---|---|---|
+| 1 | ggml-cuda's S1_32 mat-vec | 0.000000 (max 5.3e-5, top-1 100 %) | 0.00205 (fusion off) |
+| 4 | ggml-cuda's S1_32 mat-vec | 0.000000 (max 5.2e-5, top-1 100 %) | 0.00220 (fusion off) |
+| 8 | ggml-cuda's S1_32 path at 8 columns | 0.000000 (max 3.8e-5, top-1 100 %) | |
+| 16 | ggml-cuda's S1_32 MMQ | 0.00253 ± 0.00024 (max 0.080) | 0.00202 (fusion off) |
+| 16 | F32 activations (ggml-cuda's TF32 cuBLAS path, `GGML_CUDA_S1_32_MMQ=0`) | 0.00212 ± 0.00018 | ggml-cuda's own MMQ: 0.00206 ± 0.00015 |
+
+Up to 8 tokens the kernel gives ggml-cuda's logits (the same q8_1 activations and integer dots; the maxima are
+the logit file's rounding, as for a second run of the base). At 16 tokens ggml-cuda switches to its MMQ, which keeps
+the activation scales in F32 rather than F16. Against activations that are not quantized at all, the kernel and that
+MMQ are equally close (0.00212 and 0.00206), so the 0.0025 between them is the two 8-bit paths differing, not a
+fault of either. The determinism arm (the base twice) is 0 at every width.
+
+Speed (build `18a1e12ff`, the student at task-38 settings, Basalt's fixtures, each arm twice, interleaved). The
+first server of the job ran on a cold cache (see "K1 on the other models") and is left out:
+
+| Row | conv | struct | prose | Decode | Prefill 4k | Card peak |
+|---|---:|---:|---:|---:|---:|---:|
+| factor off (ggml-cuda), first server, cold | 89.2 | 114.7 | 14.8 | 111.6 | 49 | 15,582 |
+| factor on | 105.2 | 209.7 | 25.2 | 199.2 | 1,463 | 15,571 |
+| factor off, again | 104.9 | 213.8 | 116.9 | 207.5 | 1,458 | 15,586 |
+| factor on, again | 104.9 | 173.1 | 108.5 | 169.8 | 1,417 | 15,563 |
+
+The prose fixture ends after 27 to 31 tokens on this model, so its rate is mostly the first token. The second "on"
+row's struct (173 against 210) is far from its twin and is not averaged in. conv and the first pair agree within 2 %.
+
+Kernel time at the same clocks (node trace after a warm-up launch, 230 decoded tokens, about 5,700 layer-steps, most
+of them verify windows of 4 tokens): per layer-step, ggml-cuda's four `mul_mat_vec_q_moe<S1_32>` take 10.1 (gate-up
+V, 2560 to 544), 17.8 (gate-up U, 544 to 1280), 3.5 (down V) and 9.7 µs (down U), with 8.7 µs of scale gathers and
+about 4.7 µs of activation quantization: about 55 µs. The factor kernel takes 14.3, 12.7, 4.1 and 12.7 µs for the
+four products, 8.0 µs for its four quantizations and 3.6 µs for the plan: about 55 µs. The whole decode's kernel time
+is 1,808 ms without it and 1,821 ms with it.
+
+So the binary-factor experts now run on Basalt's frame at ggml-cuda's speed, not faster. The frame's gain is that
+a group's weight rows are read once for every token that chose the expert. In the student's decode windows (4 tokens,
+10 of 512 experts each) almost no expert is chosen twice, so there is nothing to share. What remains is equal: the
+fused scale and SwiGLU steps save about 5 µs, and the plan costs 3.6 µs. The one product where it is slower is gate-up V
+(80 words a row on 32 lanes, where ggml-cuda puts 16 lanes on a row). Splitting that row over 16 lanes is the one
+change the trace points to; it is worth about 4 µs a layer-step, about 1 % of the decode's kernel time.
+
+### Fork addition: the fork's block types on Basalt's grouped expert kernel
+
+Q4_0, Q4_1, Q1_0, PQ1_0, PQ2_0 and PTQ1_0 routed experts now run on `native_expert_grouped` like Basalt's own types:
+on the MoE cache's blob banks, at up to 16 tokens, through `basalt-experts.cu` unchanged but for the type list.
+Each is a `Fmt` specialisation (block size, dot calls a block, the dot) in a fork file,
+`ggml-cuda/basalt/glue/fork_fmts.cuh`. `iq_kernels.cu` includes that file through one hook (listed as changed in
+`src/basalt/PORTED.md`): the include, the two format lists, the row bytes and the support check. What is new code:
+the PTQ1_0 dot (ternary digits against Basalt's q8_1 rows, which carry the activation sum as a half, not the exact
+integer sum the fork's own PTQ1_0 mat-vec reads; it sums the activation values itself with a second dp4a). The other
+five dots are the CUDA branches of the fork's `vecdotq.cuh`, renamed. Off with the grouped kernel
+(`GGML_CUDA_BASALT_OFF=experts`).
+
+Tests (build `e0156a188`): `MOE_BLOB` for each type as gate, up and down at 1 and 16 tokens on the grouped kernel and
+at 17 on ggml-cuda's path, against the CPU, 18 cases, all pass at 5e-4 NMSE. One process a type, and each printed its
+own `experts: native_expert_grouped runs gate <type>, up <type>, down <type>` line. The 80 earlier `MOE_BLOB` cases
+still pass (98 in all), as do the 14 `FACTOR_EXPERTS` cases, `test-basalt-dense` and `test-moe-host`. No model here
+stores its routed experts in these types, so there is no speed figure.
+
+### Fork additions: merged `gate_up` tensors, and IQ4_NL / Q5_1 as gate and up
+
+**Merged `gate_up`.** A model with one `ffn_gate_up_exps` tensor (each expert's gate rows, then its up rows) builds one
+product and two views of it into the GLU (`build_moe_ffn`). In a MoE cache blob bank those rows are already where
+Basalt's layout puts them, so the grouped kernel takes the chain unchanged: the matcher in `basalt-experts.cu` also
+accepts a gate-up product followed by the GLU when the GLU reads its two halves (views at 0 and n_ff floats), and
+counts the views as private to the chain. The blob layout of the cache (`llama_moe_cache_blob_layout`) places a
+merged tensor's rows as gate then up. NVFP4 is left out: a merged tensor has one weight scale an expert for both
+halves, Basalt's tail has one each. `GGML_CUDA_BASALT_LOG=1` prints an `experts-merged` line.
+
+**IQ4_NL and Q5_1 as gate and up.** Basalt compiles them only as the down matrix. Their `Fmt` is Basalt's; the fork
+hook (`fork_fmts.cuh`) adds them to the gate/up format list, which instantiates the gate/up kernels for them.
+
+Tests, build `ee50693e9`: the merged variant of `MOE_BLOB` (Q8_0, Q4_K, IQ3_XXS and Q4_0 at 1, 16 and 17 tokens; GEGLU
+Q8_0 at 1 and 16) and IQ4_NL / Q5_1 as gate, up and down at 1, 16 and 17, against the CPU: all pass, and each process
+printed its `experts-merged` or `experts` line naming the type. The whole `MOE_BLOB` list (118 cases),
+`FACTOR_EXPERTS`, `test-basalt-dense` and `test-moe-host` pass, but for one draw: merged Q4_0 at 1 token measured an
+NMSE of 5.17e-4 against the bound of 5e-4. Q4_0 at 1 token then ran 40 times each way (separate and merged gate_up,
+random weights every process): on the grouped kernel one more draw went over (5.24e-4), on ggml-cuda's MMVQ none of
+80. The two compute the same thing: `fork_fmts.cuh`'s Q4_0 dot is `vecdotq.cuh`'s, and both round the activations
+with amax/127 and a float sum. The chain rounds the activations to 8 bits twice on each backend, over three products
+at 2,048 outputs, and the bound was set for one product; it is now 1e-3 (a wrong row, scale or layout gives 1e-2 or
+more).
+
+End to end: Qwen3.6-35B-A3B Q8_0 against a copy of it with each layer's gate and up merged into
+`ffn_gate_up_exps` (the same bytes), `llama-perplexity` with 2 chunks of 512 at ubatch 4, every routed expert on the
+host, MoE cache 8,000 MiB. The original twice: mean KLD -0.000001 ± 0.000001, maximum 0.000051, same top token 100 %.
+The merged copy against the original: the same three numbers. The original's log names `experts`, the copy's
+`experts-merged` (q8_0, 2048 x 512, 2,508 slots).
+
+### Coverage: which kernel takes each weight type
+
+Filled as each step lands. "Basalt shared": a kernel of Basalt's shared layer, unchanged. "Basalt Qwen4 chain": a
+kernel from Basalt's `models/qwen4exp`, used where it is faster than the shared one (measured). "Fork addition":
+the fork's code on Basalt's frame (its templates or its plan, activations and blob layout). "ggml-cuda": ggml's own
+kernel; "(equivalent)" only where a measurement says it is as fast. Decode products are `MUL_MAT` at 1-16 columns,
+routed experts the gate/up/activation/down chain at 1-16 tokens, prefill the same ops at prompt widths.
+
+| Weight type | Decode product | Routed experts | Prefill GEMM | Measured on |
+|---|---|---|---|---|
+| `I8` (int8 rows, FP32 row scale; packs) | Basalt Qwen4 chain (`dense_sk`); shared `native_i8row_mmvq` opt-in, 5 % slower (step 4) | (no int8 experts) | Basalt Qwen4 chain (`dense_sk` tensor-core form) | Qwen4 pack |
+| `F8_E4M3` | Basalt shared (`window_gemm`) with a 16-row tile per SM, else ggml-cuda (measured faster there, step 2) | ggml-cuda | ggml-cuda (K2) | Qwen4 pack |
+| NVFP4 | ggml-cuda (K1 d: `native_mmvq` measured first) | Basalt shared (`native_expert_grouped`) | ggml-cuda (K2) | Qwen4 pack |
+| Q8_0, Q5_0, Q2_K-Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, MXFP4, Q2_0 | ggml-cuda (K1 d) | Basalt shared, on a pack's blobs or the MoE cache's blob banks | ggml-cuda (K2) | Qwen3.6 Q8_0 GGUF; Flash-Next incumbent (IQ2/IQ3, Q2_0) |
+| Q5_1, IQ4_NL | ggml-cuda (K1 d) | Basalt shared as the down matrix; as gate/up, fork addition (Basalt's gate/up kernels instantiated for them in `fork_fmts.cuh`) | ggml-cuda (K2) | Flash-Next incumbent (IQ4_NL down); test-backend-ops |
+| Q4_0, Q4_1, Q1_0, PQ1_0, PQ2_0, PTQ1_0 | ggml-cuda (K1 d) | fork addition: Basalt's grouped kernel with the fork's formats (`basalt/glue/fork_fmts.cuh`) | ggml-cuda (K2) | test-backend-ops (no model here has them as routed experts) |
+| TQ1_0, TQ2_0, TQ3_1S, TQ4_1S | obstacle: no CUDA path at all (below) | obstacle (below) | obstacle (below) | |
+| `S1_32` (binary-factor banks) | (only inside the banks) | fork addition (`basalt-factor.cu`, two products per projection) | ggml-cuda (K2) | Flash-Next student |
+| F16, BF16, F32 | ggml-cuda | ggml-cuda | ggml-cuda | |
+| TURBO2_0, TURBO3_0, TURBO4_0, PQ2_0M | out of scope: KV-cache types, never weights | | | |
+
+Structures the routed-expert matcher takes: one blob per expert, from a pack or the MoE cache's blob banks (gate,
+up and down rows at the layout's offsets); merged `gate_up` tensors in a blob bank (fork addition, above; not NVFP4,
+whose one weight scale an expert for both halves is not Basalt's tail of two); the binary-factor banks
+(`basalt-factor.cu`).
+
+**Separate expert tensors resident on the card (no MoE cache): not taken, the obstacle.** `native_expert_grouped`
+gets one pointer per expert and reads its up and down rows at fixed offsets from it (`L.up_off`, `L.down_off`;
+`iq_kernels.cu`, the gate/up loads at lines 1738-2078 and the down loads at 2372-2672). Three separate tensors put
+expert e's up and down rows at `U + e·U.nb[2]` and `D + e·D.nb[2]`, a fixed distance from its gate rows only when
+the three per-expert strides are equal: all three of one type, which leaves out the usual mixes (an IQ4_NL or Q6_K
+down under IQ2/IQ3 or Q4_K gate and up) and every merged `gate_up` tensor (its stride is twice the down's at equal
+types). The general case needs a second pointer array for the down pass. Basalt has a switch that splits the call
+in two (`native_expert_set_mode`: phase 1 gate/up, SwiGLU and the hidden rows' q8_1; phase 2 the down product),
+which would let the down pass take its own pointers, but the phase is a process-wide global meant for Basalt's
+bench. On the models here only the incumbent's ot41 placement has such layers (six card-resident, 42 on the host),
+so their share of its step is small; a model held whole on the card is where this would count.
+
+**The ternary and rotated types (TQ1_0, TQ2_0, TQ3_1S, TQ4_1S): stopped, the obstacle.** Their products never reach
+the CUDA backend, so there is no GPU path to put a Basalt-frame kernel in. `ggml_backend_cuda_device_supports_op`
+(`ggml-cuda.cu`, the type switch under `GGML_OP_MUL_MAT` / `GGML_OP_MUL_MAT_ID`) lists none of the four, so the
+scheduler runs these products on the CPU. TQ1_0 and TQ2_0 never had a CUDA path (`convert.cu` has no dequantize for
+them either). TQ3_1S and TQ4_1S had one: the TurboQuant commits (`2ebd51963`, `8c2e0d878`, `941d4567f`) dispatched them
+to `mmvq-tq.cu` and to a dequantize-plus-cuBLAS path, and the upstream merge `dce2c2b08` (2026-08-21) dropped that
+dispatch from `ggml-cuda.cu`; `mmvq-tq.cu` and the `convert.cu` dequantizers are still built but nothing calls them.
+Their blocks would fit Basalt's `Fmt` frame (TQ1_0 is PTQ1_0's base-3 packing at 256, TQ2_0 a plain 2-bit code), but
+a kernel there needs ggml-cuda to take the op for every width first: a decode path, a prefill path (dequantize plus
+cuBLAS; TQ1_0 and TQ2_0 have no dequantizer) and `supports_op`. For TQ3_1S and TQ4_1S the activations must also be
+rotated (32-point Walsh-Hadamard with the weight signs, as `tq_prerotate_q8_1` does) before they are quantized. For the
+down matrix that quantization happens inside Basalt's `grouped_impl` (`iq_kernels.cu`, the hidden rows `hq`), so a
+rotated down matrix is a change inside a Basalt function, not a format beside it. Restoring the dropped TQ3_1S /
+TQ4_1S dispatch is a fix to the fork outside round K; it comes first if these types are wanted on the GPU.
+
+### K2: where the prompt time goes, in both engines
+
+Two traces of the 16k prefill fixture on the pack, same card. Basalt v0.7.2: `basalt-bench -p 16384 -r 2 --kv int8`
+under nsys, the second prompt (16,676 tokens read in 836 ms, 19,946 tok/s, the same as untraced). The fork, build
+`e0156a188`: its best prefill row (ub 4096, `--moe-stream`, `--moe-host-op`, the mapping page-locked with
+`GGML_CUDA_REGISTER_HOST=1`), 16,413 tokens at 4,826 tok/s under the trace (3,362 ms). Kernel time per part:
+
+| Part | Fork: kernels | ms | Basalt: kernels | ms | Basalt's source |
+|---|---|---:|---|---:|---|
+| Routed experts (NVFP4) | `mul_mat_q<NVFP4>` (gate, up, down; 4 ubatches) 484, the per-expert scale `mul_mat_scale_dense` 150, `mm_ids_helper` 50, `quantize_mmq_q8_1` 49, the weighted sum 57, SwiGLU 31 | ~820 | `fp4::tma::kernel` (gate/up with SwiGLU and the tail scales, down; one launch a layer and product over the whole prompt) 88, `dm_combine4` 63, quantizers ~14 | ~165 | shared `src/prefill/moe_fp4.cu`; `dm_combine4` Qwen4 |
+| Dense int8 (the pack's `I8` copies) | `dense_sk_mma` | 310 | `i8::gemm_kernel` | 125 | shared `src/prefill/i8_gemm.cu` |
+| Dense FP8 | `fp8_amax_partials` 90, `quantize_fp8_e4m3` 89, cuBLASLt FP8 65 | ~245 | `fp8_a8_tma_mma` (activations already FP8 from the fused read) | 19 | shared `src/prefill/fp8_gemm.cu` |
+| Gated DeltaNet (30 layers) | `gated_delta_net_l8p` 194, its conv (`im2col` 71, `ssm_conv_long_token` 49, `concat` 45) | ~360 | `gdn_chunk`, `gdn_prepare`, `gdn_out_norm`, `gdn_commit` | ~70 | shared `src/kernels/cuda/gdn_prompt.cu` |
+| Attention (10 layers) | `flash_attn_ext_f16` 289, the indexer and top-k ~50 | ~340 | QSA: `union_attn` 93, `split_d` 61, block scores and partition 24, the rest ~15 | ~190 | Qwen4 (`models/qwen4exp/kernels/qsa_*`) |
+| Dense BF16 | cuBLAS BF16 GEMMs 54, F32-to-BF16 converts of their inputs 74 | ~130 | cuBLAS and `q8_a16_mma` | ~8 | |
+| Hyper-connections and norms | `dsv4_hc_post` 123, `dsv4_hc_pre` 111, `rms_norm` 144, broadcasts 29 | ~410 | `hc_read` 100, `gr_up_mix_q` 56, the rest ~10 | ~165 | Qwen4 (`models/qwen4exp/prefill/kernels_body.inc`) |
+| All kernels | 21,670 launches, one stream | 2,882 | 6,643 launches, overlapped on streams | 866 (781 overlapped) | |
+| Experts copied to the card | 42.4 GB (each 4,096-token ubatch streams every expert) | | 10.5 GB (one chunk of 16,896 tokens, a 384-slot ring) | | |
+
+What this says for K2:
+
+- **The routed experts are the largest part** (about 650 ms to gain). For NVFP4 experts Basalt runs its own FP4
+  tensor-core kernels (TMA loads, one launch a layer and product, 64-token tiles of one expert, the SwiGLU and the
+  pack's per-expert scales fused), where ggml-cuda runs MMQ per ubatch with the scale multiply and the SwiGLU as
+  separate passes. For the GGUF types (Q8_0, the IQ types, Q2_0) Basalt's prompt path runs a copy of llama.cpp's
+  own MMQ kernels (`src/prefill/moe_mmq.cu`, `src/prefill/mmq/`), so on the other three models there is no kernel to
+  gain there: their gain is the chunking.
+- **Dense products** (about 400 ms): the int8 GEMM and the FP8 GEMM of Basalt's shared prefill layer.
+- **Chunking:** Basalt reads the 16k prompt as one chunk and streams each expert once (10.5 GB); the fork streams
+  every expert once per 4,096-token ubatch (42.4 GB, 1.23 s of copies). Copies overlap the kernels today; once the
+  kernels shrink they are the bound. Larger ubatches do not fit: ub 8192 already peaks at 15.6 GB. Basalt fits its
+  chunk by lending cache slots to the chunk's buffers (2.76 GiB for 16,717 tokens).
+- **Gated DeltaNet** (about 290 ms) is not a GEMM, but its prompt kernels are in Basalt's shared layer and the op is
+  model-agnostic in ggml (`GGML_OP_GATED_DELTA_NET`): next after the GEMMs and the chunking.
+- **Attention and the hyper-connections** (about 450 ms between them) are Qwen4-specific chains in Basalt, which
+  round K leaves out (orchestrator decision: no Qwen4 fused chains). With the GEMMs, the chunking and the DeltaNet
+  kernels, the fork's prompt kernels come to about 1,500 ms for 16k tokens, about 55 % of Basalt's rate; the rest of
+  the gap is in these two chains.
+
+Order of work, by measured gain: NVFP4 routed experts on `moe_fp4` (blob banks and stream ring entries, where the
+experts already are in Basalt's blob layout); the int8 and FP8 prompt GEMMs; the chunking; the DeltaNet prompt
+kernels.
 
 ## Not yet ported
 
