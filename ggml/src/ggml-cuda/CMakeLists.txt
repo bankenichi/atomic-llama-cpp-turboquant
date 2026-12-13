@@ -116,9 +116,9 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
-    # code ported from Basalt (src/basalt/PORTED.md, round K1), under Basalt's own paths
-    file(GLOB_RECURSE SRCS "basalt/src/*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
+    # code ported from Basalt (src/basalt/PORTED.md), under Basalt's own paths: Qwen4's int8-row projection (round K1),
+    # compiled with ggml-cuda for every architecture; Basalt's shared targets are basalt/CMakeLists.txt's (round K0)
+    list(APPEND GGML_SOURCES_CUDA basalt/src/models/qwen4exp/kernels/dense_sk.cu)
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
@@ -134,6 +134,14 @@ if (CUDAToolkit_FOUND)
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
     target_include_directories(ggml-cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/basalt/include)
+
+    # Basalt's shared CUDA targets, where the toolkit and the architectures allow them (basalt/CMakeLists.txt);
+    # GGML_CUDA_BASALT tells ggml-cuda's sources they are there
+    add_subdirectory(basalt)
+    if (GGML_CUDA_BASALT)
+        target_link_libraries(ggml-cuda PRIVATE ${GGML_CUDA_BASALT_TARGETS})
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_BASALT)
+    endif()
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)

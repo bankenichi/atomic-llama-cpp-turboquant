@@ -129,6 +129,193 @@ files above.
 | `include/basalt/models/qwen4exp/kernels/dense_tc.hpp` | `include/basalt/models/qwen4exp/kernels/dense_tc.hpp` | `dense_sk` takes optional row-scale pointers (default null: the scales right after the codes, as in Basalt) |
 | `src/models/qwen4exp/kernels/dense_sk.cu` | `src/models/qwen4exp/kernels/dense_sk.cu` | the kernels take the optional row-scale pointers; the unused include of `native_mmvq.hpp` left out; the dp4a tile kernel traps below sm_61 and the tensor-core form below sm_80 (guards only; the glue does not launch them there) |
 
+Round K0, Basalt's shared CUDA kernel layer: the sources of its targets `kernels`, `kernels_tile`, `mmq`,
+`prefill_fp8`, `fp8_tma`, `window_gemm`, `prefill_fp4`, `prefill_mxfp8`, `prefill_i8` and `prefill_q8`, with every
+header they include. They are under `ggml/src/ggml-cuda/basalt/` at Basalt's paths, next to the K1 files above.
+Every file compiled unchanged. Basalt's third-party notices for these files (ggml and llama.cpp, Infernix, ninfer,
+ingine-batch, ExLlamaV3, sushi) are in `licenses/THIRD_PARTY_LICENSES-basalt`, Basalt's own file; each file's header
+names the projects it credits.
+
+`ggml/src/ggml-cuda/basalt/CMakeLists.txt` builds them as Basalt's targets (names prefixed `ggml-basalt-`), with
+Basalt's sources, architectures (`12X-real`, or `12Xa-real` for the block-scaled and TMA forms) and per-file flags
+(`--use_fast_math` where Basalt sets it, `--extended-lambda` and `/bigobj` for `mmq`), as C++20. They are built only
+with CUDA 13.0 or newer and a compute capability 12.0 or 12.1 among the build's architectures, as Basalt requires.
+Otherwise they are absent and ggml-cuda keeps its own kernels.
+
+What the targets need from outside Basalt's kernel layer, and the glue that supplies it:
+
+| Need | Used by | Glue |
+|---|---|---|
+| `basalt::core::plan_sms` (Basalt's `src/core/device.cu`, with `plan_sms_device`) | `mmq` (`mmq_host.cu`, the stream-k split) | `glue/core.cu`: the two functions, copied unchanged from Basalt's `device.cu` |
+| `ggml_type_size`, `ggml_blck_size`, `ggml_type_name` | `mmq` | the fork's `ggml-base`; the type ids and block sizes of every type `mmq` instantiates equal the fork's |
+| Basalt's core headers `device.hpp` and `on_device.hpp` (`mmq_host.cu`), `diag.hpp` (`iq_kernels.cu`, `sampler.cu`) | `mmq`, `kernels` | none: header-only apart from `plan_sms`; they are among the files below |
+| the CUDA runtime | all | ggml-cuda's own (the targets link none) |
+
+Names shared with ggml-cuda: Basalt's `mmq` keeps ggml-cuda's names for its host helpers and their types
+(`ggml_cuda_info`, `ggml_cuda_error`, `ggml_cuda_get_device`, `ggml_cuda_func_load`, `ggml_cuda_device_info`,
+`ggml_cuda_pool`, `ggml_cuda_pool_alloc`, `ggml_backend_cuda_context`, `ggml_cuda_mmq_config`), with other layouts.
+The `mmq` target is compiled with a `basalt_` prefix on these names (compile definitions in the CMake file), so neither
+a duplicate function nor an inline member or vtable of the same name is merged with ggml-cuda's at the link. The list
+is every global symbol both define, read from the built objects. The symbols both still define come from the same
+headers on both sides: the C runtime, the CUDA toolkit (CUB, NVTX, libcu++), and the Basalt headers ggml-cuda already
+includes for K1 (`log.hpp`, `pdl.hpp`). A link check (`--target ggml-basalt-link-check`, not in the default build)
+links every object of every target into one program with the glue, ggml-base and the CUDA runtime: it links, so no
+other symbol from Basalt's core is needed.
+
+Left out: `src/ngram/ple_reader.cpp`, the one host source of Basalt's `kernels` target that reads Basalt's own model
+files; the fork reads its models its own way.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/core/device.hpp` | `include/basalt/core/device.hpp` | none |
+| `include/basalt/core/diag.hpp` | `include/basalt/core/diag.hpp` | none |
+| `include/basalt/core/on_device.hpp` | `include/basalt/core/on_device.hpp` | none |
+| `include/basalt/ggml/ggml.h` | `include/basalt/ggml/ggml.h` | none |
+| `include/basalt/ggml/ggml_common.h` | `include/basalt/ggml/ggml_common.h` | none |
+| `include/basalt/kernels/bf16_bits.hpp` | `include/basalt/kernels/bf16_bits.hpp` | none |
+| `include/basalt/kernels/bf16_gemv.hpp` | `include/basalt/kernels/bf16_gemv.hpp` | none |
+| `include/basalt/kernels/cpu/exl3_cpu.hpp` | `include/basalt/kernels/cpu/exl3_cpu.hpp` | none |
+| `include/basalt/kernels/cpu/native_expert.hpp` | `include/basalt/kernels/cpu/native_expert.hpp` | none |
+| `include/basalt/kernels/dense_ops.hpp` | `include/basalt/kernels/dense_ops.hpp` | none |
+| `include/basalt/kernels/dequant_bf16.hpp` | `include/basalt/kernels/dequant_bf16.hpp` | none |
+| `include/basalt/kernels/doorbell.cuh` | `include/basalt/kernels/doorbell.cuh` | none |
+| `include/basalt/kernels/dp4a.hpp` | `include/basalt/kernels/dp4a.hpp` | none |
+| `include/basalt/kernels/elementwise.hpp` | `include/basalt/kernels/elementwise.hpp` | none |
+| `include/basalt/kernels/exl3_kernels.hpp` | `include/basalt/kernels/exl3_kernels.hpp` | none |
+| `include/basalt/kernels/expert_plan.cuh` | `include/basalt/kernels/expert_plan.cuh` | none |
+| `include/basalt/kernels/expert_plan.hpp` | `include/basalt/kernels/expert_plan.hpp` | none |
+| `include/basalt/kernels/expert_rows.hpp` | `include/basalt/kernels/expert_rows.hpp` | none |
+| `include/basalt/kernels/f16_bits.hpp` | `include/basalt/kernels/f16_bits.hpp` | none |
+| `include/basalt/kernels/fp8_gemm.hpp` | `include/basalt/kernels/fp8_gemm.hpp` | none |
+| `include/basalt/kernels/fp8_tma/common.cuh` | `include/basalt/kernels/fp8_tma/common.cuh` | none |
+| `include/basalt/kernels/fp8_tma/fp8_gemm.cuh` | `include/basalt/kernels/fp8_tma/fp8_gemm.cuh` | none |
+| `include/basalt/kernels/gdn_commit.cuh` | `include/basalt/kernels/gdn_commit.cuh` | none |
+| `include/basalt/kernels/gdn_prompt.hpp` | `include/basalt/kernels/gdn_prompt.hpp` | none |
+| `include/basalt/kernels/gdn_window.hpp` | `include/basalt/kernels/gdn_window.hpp` | none |
+| `include/basalt/kernels/gqa_attn.hpp` | `include/basalt/kernels/gqa_attn.hpp` | none |
+| `include/basalt/kernels/head_proxy.cuh` | `include/basalt/kernels/head_proxy.cuh` | none |
+| `include/basalt/kernels/head_topk.hpp` | `include/basalt/kernels/head_topk.hpp` | none |
+| `include/basalt/kernels/iq_kernels.hpp` | `include/basalt/kernels/iq_kernels.hpp` | none |
+| `include/basalt/kernels/kv_cells.cuh` | `include/basalt/kernels/kv_cells.cuh` | none |
+| `include/basalt/kernels/kv_fp4.cuh` | `include/basalt/kernels/kv_fp4.cuh` | none |
+| `include/basalt/kernels/kv_k8v5.cuh` | `include/basalt/kernels/kv_k8v5.cuh` | none |
+| `include/basalt/kernels/logprobs.hpp` | `include/basalt/kernels/logprobs.hpp` | none |
+| `include/basalt/kernels/mhc.hpp` | `include/basalt/kernels/mhc.hpp` | none |
+| `include/basalt/kernels/moe_ffn.hpp` | `include/basalt/kernels/moe_ffn.hpp` | none |
+| `include/basalt/kernels/mxfp4_scale.hpp` | `include/basalt/kernels/mxfp4_scale.hpp` | none |
+| `include/basalt/kernels/narrow_bf16.cuh` | `include/basalt/kernels/narrow_bf16.cuh` | none |
+| `include/basalt/kernels/native_mmvq.hpp` | `include/basalt/kernels/native_mmvq.hpp` | none |
+| `include/basalt/kernels/nvfp4_planes.hpp` | `include/basalt/kernels/nvfp4_planes.hpp` | none |
+| `include/basalt/kernels/packed_byte.hpp` | `include/basalt/kernels/packed_byte.hpp` | none |
+| `include/basalt/kernels/q6k_vhead.hpp` | `include/basalt/kernels/q6k_vhead.hpp` | none |
+| `include/basalt/kernels/q80_screen.hpp` | `include/basalt/kernels/q80_screen.hpp` | none |
+| `include/basalt/kernels/q80p.cuh` | `include/basalt/kernels/q80p.cuh` | none |
+| `include/basalt/kernels/q80p_dot.cuh` | `include/basalt/kernels/q80p_dot.cuh` | none |
+| `include/basalt/kernels/q8_1_finite.hpp` | `include/basalt/kernels/q8_1_finite.hpp` | none |
+| `include/basalt/kernels/q8_mma.hpp` | `include/basalt/kernels/q8_mma.hpp` | none |
+| `include/basalt/kernels/quantize_act.hpp` | `include/basalt/kernels/quantize_act.hpp` | none |
+| `include/basalt/kernels/rope_scaling.hpp` | `include/basalt/kernels/rope_scaling.hpp` | none |
+| `include/basalt/kernels/route_lossy.hpp` | `include/basalt/kernels/route_lossy.hpp` | none |
+| `include/basalt/kernels/router.hpp` | `include/basalt/kernels/router.hpp` | none |
+| `include/basalt/kernels/row_norm.hpp` | `include/basalt/kernels/row_norm.hpp` | none |
+| `include/basalt/kernels/sampler.hpp` | `include/basalt/kernels/sampler.hpp` | none |
+| `include/basalt/kernels/silu.cuh` | `include/basalt/kernels/silu.cuh` | none |
+| `include/basalt/kernels/wait_abort.hpp` | `include/basalt/kernels/wait_abort.hpp` | none |
+| `include/basalt/kernels/window_gemm.hpp` | `include/basalt/kernels/window_gemm.hpp` | none |
+| `include/basalt/kernels/window_segs.hpp` | `include/basalt/kernels/window_segs.hpp` | none |
+| `include/basalt/prefill/fp4_dense.hpp` | `include/basalt/prefill/fp4_dense.hpp` | none |
+| `include/basalt/prefill/fp8_gemm.hpp` | `include/basalt/prefill/fp8_gemm.hpp` | none |
+| `include/basalt/prefill/i8_gemm.hpp` | `include/basalt/prefill/i8_gemm.hpp` | none |
+| `include/basalt/prefill/i8_rows.cuh` | `include/basalt/prefill/i8_rows.cuh` | none |
+| `include/basalt/prefill/moe_fp4.hpp` | `include/basalt/prefill/moe_fp4.hpp` | none |
+| `include/basalt/prefill/moe_mmq.hpp` | `include/basalt/prefill/moe_mmq.hpp` | none |
+| `include/basalt/prefill/moe_mxfp8.hpp` | `include/basalt/prefill/moe_mxfp8.hpp` | none |
+| `include/basalt/prefill/q8_gemm.hpp` | `include/basalt/prefill/q8_gemm.hpp` | none |
+| `src/kernels/cuda/bf16_gemv.cu` | `src/kernels/cuda/bf16_gemv.cu` | none |
+| `src/kernels/cuda/dense_ops.cu` | `src/kernels/cuda/dense_ops.cu` | none |
+| `src/kernels/cuda/dequant_bf16.cu` | `src/kernels/cuda/dequant_bf16.cu` | none |
+| `src/kernels/cuda/elementwise.cu` | `src/kernels/cuda/elementwise.cu` | none |
+| `src/kernels/cuda/exl3_kernels.cu` | `src/kernels/cuda/exl3_kernels.cu` | none |
+| `src/kernels/cuda/expert_plan.cu` | `src/kernels/cuda/expert_plan.cu` | none |
+| `src/kernels/cuda/expert_tile.cuh` | `src/kernels/cuda/expert_tile.cuh` | none |
+| `src/kernels/cuda/expert_tma.cuh` | `src/kernels/cuda/expert_tma.cuh` | none |
+| `src/kernels/cuda/fp4_cvt.cuh` | `src/kernels/cuda/fp4_cvt.cuh` | none |
+| `src/kernels/cuda/fp8_gemm.cu` | `src/kernels/cuda/fp8_gemm.cu` | none |
+| `src/kernels/cuda/gdn_commit.cu` | `src/kernels/cuda/gdn_commit.cu` | none |
+| `src/kernels/cuda/gdn_prompt.cu` | `src/kernels/cuda/gdn_prompt.cu` | none |
+| `src/kernels/cuda/gdn_window.cu` | `src/kernels/cuda/gdn_window.cu` | none |
+| `src/kernels/cuda/gqa_attn.cu` | `src/kernels/cuda/gqa_attn.cu` | none |
+| `src/kernels/cuda/gu2.cuh` | `src/kernels/cuda/gu2.cuh` | none |
+| `src/kernels/cuda/head_topk.cu` | `src/kernels/cuda/head_topk.cu` | none |
+| `src/kernels/cuda/iq_kernels.cu` | `src/kernels/cuda/iq_kernels.cu` | none |
+| `src/kernels/cuda/logprobs.cu` | `src/kernels/cuda/logprobs.cu` | none |
+| `src/kernels/cuda/mhc.cu` | `src/kernels/cuda/mhc.cu` | none |
+| `src/kernels/cuda/mhc_plain.cu` | `src/kernels/cuda/mhc_plain.cu` | none |
+| `src/kernels/cuda/moe_ffn.cu` | `src/kernels/cuda/moe_ffn.cu` | none |
+| `src/kernels/cuda/moe_tile.cu` | `src/kernels/cuda/moe_tile.cu` | none |
+| `src/kernels/cuda/native_bf16.cu` | `src/kernels/cuda/native_bf16.cu` | none |
+| `src/kernels/cuda/native_mmvq.cu` | `src/kernels/cuda/native_mmvq.cu` | none |
+| `src/kernels/cuda/native_mmvq_wide.hpp` | `src/kernels/cuda/native_mmvq_wide.hpp` | none |
+| `src/kernels/cuda/native_mmvq_wide_common.cuh` | `src/kernels/cuda/native_mmvq_wide_common.cuh` | none |
+| `src/kernels/cuda/native_mmvq_wide_kquant.cu` | `src/kernels/cuda/native_mmvq_wide_kquant.cu` | none |
+| `src/kernels/cuda/native_mmvq_wide_q80.cu` | `src/kernels/cuda/native_mmvq_wide_q80.cu` | none |
+| `src/kernels/cuda/nvfp4_grouped_mma.cuh` | `src/kernels/cuda/nvfp4_grouped_mma.cuh` | none |
+| `src/kernels/cuda/nvfp4_planes.cu` | `src/kernels/cuda/nvfp4_planes.cu` | none |
+| `src/kernels/cuda/philox.cuh` | `src/kernels/cuda/philox.cuh` | none |
+| `src/kernels/cuda/q6k_vhead.cu` | `src/kernels/cuda/q6k_vhead.cu` | none |
+| `src/kernels/cuda/q80_screen.cu` | `src/kernels/cuda/q80_screen.cu` | none |
+| `src/kernels/cuda/q8_mma.cu` | `src/kernels/cuda/q8_mma.cu` | none |
+| `src/kernels/cuda/quantize_act.cu` | `src/kernels/cuda/quantize_act.cu` | none |
+| `src/kernels/cuda/route_tail_skip.cu` | `src/kernels/cuda/route_tail_skip.cu` | none |
+| `src/kernels/cuda/router.cu` | `src/kernels/cuda/router.cu` | none |
+| `src/kernels/cuda/row_norm.cu` | `src/kernels/cuda/row_norm.cu` | none |
+| `src/kernels/cuda/sampler.cu` | `src/kernels/cuda/sampler.cu` | none |
+| `src/kernels/cuda/wait_abort.cu` | `src/kernels/cuda/wait_abort.cu` | none |
+| `src/kernels/cuda/window_gemm.cu` | `src/kernels/cuda/window_gemm.cu` | none |
+| `src/kernels/cuda/window_gemm.cuh` | `src/kernels/cuda/window_gemm.cuh` | none |
+| `src/kernels/cuda/window_gemm_f8.cu` | `src/kernels/cuda/window_gemm_f8.cu` | none |
+| `src/kernels/cuda/window_gemm_kernels.hpp` | `src/kernels/cuda/window_gemm_kernels.hpp` | none |
+| `src/kernels/cuda/window_gemm_nvfp4.cu` | `src/kernels/cuda/window_gemm_nvfp4.cu` | none |
+| `src/kernels/cuda/window_gemm_sliced.cuh` | `src/kernels/cuda/window_gemm_sliced.cuh` | none |
+| `src/prefill/fp4_dense.cu` | `src/prefill/fp4_dense.cu` | none |
+| `src/prefill/fp8_gemm.cu` | `src/prefill/fp8_gemm.cu` | none |
+| `src/prefill/i8_gemm.cu` | `src/prefill/i8_gemm.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq1_m.cu` | `src/prefill/mmq/instances/mmq_iq1_m.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq1_s.cu` | `src/prefill/mmq/instances/mmq_iq1_s.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq2_s.cu` | `src/prefill/mmq/instances/mmq_iq2_s.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq2_xs.cu` | `src/prefill/mmq/instances/mmq_iq2_xs.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq2_xxs.cu` | `src/prefill/mmq/instances/mmq_iq2_xxs.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq3_s.cu` | `src/prefill/mmq/instances/mmq_iq3_s.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq3_xxs.cu` | `src/prefill/mmq/instances/mmq_iq3_xxs.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq4_nl.cu` | `src/prefill/mmq/instances/mmq_iq4_nl.cu` | none |
+| `src/prefill/mmq/instances/mmq_iq4_xs.cu` | `src/prefill/mmq/instances/mmq_iq4_xs.cu` | none |
+| `src/prefill/mmq/instances/mmq_mxfp4.cu` | `src/prefill/mmq/instances/mmq_mxfp4.cu` | none |
+| `src/prefill/mmq/instances/mmq_nvfp4.cu` | `src/prefill/mmq/instances/mmq_nvfp4.cu` | none |
+| `src/prefill/mmq/instances/mmq_q2_0.cu` | `src/prefill/mmq/instances/mmq_q2_0.cu` | none |
+| `src/prefill/mmq/instances/mmq_q2_k.cu` | `src/prefill/mmq/instances/mmq_q2_k.cu` | none |
+| `src/prefill/mmq/instances/mmq_q3_k.cu` | `src/prefill/mmq/instances/mmq_q3_k.cu` | none |
+| `src/prefill/mmq/instances/mmq_q4_k.cu` | `src/prefill/mmq/instances/mmq_q4_k.cu` | none |
+| `src/prefill/mmq/instances/mmq_q5_0.cu` | `src/prefill/mmq/instances/mmq_q5_0.cu` | none |
+| `src/prefill/mmq/instances/mmq_q5_1.cu` | `src/prefill/mmq/instances/mmq_q5_1.cu` | none |
+| `src/prefill/mmq/instances/mmq_q5_k.cu` | `src/prefill/mmq/instances/mmq_q5_k.cu` | none |
+| `src/prefill/mmq/instances/mmq_q6_k.cu` | `src/prefill/mmq/instances/mmq_q6_k.cu` | none |
+| `src/prefill/mmq/instances/mmq_q8_0.cu` | `src/prefill/mmq/instances/mmq_q8_0.cu` | none |
+| `src/prefill/mmq/mma.cuh` | `src/prefill/mmq/mma.cuh` | none |
+| `src/prefill/mmq/mmq.cuh` | `src/prefill/mmq/mmq.cuh` | none |
+| `src/prefill/mmq/mmq_common.cuh` | `src/prefill/mmq/mmq_common.cuh` | none |
+| `src/prefill/mmq/mmq_config.cuh` | `src/prefill/mmq/mmq_config.cuh` | none |
+| `src/prefill/mmq/mmq_host.cu` | `src/prefill/mmq/mmq_host.cu` | none |
+| `src/prefill/mmq/mmq_load_tiles.cuh` | `src/prefill/mmq/mmq_load_tiles.cuh` | none |
+| `src/prefill/mmq/mmq_vec_dot.cuh` | `src/prefill/mmq/mmq_vec_dot.cuh` | none |
+| `src/prefill/mmq/quantize.cu` | `src/prefill/mmq/quantize.cu` | none |
+| `src/prefill/mmq/quantize.cuh` | `src/prefill/mmq/quantize.cuh` | none |
+| `src/prefill/mmq/quantize_swiglu.cu` | `src/prefill/mmq/quantize_swiglu.cu` | none |
+| `src/prefill/mmq/vecdotq.cuh` | `src/prefill/mmq/vecdotq.cuh` | none |
+| `src/prefill/moe_fp4.cu` | `src/prefill/moe_fp4.cu` | none |
+| `src/prefill/moe_mmq.cu` | `src/prefill/moe_mmq.cu` | none |
+| `src/prefill/moe_mxfp8.cu` | `src/prefill/moe_mxfp8.cu` | none |
+| `src/prefill/q8_gemm.cu` | `src/prefill/q8_gemm.cu` | none |
+
 The target `llama-basalt-port` builds the reader and the platform files, and `llama-basalt-cpu` the expert pool and its
 kernels, as C++20 as Basalt does. libllama stays C++17, so the headers it includes keep to C++17. `llama-basalt-cpu` is
 built on x86-64 only, with Basalt's per-file vector-extension flags, and only when the compiler takes them; elsewhere
