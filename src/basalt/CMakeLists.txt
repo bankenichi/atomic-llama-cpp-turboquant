@@ -16,6 +16,9 @@ add_library(llama-basalt-port STATIC
 target_include_directories(llama-basalt-port PUBLIC include)
 target_compile_features(llama-basalt-port PRIVATE cxx_std_20)
 target_link_libraries(llama-basalt-port PUBLIC Threads::Threads)
+if (WIN32)
+    target_link_libraries(llama-basalt-port PUBLIC advapi32) # lock_resident: the process token's privileges
+endif()
 set_target_properties(llama-basalt-port PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The CPU expert pool and its kernels (Basalt's kernels_cpu and ggml_quants targets), x86-64 only: on other CPUs the
