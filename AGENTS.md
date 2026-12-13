@@ -157,7 +157,20 @@ changes, require:
   the file (row cache, read threads, the stage that keeps outputs bit-identical).
 - `docs/development/spec-auto-and-stream-prefetch.md` — `--spec-draft-auto` (the
   per-window draft-length controller) and the streamed table's read ahead.
+- `docs/development/fork-inventory.md` — every fork feature, its hook sites in upstream-owned files, the
+  known losses, and how to use the hook table (`fork-hooks.tsv`) and `scripts/check-fork-hooks.py`.
 - `NOTICE.md` — lineage and attribution.
+
+## Merging upstream: the fork hook table
+
+- Before and after any upstream merge, and whenever a change touches a file listed in
+  `docs/development/fork-hooks.tsv`, run `python scripts/check-fork-hooks.py` (standard library only,
+  no build; CI runs it as `.github/workflows/fork-hooks.yml`). It reports a fork hook that a merge dropped.
+- A new hook inside an upstream-owned file gets a row in the same commit. A hook that moved gets its row edited.
+- Never delete a row to make the check pass. A hook lost on purpose is marked `known-loss` with a note and listed
+  under "Known losses" in `docs/development/fork-inventory.md`, which also explains each feature's hook sites.
+- The check reads source text only. A GPU check (`test-backend-ops support -b CUDA0` on a CUDA build, compared
+  with the inventory) is run by the maintainer before merges to `main`.
 
 ## Conventions
 
@@ -178,7 +191,7 @@ changes, require:
   `<folder with the model files>` or "a local snapshot" instead. Notes that need
   such details go under `docs/development/local/` or in a `*.local.md` file; both
   are ignored by git.
-- Maintain only the single Windows-CUDA CI workflow.
+- Maintain only the single Windows-CUDA build workflow, plus the small source-only `fork-hooks.yml` check.
 - Preserve unrelated owner changes in a dirty worktree.
 - Create and publish a backup branch/tag before pushing a major convergence to
   the main branch. Never force-push.
