@@ -429,6 +429,75 @@ static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, co
     return true;
 }
 
+// Expert blobs, Basalt's native expert layout (Basalt v0.7.2, https://github.com/jesdga95/basalt, commit
+// c696074aa19b348df8efcdf2ce5da31f3a61293e, include/basalt/kernels/iq_kernels.hpp: NativeExpertLayout and
+// native_expert_stride; MIT, (c) 2026 Jesús Gulfo, licence in licenses/LICENSE-basalt): a slot holds an expert's gate
+// rows, up rows and down rows one after another, for a NVFP4 gate followed by the FP32 scale tail {s_gate, s_up,
+// s_down, 0}, the slots `stride` bytes apart (the blob rounded up to 16 bytes and whole blocks of the gate's type).
+// Basalt's grouped expert kernel reads such slots in place (ggml-cuda/basalt-experts.cu, which recognises the layout
+// from the banks' views); ggml's kernels read the banks as before, as strided views. Written for the fork by an AI agent
+// (Claude Opus 5.5). LLAMA_MOE_CACHE_BLOBS=0 keeps one contiguous bank per expert tensor.
+struct llama_moe_cache_blob {
+    bool   on     = false;
+    size_t stride = 0;         // bytes from one slot's blob to the next
+    std::vector<size_t> offs;  // the offset of each expert tensor in a blob, in the order of the banks
+    size_t tail   = 0;         // the offset of the scale tail, 0: none
+    size_t bytes  = 0;         // the blob's bytes, with the tail
+};
+
+// the types Basalt's grouped expert kernel takes (is_iq in basalt/src/kernels/cuda/iq_kernels.cu, by ggml type id)
+static bool llama_moe_cache_basalt_type(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4: case GGML_TYPE_Q2_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// blobs for separate gate, up and down tensors of types Basalt's kernel takes (merged gate_up tensors keep their banks)
+static llama_moe_cache_blob llama_moe_cache_blob_layout(const llama_layer & layer, const std::vector<ggml_tensor *> & experts) {
+    llama_moe_cache_blob res;
+    if (const char * e = getenv("LLAMA_MOE_CACHE_BLOBS"); e != nullptr && strcmp(e, "0") == 0) {
+        return res;
+    }
+    if (experts.size() != 3 || experts[0] != layer.ffn_gate_exps || experts[1] != layer.ffn_up_exps ||
+            experts[2] != layer.ffn_down_exps) {
+        return res;
+    }
+    for (const ggml_tensor * t : experts) {
+        if (!llama_moe_cache_basalt_type(t->type)) {
+            return res;
+        }
+    }
+    size_t off = 0;
+    for (const ggml_tensor * t : experts) {
+        res.offs.push_back(off);
+        off += llama_moe_cache_expert_bytes(t);
+    }
+    if (experts[0]->type == GGML_TYPE_NVFP4) {
+        res.tail = off;
+        off += 4*sizeof(float);
+    }
+    res.bytes = off;
+    // native_expert_stride: whole blocks of the gate's type (Q8_0 34 bytes, NVFP4 36) and of 16 bytes
+    const size_t block = experts[0]->type == GGML_TYPE_Q8_0 ? 34 : experts[0]->type == GGML_TYPE_NVFP4 ? 36 : 1;
+    size_t a = block, b = 16;
+    while (b != 0) {
+        const size_t t = a % b;
+        a = b;
+        b = t;
+    }
+    const size_t unit = block/a*16;
+    res.stride = (off + unit - 1)/unit*unit;
+    res.on = true;
+    return res;
+}
+
 static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
     return t->buffer != nullptr &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
@@ -969,7 +1038,8 @@ struct moe_cache_admitter {
 struct moe_cache_streamer {
     static constexpr int n_buf = 2; // ring entries (layers) in flight
 
-    // host experts [src, src + n*src_stride) to slots of a bank, size bytes per expert
+    // host experts [src, src + n*src_stride) to slots of a bank, size bytes per expert, dst_stride bytes apart there
+    // (0: size, consecutive)
     struct upload {
         ggml_tensor * bank;
         size_t        offs;
@@ -977,6 +1047,7 @@ struct moe_cache_streamer {
         size_t        size;
         size_t        n;
         size_t        src_stride;
+        size_t        dst_stride = 0;
     };
     // cached experts: n consecutive slots of a bank to n consecutive ring slots
     struct move {
@@ -1176,10 +1247,11 @@ struct moe_cache_streamer {
             }
             size_t n_up = 0;
             for (const upload & u : j.uploads) {
-                if (u.n == 1 || u.src_stride == u.size) {
+                const size_t dst_stride = u.dst_stride != 0 ? u.dst_stride : u.size;
+                if (u.n == 1 || (u.src_stride == u.size && dst_stride == u.size)) {
                     ggml_backend_tensor_set_async(be, u.bank, u.src, u.offs, u.n*u.size);
                 } else {
-                    ggml_backend_tensor_set_2d_async(be, u.bank, u.src, u.offs, u.size, u.n, u.size, u.src_stride);
+                    ggml_backend_tensor_set_2d_async(be, u.bank, u.src, u.offs, u.size, u.n, dst_stride, u.src_stride);
                 }
                 n_up += u.n*u.size;
             }
@@ -1244,6 +1316,10 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
         std::vector<int32_t> layers;
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
+        // expert blobs (see llama_moe_cache_blob_layout): a slot holds one expert's tensors one after another, in
+        // Basalt's native expert layout, and the banks are strided views of blob_bank
+        ggml_tensor * blob_bank = nullptr; // I8 [blob.stride, 1, slots]
+        llama_moe_cache_blob blob;
         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
         std::vector<llama_moe_cache_scales> scale_banks;
         size_t n_scalar = 0; // per-tensor scales of all layers
@@ -1265,6 +1341,9 @@ struct llama_moe_cache::impl {
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+        std::vector<float> tails;           // blobs with a scale tail: {s_gate, s_up, s_down, 0} of each expert
+        bool host_blob = false;             // blobs: the host experts are blobs of the same layout (a .basalt pack),
+                                            // an expert is one copy of blob.bytes from experts[0]->data + e*nb[2]
     };
 
     struct binding {
@@ -1393,6 +1472,52 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // blobs: the scale tails of a layer's experts (the weight scale of each tensor: per expert, per tensor or 1), and
+    // whether its host experts are already blobs of the same layout with the same tails (a .basalt pack)
+    void init_blob_layer(const group & g, layer & l, const std::vector<llama_moe_cache_scales> & scales) {
+        const int64_t ne = g.ref[0]->ne[2];
+        if (g.blob.tail != 0) {
+            l.tails.assign(4*ne, 0.0f);
+            for (size_t ip = 0; ip < 3; ++ip) {
+                const ggml_tensor        * s = scales[ip][LLAMA_MOE_CACHE_SCALE_WEIGHT];
+                const std::vector<float> & v = l.scales[ip][LLAMA_MOE_CACHE_SCALE_WEIGHT];
+                float one = 1.0f;
+                if (s != nullptr && ggml_nelements(s) == 1) {
+                    ggml_backend_tensor_get(s, &one, 0, sizeof(one));
+                }
+                for (int64_t e = 0; e < ne; ++e) {
+                    l.tails[4*e + ip] = (int64_t) v.size() == ne ? v[e] : one;
+                }
+            }
+        }
+        const uint8_t * base = (const uint8_t *) l.experts[0]->data;
+        bool same = l.experts[0]->nb[2] >= g.blob.bytes;
+        for (size_t ip = 0; ip < l.experts.size() && same; ++ip) {
+            same = (const uint8_t *) l.experts[ip]->data == base + g.blob.offs[ip] && l.experts[ip]->nb[2] == l.experts[0]->nb[2];
+        }
+        for (int64_t e = 0; e < ne && same && g.blob.tail != 0; ++e) {
+            same = memcmp(base + e*l.experts[0]->nb[2] + g.blob.tail, l.tails.data() + 4*e, 4*sizeof(float)) == 0;
+        }
+        l.host_blob = same;
+    }
+
+    // the host bytes of expert e of layer l in a slot of its group's blobs: emit(src, offset in the blob, size), one
+    // piece for a host blob, else one per tensor and the scale tail
+    template <typename F>
+    static void blob_pieces(const group & g, const layer & l, int64_t e, F && emit) {
+        if (l.host_blob) {
+            emit((const uint8_t *) l.experts[0]->data + e*l.experts[0]->nb[2], (size_t) 0, g.blob.bytes);
+            return;
+        }
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            const ggml_tensor * w = l.experts[ip];
+            emit((const uint8_t *) w->data + e*w->nb[2], g.blob.offs[ip], llama_moe_cache_expert_bytes(w));
+        }
+        if (g.blob.tail != 0) {
+            emit((const uint8_t *) (l.tails.data() + 4*e), g.blob.tail, 4*sizeof(float));
+        }
+    }
+
     void init(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1448,6 +1573,7 @@ struct llama_moe_cache::impl {
                 it->id  = id;
                 it->ref = experts;
                 it->scale_rows = scale_rows;
+                it->blob = llama_moe_cache_blob_layout(model.layers[il], experts);
             }
             it->layers.push_back(il);
             it->n_scalar += n_scalar;
@@ -1468,9 +1594,11 @@ struct llama_moe_cache::impl {
         n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
-            size_t res = 0;
+            size_t res = g.blob.on ? GGML_PAD(g.blob.stride*(n_slots + n_zero + 1), alignment) : 0;
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                res += GGML_PAD(llama_moe_cache_expert_bytes(g.ref[ip])*(n_slots + n_zero + 1), alignment);
+                if (!g.blob.on) {
+                    res += GGML_PAD(llama_moe_cache_expert_bytes(g.ref[ip])*(n_slots + n_zero + 1), alignment);
+                }
                 for (int64_t rows : g.scale_rows[ip]) {
                     if (rows > 0) {
                         res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
@@ -1540,7 +1668,7 @@ struct llama_moe_cache::impl {
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
             }
-            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
+            n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + (g.blob.on ? 1 : 0);
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
         if (n_tensors_host == 0) {
@@ -1578,10 +1706,23 @@ struct llama_moe_cache::impl {
                 continue;
             }
             ggml_context * ctx = devices[g.id].ctx.get();
+            const int64_t n_rows = g.n_slots + n_zero + 1;
+            if (g.blob.on) {
+                // the blobs; each bank below is a view of its tensor in every blob, nb[2] the blob stride
+                g.blob_bank = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, (int64_t) g.blob.stride, 1, n_rows);
+                ggml_format_name(g.blob_bank, "moe_cache.%zu.blobs", ig);
+            }
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_tensor * t = g.ref[ip];
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
-                GGML_ASSERT(bank->nb[2] == llama_moe_cache_expert_bytes(t));
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], n_rows);
+                if (g.blob.on) {
+                    bank->nb[2]     = g.blob.stride;
+                    bank->nb[3]     = g.blob.stride*n_rows;
+                    bank->view_src  = g.blob_bank;
+                    bank->view_offs = g.blob.offs[ip];
+                } else {
+                    GGML_ASSERT(bank->nb[2] == llama_moe_cache_expert_bytes(t));
+                }
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
                 llama_moe_cache_scales scale_banks = {};
@@ -1625,6 +1766,9 @@ struct llama_moe_cache::impl {
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+                }
+                if (g.blob.on && !no_alloc) {
+                    init_blob_layer(g, l, scales);
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
@@ -1941,14 +2085,26 @@ struct llama_moe_cache::impl {
                     ++i1;
                 }
                 const layer & l = layers[il];
+                if (g.blob.on) {
+                    for (size_t i = i0; i < i1; ++i) {
+                        const int32_t e = ups[i][1];
+                        const size_t  s = (size_t) ups[i][2];
+                        blob_pieces(g, l, e, [&](const uint8_t * src, size_t offs, size_t size) {
+                            ggml_backend_tensor_set(g.blob_bank, src, s*g.blob.stride + offs, size);
+                            bytes += size;
+                        });
+                    }
+                }
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w = l.experts[ip];
                     const size_t expert_size = llama_moe_cache_expert_bytes(w);
                     for (size_t i = i0; i < i1; ++i) {
                         const int32_t e = ups[i][1];
                         const int32_t s = ups[i][2];
-                        ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + e*w->nb[2], s*expert_size, expert_size);
-                        bytes += expert_size;
+                        if (!g.blob.on) {
+                            ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + e*w->nb[2], s*expert_size, expert_size);
+                            bytes += expert_size;
+                        }
                         for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                             if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                                 const int64_t rows = g.scale_rows[ip][k];
@@ -2185,6 +2341,20 @@ struct llama_moe_cache::impl {
         }
 
         ggml_tensor * bank = g.banks[b.ip];
+        if (bank->nb[2] != llama_moe_cache_expert_bytes(bank) || dst->nb[2] != llama_moe_cache_expert_bytes(dst)) {
+            // blobs, or experts strided in the destination: one expert at a time, as 2D views of the same layout
+            for (int64_t i = 0; i < n; ++i) {
+                ggml_reset(ctx_views.get());
+                ggml_tensor * src_view = ggml_view_2d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], bank->nb[1], (slots[e] + i)*bank->nb[2]);
+                ggml_tensor * dst_view = ggml_view_2d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  dst->nb[1],  (e + i)*dst->nb[2]);
+                ggml_backend_view_init(src_view);
+                ggml_backend_view_init(dst_view);
+                ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+                stats_copy.bytes += ggml_nbytes(src_view);
+            }
+            stats_copy.hits += n;
+            return n;
+        }
         ggml_reset(ctx_views.get());
         ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
         ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
@@ -2202,26 +2372,46 @@ struct llama_moe_cache::impl {
     // out: the uploads are appended there instead (the hosted MoE's admitter runs them); returns the bytes
     size_t upload_fills(ggml_backend_t backend, const layer & l, const group & g, std::vector<moe_cache_admitter::job> * out = nullptr) {
         size_t bytes = 0;
+        if (g.blob.on) {
+            // blobs: an expert's pieces into its slot's blob (one piece for a host blob)
+            for (const auto & f : fills) {
+                const size_t slot0 = (size_t) f.slot*g.blob.stride;
+                blob_pieces(g, l, f.expert, [&](const uint8_t * src, size_t offs, size_t size) {
+                    if (out) {
+                        out->push_back({ g.blob_bank, slot0 + offs, src, size });
+                    } else if (reader) {
+                        uploads.push_back({ g.blob_bank, slot0 + offs, src, size });
+                    } else {
+                        ggml_backend_tensor_set_async(backend, g.blob_bank, src, slot0 + offs, size);
+                    }
+                    bytes += size;
+                });
+            }
+        }
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = llama_moe_cache_expert_bytes(w);
-            // strided experts (expert blobs) are uploaded one by one
-            const bool contiguous = w->nb[2] == expert_size;
+            // strided experts (expert blobs) are uploaded one by one; with blobs, the loop uploads only the scales
+            const bool contiguous = w->nb[2] == expert_size || g.blob.on;
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (contiguous && i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
                 const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*w->nb[2];
-                if (out) {
+                if (g.blob.on) {
+                    // uploaded above
+                } else if (out) {
                     out->push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
                 } else if (reader) {
                     uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
                 } else {
                     ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
                 }
-                bytes += n*expert_size;
+                if (!g.blob.on) {
+                    bytes += n*expert_size;
+                }
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                         const int64_t rows = g.scale_rows[ip][k];
@@ -2575,7 +2765,42 @@ struct llama_moe_cache::impl {
                 const int32_t s = slots[e];
                 return s < g.n_slots && (!admit || g.slot_batch[s] <= done) ? s : -1;
             };
-            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            if (g.blob.on) {
+                // blobs: runs of host experts into the ring's blobs (one 2D copy per piece), runs of cached experts
+                // moved as whole blobs
+                const size_t S = g.blob.stride;
+                for (int32_t e = 0; e < ne; ) {
+                    const int32_t s = cached(e);
+                    int32_t n = 1;
+                    if (s < 0) {
+                        while (e + n < ne && cached(e + n) < 0) {
+                            n++;
+                        }
+                        const size_t dst0 = (size_t) (rb + e)*S;
+                        if (l.host_blob) {
+                            const ggml_tensor * w = l.experts[0];
+                            j.uploads.push_back({ g.blob_bank, dst0, (const uint8_t *) w->data + e*w->nb[2], g.blob.bytes, (size_t) n, w->nb[2], S });
+                        } else {
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                const ggml_tensor * w = l.experts[ip];
+                                j.uploads.push_back({ g.blob_bank, dst0 + g.blob.offs[ip], (const uint8_t *) w->data + e*w->nb[2],
+                                    llama_moe_cache_expert_bytes(w), (size_t) n, w->nb[2], S });
+                            }
+                            if (g.blob.tail != 0) {
+                                j.uploads.push_back({ g.blob_bank, dst0 + g.blob.tail, l.tails.data() + 4*e, 4*sizeof(float), (size_t) n,
+                                    4*sizeof(float), S });
+                            }
+                        }
+                    } else {
+                        while (e + n < ne && cached(e + n) == s + n) {
+                            n++;
+                        }
+                        j.moves.push_back({ g.blob_bank, s, rb + e, n });
+                    }
+                    e += n;
+                }
+            }
+            for (size_t ip = 0; ip < l.experts.size() && !g.blob.on; ++ip) {
                 const ggml_tensor * w = l.experts[ip];
                 ggml_tensor * bank = g.banks[ip];
                 const size_t es = llama_moe_cache_expert_bytes(w);
