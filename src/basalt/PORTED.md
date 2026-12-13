@@ -106,6 +106,17 @@ lives with the CUDA backend, so its path is outside `src/basalt/`:
 |---|---|---|
 | `ggml/src/ggml-cuda/basalt/doorbell.cuh` | `include/basalt/kernels/doorbell.cuh`, with `spin_pause` from `include/basalt/kernels/dp4a.hpp` | `spin_pause` defined in the file instead of including `dp4a.hpp`; it pauses only on sm_70 and newer, where `__nanosleep` exists |
 
+Round A step 4, prefill streaming. The ring, the issuer thread and the resident skip are adapted into the fork's
+expert cache (`src/llama-moe-cache.cpp`, marked there), because they work on the cache's slots rather than on Basalt's
+own buffers. Two pieces are carried over as they are: the chunk size from which a prompt chunk streams every expert,
+and the function that scales it with the link speed.
+
+| Fork file | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/models/qwen4exp/prefill/prefill.hpp` | `include/basalt/models/qwen4exp/prefill/prefill.hpp` | only the three `kStreamAllMin*` constants of `class Prefill`, in a struct; the rest of the class is Basalt's prefill engine and is not ported |
+| `src/models/qwen4exp/load/helpers.hpp` | `src/models/qwen4exp/load/helpers.hpp` | only `stream_all_min_for_gbps` |
+| `src/models/qwen4exp/load/helpers.cpp` | `src/models/qwen4exp/load/helpers.cpp` | only `stream_all_min_for_gbps`, with its comment |
+
 The target `llama-basalt-port` builds the reader and the platform files, and `llama-basalt-cpu` the expert pool and its
 kernels, as C++20 as Basalt does. libllama stays C++17, so the headers it includes keep to C++17. `llama-basalt-cpu` is
 built on x86-64 only, with Basalt's per-file vector-extension flags, and only when the compiler takes them; elsewhere
