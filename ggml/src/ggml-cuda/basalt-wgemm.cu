@@ -4,9 +4,36 @@
 
 #include "basalt-wgemm.cuh"
 
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <string>
+
+void ggml_cuda_basalt_log_once(const char * name, const char * fmt, ...) {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_BASALT_LOG");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!on) {
+        return;
+    }
+    static std::mutex mtx;
+    static std::set<std::string> said;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!said.insert(name).second) {
+        return;
+    }
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    fprintf(stderr, "ggml_cuda_basalt: %s: %s\n", name, buf);
+    fflush(stderr);
+}
 
 bool ggml_cuda_basalt_on(int cc, const char * name) {
 #if defined(GGML_CUDA_BASALT) && defined(GGML_CUDA_BASALT_CC_MASK)
@@ -85,6 +112,8 @@ void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int64_t K    = a->ne[0];
     const int64_t rows = a->ne[1];
     const int     T    = (int) (b->ne[1]*b->ne[2]*b->ne[3]);
+    ggml_cuda_basalt_log_once("wgemm", "window_gemm runs FP8 E4M3 %s, K %lld into %lld rows, %d columns", a->name,
+        (long long) K, (long long) rows, T);
     // window_gemm reads 16-byte pieces of each weight row (ggml's buffers are aligned far beyond that)
     GGML_ASSERT(((uintptr_t) a->data & 15) == 0 && "window_gemm: FP8 weights not 16-byte aligned");
 

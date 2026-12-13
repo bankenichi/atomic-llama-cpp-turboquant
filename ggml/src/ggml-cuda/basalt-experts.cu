@@ -17,8 +17,6 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context &, ggml_cgraph *, int
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include <algorithm>
-#include <atomic>
-#include <cstdlib>
 
 namespace bk = basalt::kernels;
 
@@ -280,14 +278,10 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context & ctx, ggml_cgraph * 
     if (!basalt_experts_find(cgraph, i, cc, m)) {
         return 0;
     }
-    // GGML_CUDA_BASALT_LOG=1: say once that the mechanism runs (tests check for this line)
-    static const bool log_on = [] { const char * e = getenv("GGML_CUDA_BASALT_LOG"); return e != nullptr && atoi(e) != 0; }();
-    static std::atomic<bool> logged{false};
-    if (log_on && !logged.exchange(true)) {
-        GGML_LOG_INFO("%s: Basalt grouped experts: gate %s, up %s, down %s, %lld x %lld, %lld experts\n", __func__,
-            ggml_type_name(m.gate->src[0]->type), ggml_type_name(m.up->src[0]->type), ggml_type_name(m.down->src[0]->type),
-            (long long) m.gate->src[0]->ne[0], (long long) m.gate->src[0]->ne[1], (long long) m.gate->src[0]->ne[2]);
-    }
+    ggml_cuda_basalt_log_once("experts", "native_expert_grouped runs gate %s, up %s, down %s, %lld x %lld, %lld slots, %lld tokens",
+        ggml_type_name(m.gate->src[0]->type), ggml_type_name(m.up->src[0]->type), ggml_type_name(m.down->src[0]->type),
+        (long long) m.gate->src[0]->ne[0], (long long) m.gate->src[0]->ne[1], (long long) m.gate->src[0]->ne[2],
+        (long long) m.gate->src[2]->ne[1]);
 
     const ggml_tensor * G   = m.gate->src[0];
     const ggml_tensor * x   = m.gate->src[1];

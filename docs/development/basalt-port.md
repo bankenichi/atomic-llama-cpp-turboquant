@@ -286,6 +286,93 @@ and the same q8_1 activations, both forms match a double-precision reference.
 Tests: `test-backend-ops -o MUL_MAT` (14 `I8` cases against the CPU), `test-basalt-view` (every tensor of the pack's
 view equals the converted GGUF's, the `I8` tensors included), `test-moe-host`, and `test-basalt-dense` (above).
 
+### K1, step 2: FP8 decode products on `window_gemm` (shared)
+
+`MUL_MAT` with FP8 E4M3 weights (the pack's hyper-connection projections), F32 activations and 1 to 16 columns runs
+on Basalt's `window_gemm` (target `window_gemm`), the weight scale (per tensor or per row) folded in. The conditions:
+K a multiple of 128, rows a multiple of 16, and at least one 16-row tile per SM. The last one is from the
+measurement: `window_gemm` keeps the whole K in each block, so its blocks are the 16-row tiles. On the pack's
+`hc` up projection (K 256 into 8192 rows) it takes 4.0 µs per call against 16.6 µs for ggml-cuda's
+`mul_mat_vec_f`, but on the `hc` down projection (K 8192 into 256 rows, 16 blocks) 7.2 µs against 6.8 µs, so that
+shape stays on ggml-cuda. Any model with FP8 E4M3 weights of these shapes takes it. Off switch:
+`GGML_CUDA_BASALT_OFF=wgemm`.
+
+### K1, step 3: routed experts on `native_expert_grouped` (shared) and the MoE cache's blob banks
+
+At up to 16 tokens, ggml's routed-expert chain (`MUL_MAT_ID` gate, `MUL_MAT_ID` up, `GLU`, `MUL_MAT_ID` down) runs as
+one call of Basalt's grouped expert kernel (`native_expert_grouped` in `iq_kernels.cu`, target `kernels`). That one
+call does gate, up, the activation, the requantization and down for every selected expert. The kernel reads Basalt's
+native expert blob: an expert's gate rows, up rows and down rows one after another, and for a NVFP4 gate a 16-byte
+tail with the three weight scales. The matcher (`ggml-cuda/basalt-experts.cu`) recognises the chain from the graph and
+the blob layout from the weights' views. It does not look at the architecture.
+
+- **A `.basalt` pack** stores its experts as such blobs, so its expert tensors are already views of the right layout.
+- **The MoE cache** now stores each slot as one blob in that layout when a layer's experts are separate gate, up and
+  down tensors of types the kernel takes, and the three banks are strided views of it. ggml-cuda's own kernels read
+  the banks as before; in prefill (more than 16 tokens) they still do the work. This is what brings the kernel to
+  GGUF models: a GGUF whose routed experts sit on the host with a MoE cache gets it. `LLAMA_MOE_CACHE_BLOBS=0`
+  restores one bank per tensor. A pack's host blobs are uploaded as one copy per expert.
+- **The slot stride** is a whole number of 16 bytes (Basalt's alignment) and of every expert tensor's block, because
+  ggml-cuda's expert kernels count `nb[2]` in blocks. `test-backend-ops` found the first version, rounded for the
+  gate's block only, reading the wrong rows on ggml-cuda's path.
+- **Glue:** the matcher, Basalt's q8_1 quantizer on the tokens, and a plan kernel that groups the (token, slot) pairs
+  by expert as Basalt's `moe_plan` does, for any number of experts (`moe_plan` takes at most 256; a cache bank has
+  more slots).
+
+What the chain must look like, and what keeps ggml-cuda's path:
+
+| Property | Taken | Kept on ggml-cuda |
+|---|---|---|
+| Expert tensors | separate gate, up, down, views of one blob per expert (pack, or the MoE cache's banks) | merged `gate_up` tensors; experts resident on the card as separate GGUF tensors (no cache) |
+| Weight types | Q5_0, Q8_0, Q2_K-Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, MXFP4, NVFP4, Q2_0; down also Q5_1, IQ4_NL | the fork's own types (TQ, Prism, Turbo), FP8, BF16/F16/F32 |
+| Gate/up types | equal; IQ2_S gate with IQ2_XXS up at n_embd 2560 (Basalt's `gu2` kernels) | other mixes |
+| Activation | SwiGLU, GEGLU (split, not swapped) | SwiGLU-OAI, clamped SwiGLU (a later step), expert biases (an op between the products) |
+| Shape | n_embd a multiple of 256, n_ff a multiple of the down type's block, up to 16 tokens and 1,024 (token, slot) pairs | prefill |
+| Scales | none, or one per expert for NVFP4 (the blob's tail holds the same values) | activation scales, per-row weight scales |
+| Activation precision | q8_1 (ggml's default and `GGML_PREC_Q8`) | `GGML_PREC_Q4` (FP4 activations), higher precisions |
+
+#### Steps 2 and 3 measured (the pack, one build, `--moe-host-op`, no drafting, RTX 5080)
+
+Basalt's community fixtures (thinking off), decode in tokens per second, one server per row in this order, the first
+and third rows repeated at the end. Rows build up from round K's mechanisms off; each names what it switches.
+
+| Row | Environment | conv | struct | prose | Decode | Prefill 16k | Card peak | Code |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| K mechanisms off (step 1 state) | `GGML_CUDA_BASALT_OFF=all` | 92.5 / 92.2 | 112.6 / 113.0 | 98.3 / 99.1 | 108.0 / 108.7 | 652 / 653 | 13,096 MiB | |
+| + `window_gemm` (step 2) | `GGML_CUDA_BASALT_OFF=experts` | 96.9 | 118.9 | 103.8 | 113.8 (+5.0 %) | 649 | 13,096 MiB | shared |
+| + grouped experts (step 3, the default) | none | 96.9 / 97.9 | 121.4 / 122.3 | 104.0 / 105.2 | 115.8 / 116.9 (+7.4 %) | 646 / 643 | 13,104 MiB | shared |
+| Off, one bank per tensor (before step 3) | `GGML_CUDA_BASALT_OFF=all`, `LLAMA_MOE_CACHE_BLOBS=0` | 84.0 | 110.3 | 95.5 | 105.0 | 650 | 13,096 MiB | |
+
+Both mechanisms are on by default. The blob banks alone (row 1 against row 4) are 3 % faster in decode: a pack's
+expert is uploaded in one copy instead of three plus its scales. Prefill is unchanged (more than 16 tokens takes
+ggml-cuda's path on the same banks). The card peak does not move.
+
+**Quality** (`llama-perplexity` KLD at ubatch 4, 512 context, 2 chunks, experts on the host; base: the same build
+with round K's mechanisms off):
+
+| Arm | Swift pack | Qwen3.6-35B-A3B Q8_0 GGUF | Same top (Swift / Q8_0) |
+|---|---:|---:|---:|
+| Base again (determinism) | 0 | 0 | 100 % / 100 % |
+| One bank per tensor (`LLAMA_MOE_CACHE_BLOBS=0`) | 0 | 0 | 100 % / 100 % |
+| `window_gemm` only | 0.0130 ± 0.0015 | (no FP8 weights) | 94.7 % |
+| Both (the default) | 0.0145 ± 0.0021 | 0.0021 ± 0.0004 | 94.5 % / 98.4 % |
+| Yardstick: base with ggml-cuda's fusions off | 0.0106 ± 0.0015 | 0.0023 ± 0.0003 | 94.5 % / 98.0 % |
+
+Both mechanisms are within noise of the yardstick (+1.5 SE on the pack, below it on the GGUF). The blob layout alone
+changes no bit. On the GGUF the grouped kernel ran on the MoE cache's banks (its log line names Q8_0 gate, up and
+down).
+
+Tests: `test-backend-ops -o MOE_BLOB` (80 cases against the CPU: each of the 18 types the kernel takes, at 1, 16 and
+17 tokens; the down-only types in five recipe mixes; a gate/up mix at n_embd 2560 and 512; GEGLU; the 35B-A3B shape
+for NVFP4, Q8_0 and IQ3_XXS), `test-backend-ops -o MUL_MAT -p type_a=f8_e4m3` (162 cases), `test-moe-host`.
+
+By model family: the Qwen4 pack (NVFP4) and Qwen3.6-35B-A3B Q8_0 (MoE cache) are measured above. A `qwen4exp` GGUF
+with IQ2/IQ3 gate and up and IQ4_NL/Q2_0 down (n_embd 2560, n_ff 640) meets every property too, as do other GGUF MoE
+models with separate SwiGLU experts of these types behind a MoE cache. Models stored in the fork's own low-rank types
+(merged `gate_up`, S1_32) do not. gpt-oss does not (expert biases, SwiGLU-OAI), and neither do models whose experts fit
+on the card without a cache (separate tensors). Off switch:
+`GGML_CUDA_BASALT_OFF=experts`; `GGML_CUDA_BASALT_LOG=1` prints one line when it runs.
+
 ## Not yet ported
 
 - **Round B:** the VRAM budget (`--vram-reserve-mib`), the adaptive tier with heat swaps and its bus budget, elastic KV.
