@@ -2250,7 +2250,10 @@ bool llama_model_loader::load_all_data(
                     const size_t n_registered = mapping->register_host(
                             mmap_used.first, mmap_used.second, reg_fn, unreg_fn);
                     if (n_registered > 0) {
-                        LLAMA_LOG_INFO("%s: pinned %.2f MiB of mapped model memory for faster H2D transfers\n",
+                        // a warning so that it shows at the default verbosity: Windows' Task Manager counts this
+                        // page-locked host memory as the process's "Shared GPU memory", which looks like a spill
+                        LLAMA_LOG_WARN("%s: pinned %.2f MiB of mapped model memory for faster H2D transfers (host "
+                                "memory; Windows counts it as shared GPU memory, it is not a spill of device memory)\n",
                                 __func__, n_registered / 1024.0 / 1024.0);
                     }
                 }
