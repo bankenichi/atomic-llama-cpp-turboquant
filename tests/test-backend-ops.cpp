@@ -8754,15 +8754,17 @@ struct test_moe_blob : public test_case {
         off_up   = (size_t) n_ff*ggml_row_size(type_gu, n_embd);
         off_down = off_up + (size_t) n_ff*ggml_row_size(type_up, n_embd);
         bytes    = off_down + (size_t) n_embd*ggml_row_size(type_d, n_ff) + (type_gu == GGML_TYPE_NVFP4 ? 16 : 0);
-        // the MoE cache's stride (Basalt's native_expert_stride): whole Q8_0 / NVFP4 blocks and whole 16 bytes
-        const size_t blk = type_gu == GGML_TYPE_Q8_0 || type_gu == GGML_TYPE_NVFP4 ? ggml_type_size(type_gu) : 1;
-        size_t a = blk, b = 16;
-        while (b != 0) {
-            const size_t r = a % b;
-            a = b;
-            b = r;
+        // the MoE cache's stride: whole 16 bytes and whole blocks of each type (ggml-cuda counts nb[2] in blocks)
+        size_t unit = 16;
+        for (ggml_type t : { type_gu, type_up, type_d }) {
+            size_t a = unit, b = ggml_type_size(t);
+            while (b != 0) {
+                const size_t r = a % b;
+                a = b;
+                b = r;
+            }
+            unit = unit/a*ggml_type_size(t);
         }
-        const size_t unit = blk/a*16;
         stride = (bytes + unit - 1)/unit*unit;
     }
 
@@ -16225,14 +16227,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     // routed experts over Basalt-layout blobs (test_moe_blob): each type Basalt's grouped expert kernel takes as gate, up
-    // and down, at 1 and 16 tokens; the types it takes only as down, in the usual recipes' mixes; a gate/up mix (the gu2
-    // kernels, n_embd 2560 only; at 512 ggml-cuda's path); GEGLU; 17 tokens (ggml-cuda's path); and the 35B-A3B experts'
-    // shape (2048 x 512) for NVFP4, Q8_0 and IQ3_XXS
+    // and down, at 1 and 16 tokens, and at 17 (ggml-cuda's path on the same blobs, as the MoE cache's prefill); the types
+    // it takes only as down, in the usual recipes' mixes; a gate/up mix (the gu2 kernels, n_embd 2560 only; at 512
+    // ggml-cuda's path); GEGLU; and the 35B-A3B experts' shape (2048 x 512) for NVFP4, Q8_0 and IQ3_XXS
     for (ggml_type type : { GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
                             GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S,
                             GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ1_M, GGML_TYPE_MXFP4,
                             GGML_TYPE_NVFP4, GGML_TYPE_Q2_0 }) {
-        for (int n : { 1, 16 }) {
+        for (int n : { 1, 16, 17 }) {
             test_cases.emplace_back(new test_moe_blob(type, type, type, false, 16, 4, 512, 256, n));
         }
     }
@@ -16253,7 +16255,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_moe_blob(type, type, type, true, 16, 4, 512, 256, n));
         }
     }
-    test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 16, 4, 512, 256, 17));
     for (ggml_type type : { GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_XXS }) {
         for (int n : { 1, 4, 16 }) {
             test_cases.emplace_back(new test_moe_blob(type, type, type, false, 32, 8, 2048, 512, n));

@@ -27,6 +27,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -433,7 +434,7 @@ static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, co
 // c696074aa19b348df8efcdf2ce5da31f3a61293e, include/basalt/kernels/iq_kernels.hpp: NativeExpertLayout and
 // native_expert_stride; MIT, (c) 2026 Jesús Gulfo, licence in licenses/LICENSE-basalt): a slot holds an expert's gate
 // rows, up rows and down rows one after another, for a NVFP4 gate followed by the FP32 scale tail {s_gate, s_up,
-// s_down, 0}, the slots `stride` bytes apart (the blob rounded up to 16 bytes and whole blocks of the gate's type).
+// s_down, 0}, the slots `stride` bytes apart (the blob rounded up to 16 bytes and whole blocks of each tensor's type).
 // Basalt's grouped expert kernel reads such slots in place (ggml-cuda/basalt-experts.cu, which recognises the layout
 // from the banks' views); ggml's kernels read the banks as before, as strided views. Written for the fork by an AI agent
 // (Claude Opus 5.5). LLAMA_MOE_CACHE_BLOBS=0 keeps one contiguous bank per expert tensor.
@@ -484,15 +485,13 @@ static llama_moe_cache_blob llama_moe_cache_blob_layout(const llama_layer & laye
         off += 4*sizeof(float);
     }
     res.bytes = off;
-    // native_expert_stride: whole blocks of the gate's type (Q8_0 34 bytes, NVFP4 36) and of 16 bytes
-    const size_t block = experts[0]->type == GGML_TYPE_Q8_0 ? 34 : experts[0]->type == GGML_TYPE_NVFP4 ? 36 : 1;
-    size_t a = block, b = 16;
-    while (b != 0) {
-        const size_t t = a % b;
-        a = b;
-        b = t;
+    // the slot stride: whole 16 bytes and whole blocks of each tensor's type. native_expert_stride asks 16 bytes and
+    // whole blocks of a Q8_0 or NVFP4 gate; ggml-cuda's expert kernels count nb[2] in blocks of the tensor's type
+    // (s02 = nb[2]/ts in mmvq, mmq, mmvf), so every type's block counts here
+    size_t unit = 16;
+    for (const ggml_tensor * t : experts) {
+        unit = std::lcm(unit, ggml_type_size(t->type));
     }
-    const size_t unit = block/a*16;
     res.stride = (off + unit - 1)/unit*unit;
     res.on = true;
     return res;
