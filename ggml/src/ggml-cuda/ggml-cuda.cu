@@ -3329,6 +3329,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        // prefill streaming runs a host hook and orders the stream with another stream's events when the op runs
+        if (node->op == GGML_OP_MOE_HOST) {
+            const int32_t mode = ggml_get_moe_host_params(node).mode;
+            if (mode == GGML_MOE_HOST_STREAM_WAIT_OP || mode == GGML_MOE_HOST_STREAM_DONE_OP) {
+                use_cuda_graph = false;
+            }
+        }
+
         if (!use_cuda_graph) {
             break;
         }

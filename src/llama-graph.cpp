@@ -2264,9 +2264,13 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
+    // the experts in the MoE cache are selected by their slots; streamed experts are in expert order in the cache's
+    // ring, selected by their ids with the host experts' scales
+    ggml_tensor * streamed = slots != nullptr && cached ? moe_cache->get_stream_weight(w) : nullptr;
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+        streamed != nullptr ?
+        ggml_mul_mat_id_ext(ctx0, streamed, cur_mm, slots, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);

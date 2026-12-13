@@ -69,6 +69,8 @@ struct moe_cache_lru {
     int32_t tail[n_class];
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
+    int32_t lent0    = 0;         // prefill streaming: slots [lent0, lent0 + n_lent) are lent out (see lend)
+    int32_t n_lent   = 0;
 
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
@@ -158,6 +160,54 @@ struct moe_cache_lru {
         }
         tail[c] = s;
         list_of[s] = c;
+    }
+
+    // take slot s out of its list, so that victim() never picks it
+    void unlink(int32_t s) {
+        const int from = list_of[s];
+        if (prev[s] >= 0) {
+            next[prev[s]] = next[s];
+        } else {
+            head[from] = next[s];
+        }
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            tail[from] = prev[s];
+        }
+        prev[s] = -1;
+        next[s] = -1;
+    }
+
+    // prefill streaming: lend slots [s0, s1) out of the cache; their experts leave it and victim() skips the slots
+    void lend(int32_t s0, int32_t s1) {
+        GGML_ASSERT(n_lent == 0 && 0 <= s0 && s0 <= s1 && s1 <= n_slots);
+        for (int32_t s = s0; s < s1; ++s) {
+            if (key_of[s] >= 0) {
+                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                key_of[s] = -1;
+                n_filled--;
+            }
+            unlink(s);
+        }
+        lent0  = s0;
+        n_lent = s1 - s0;
+    }
+
+    // the lent slots come back empty, at the least recently used end of list 0, so the next misses fill them first
+    void give_back() {
+        for (int32_t s = lent0 + n_lent - 1; s >= lent0; --s) {
+            prev[s] = -1;
+            next[s] = head[0];
+            if (head[0] >= 0) {
+                prev[head[0]] = s;
+            } else {
+                tail[0] = s;
+            }
+            head[0]    = s;
+            list_of[s] = 0;
+        }
+        n_lent = 0;
     }
 
     // key = index of an expert of a layer in crf and last_use
@@ -255,7 +305,7 @@ struct moe_cache_lru {
                 uniq.push_back(ids[i]);
             }
         }
-        if (uniq.size() > (size_t) n_slots) {
+        if (uniq.size() > (size_t) (n_slots - n_lent)) {
             return false;
         }
 
@@ -902,6 +952,274 @@ struct moe_cache_admitter {
     }
 };
 
+// prefill streaming (--moe-stream): for the ubatches the slot maps do not take, the experts of each cached layer are
+// copied to a ring of cache slots on a second stream, ahead of the layer's matmuls, which read them there: the cached
+// experts from their slots (device to device), the others from the host experts.
+// The issuer follows Basalt's threaded prefill issue (https://github.com/jesdga95/basalt, v0.7.2, commit
+// c696074aa19b348df8efcdf2ce5da31f3a61293e, MIT, (c) 2026 Jesús Gulfo; licence in licenses/LICENSE-basalt;
+// src/models/qwen4exp/prefill/stream.cpp): a ring entry is reused once the compute has consumed it (a host counter,
+// then a wait on the entry's event), each entry's copies record an event that the compute waits for, the copy stream
+// is flushed after each entry, and a counter publishes the entries issued. Changes: an entry is a whole layer (Basalt:
+// one expert blob), the ring is n_buf layers of cache slots lent from the LRU (Basalt: a dedicated staging ring), and
+// the cached experts are copied into the ring rather than read in place, so that one expert tensor per projection
+// serves ggml_mul_mat_id with the selected experts' ids.
+// Written by an AI agent (Claude Opus 5.5) for the fork's owner.
+struct moe_cache_streamer {
+    static constexpr int n_buf = 2; // ring entries (layers) in flight
+
+    // host experts [src, src + n*src_stride) to slots of a bank, size bytes per expert
+    struct upload {
+        ggml_tensor * bank;
+        size_t        offs;
+        const void  * src;
+        size_t        size;
+        size_t        n;
+        size_t        src_stride;
+    };
+    // cached experts: n consecutive slots of a bank to n consecutive ring slots
+    struct move {
+        ggml_tensor * bank;
+        int32_t       src;
+        int32_t       dst;
+        int32_t       n;
+    };
+    struct job {
+        uint64_t ticket = 0;
+        int      buf    = 0;
+        uint64_t after  = 0;     // the last earlier ticket of buf (0: none), its release frees buf
+        bool     fence  = false; // wait for the compute stream at the start of the graph (the ring was just lent)
+        std::vector<upload> uploads;
+        std::vector<move>   moves;
+    };
+
+    ggml_backend_t   compute; // not owned
+    ggml_backend_ptr copy;    // a second backend of the same device: its own stream
+    ggml_backend_event_t ev_fence = nullptr;
+    std::array<ggml_backend_event_t, n_buf> ev_copied{};
+    std::array<ggml_backend_event_t, n_buf> ev_used{};
+    ggml_context_ptr ctx_views; // the worker's views of the banks
+
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable cv; // jobs queued, tickets issued or released, stop
+    std::vector<job> queue;     // jobs not yet taken by the worker, in ticket order
+    uint64_t n_tickets = 0;     // tickets handed out (calling thread)
+    std::atomic<uint64_t> issued{0};   // the copies of tickets up to this one are queued on the copy stream
+    std::atomic<uint64_t> released{0}; // the compute stream has queued the event after the matmuls of tickets up to this one
+    bool stop = false;
+
+    // statistics, read at exit
+    std::atomic<uint64_t> bytes_up{0};
+    std::atomic<uint64_t> bytes_moved{0};
+    std::atomic<uint64_t> us_ring{0};  // worker time waiting for a ring entry to be released
+    std::atomic<uint64_t> us_issue{0}; // worker time issuing and flushing
+    uint64_t us_compute_wait = 0;      // compute thread time waiting for an entry to be issued
+    uint64_t n_jobs = 0;
+    uint64_t n_graphs = 0;
+    uint64_t n_forced = 0;             // graphs that ended before releasing all their entries
+
+    // nullptr if the device has no events or no second backend
+    static std::unique_ptr<moe_cache_streamer> create(ggml_backend_t compute) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(compute);
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.events) {
+            return nullptr;
+        }
+        auto s = std::make_unique<moe_cache_streamer>();
+        s->compute = compute;
+        s->copy.reset(ggml_backend_dev_init(dev, nullptr));
+        if (!s->copy) {
+            return nullptr;
+        }
+        s->ev_fence = ggml_backend_event_new(dev);
+        for (int b = 0; b < n_buf; ++b) {
+            s->ev_copied[b] = ggml_backend_event_new(dev);
+            s->ev_used[b]   = ggml_backend_event_new(dev);
+            if (s->ev_copied[b] == nullptr || s->ev_used[b] == nullptr) {
+                return nullptr; // the destructor frees the others
+            }
+        }
+        if (s->ev_fence == nullptr) {
+            return nullptr;
+        }
+        ggml_init_params params = {
+            /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        s->ctx_views.reset(ggml_init(params));
+        s->worker = std::thread([p = s.get()] { p->work(); });
+        return s;
+    }
+
+    ~moe_cache_streamer() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+        if (copy) {
+            ggml_backend_synchronize(copy.get());
+        }
+        for (auto ev : ev_copied) {
+            if (ev) {
+                ggml_backend_event_free(ev);
+            }
+        }
+        for (auto ev : ev_used) {
+            if (ev) {
+                ggml_backend_event_free(ev);
+            }
+        }
+        if (ev_fence) {
+            ggml_backend_event_free(ev_fence);
+        }
+    }
+
+    // the jobs of a graph, in the order of its layers (calling thread)
+    void submit(std::vector<job> && jobs) {
+        n_jobs += jobs.size();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (job & j : jobs) {
+                queue.push_back(std::move(j));
+            }
+        }
+        cv.notify_all();
+    }
+
+    // compute thread, GGML_MOE_HOST_STREAM_WAIT: waits until ticket t is issued; nullptr if the streamer stopped
+    ggml_backend_event_t wait_issued(uint64_t t, int buf) {
+        if (issued.load(std::memory_order_acquire) < t) {
+            const int64_t t0 = ggml_time_us();
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return stop || issued.load(std::memory_order_acquire) >= t; });
+            us_compute_wait += (uint64_t) (ggml_time_us() - t0);
+            if (issued.load(std::memory_order_acquire) < t) {
+                return nullptr;
+            }
+        }
+        return ev_copied[buf];
+    }
+
+    // compute thread, GGML_MOE_HOST_STREAM_RECORDED: the event after the matmuls of ticket t is queued
+    void release(uint64_t t) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (released.load(std::memory_order_relaxed) < t) {
+                released.store(t, std::memory_order_release);
+            }
+        }
+        cv.notify_all();
+    }
+
+    // calling thread, before a graph: release the tickets of the last graph that it did not reach (it ended early),
+    // after all the work it queued on the compute stream
+    void release_all() {
+        if (released.load(std::memory_order_acquire) >= n_tickets) {
+            return;
+        }
+        n_forced++;
+        for (auto ev : ev_used) {
+            ggml_backend_event_record(ev, compute);
+        }
+        release(n_tickets);
+    }
+
+    // calling thread: waits until every ticket is issued and the copy stream is idle, before the ring slots go back
+    void drain() {
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return stop || issued.load(std::memory_order_acquire) >= n_tickets; });
+        }
+        ggml_backend_synchronize(copy.get());
+    }
+
+    void work() {
+        int prev_buf = -1;
+        for (;;) {
+            job j;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [&] { return stop || !queue.empty(); });
+                if (stop) {
+                    return;
+                }
+                j = std::move(queue.front());
+                queue.erase(queue.begin());
+            }
+
+            // reuse the ring entry once the compute stream has queued the event after its last reader
+            if (j.after > 0 && released.load(std::memory_order_acquire) < j.after) {
+                const int64_t t0 = ggml_time_us();
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [&] { return stop || released.load(std::memory_order_acquire) >= j.after; });
+                us_ring += (uint64_t) (ggml_time_us() - t0);
+                if (stop) {
+                    return;
+                }
+            }
+
+            const int64_t t0 = ggml_time_us();
+            ggml_backend_t be = copy.get();
+            if (j.after > 0) {
+                ggml_backend_event_wait(be, ev_used[j.buf]);
+            }
+            if (j.fence) {
+                ggml_backend_event_wait(be, ev_fence);
+            }
+            size_t n_up = 0;
+            for (const upload & u : j.uploads) {
+                if (u.n == 1 || u.src_stride == u.size) {
+                    ggml_backend_tensor_set_async(be, u.bank, u.src, u.offs, u.n*u.size);
+                } else {
+                    ggml_backend_tensor_set_2d_async(be, u.bank, u.src, u.offs, u.size, u.n, u.size, u.src_stride);
+                }
+                n_up += u.n*u.size;
+            }
+            size_t n_moved = 0;
+            for (const move & m : j.moves) {
+                ggml_tensor * bank = m.bank;
+                ggml_reset(ctx_views.get());
+                ggml_tensor * src = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], m.n, bank->nb[1], bank->nb[2], m.src*bank->nb[2]);
+                ggml_tensor * dst = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], m.n, bank->nb[1], bank->nb[2], m.dst*bank->nb[2]);
+                ggml_backend_view_init(src);
+                ggml_backend_view_init(dst);
+                ggml_backend_tensor_copy_async(be, be, src, dst);
+                n_moved += ggml_nbytes(src);
+            }
+            ggml_backend_event_record(ev_copied[j.buf], be);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                issued.store(j.ticket, std::memory_order_release);
+            }
+            cv.notify_all();
+
+            // flush: waiting for the previous entry's copies submits this one's (WDDM batches submissions; Basalt
+            // queries the copy stream every 16 blobs); with no entry queued behind it, wait for this entry itself
+            bool more = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                more = !queue.empty();
+            }
+            if (!more) {
+                ggml_backend_event_synchronize(ev_copied[j.buf]);
+            } else if (prev_buf >= 0) {
+                ggml_backend_event_synchronize(ev_copied[prev_buf]);
+            }
+            prev_buf = j.buf;
+
+            bytes_up    += n_up;
+            bytes_moved += n_moved;
+            us_issue    += (uint64_t) (ggml_time_us() - t0);
+        }
+    }
+};
+
 }
 
 struct llama_moe_cache::impl {
@@ -1022,8 +1340,21 @@ struct llama_moe_cache::impl {
     size_t n_hosted_graphs = 0; // graphs started with hosted layers (stats)
     std::vector<std::pair<void *, size_t>> host_locked; // host expert ranges locked resident for the hosted MoE
 
+    // prefill streaming (--moe-stream), nullptr if off: each group of the device lends its last n_buf*n_expert slots
+    // as a ring of n_buf layers while the graphs that the slot maps do not take run
+    std::unique_ptr<moe_cache_streamer> stream;
+    int32_t stream_device = -1;
+    ggml_moe_host stream_desc = {};       // the hook of the stream ops
+    std::vector<uint64_t> stream_ticket;  // [n_layer] the ticket of each streamed layer of the running graph, 0 if none
+    std::vector<int32_t>  stream_buf;     // [n_layer] its ring entry
+    std::vector<uint64_t> stream_waited;  // [n_layer] the last ticket whose wait the compute stream queued
+    std::array<uint64_t, moe_cache_streamer::n_buf> stream_last{}; // the last ticket of each ring entry
+    std::vector<std::pair<int32_t, int32_t>> stream_list;           // the streamed layers of the graph being started, ring entries
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> stream_views; // host experts -> waited ring view, for the layer being built
+    size_t n_stream_lends = 0;
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            const char * profile_path, const char * profile_save_path, bool host_op) :
+            const char * profile_path, const char * profile_save_path, bool host_op, bool stream_on) :
             n_expert_used(model.hparams.n_expert_used_max()), n_expert_model((int32_t) model.hparams.n_expert),
             n_layer_main(model.hparams.n_layer()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         init(model, no_alloc, backends, bufts, size);
@@ -1032,6 +1363,9 @@ struct llama_moe_cache::impl {
         }
         if (host_op) {
             init_host(model);
+        }
+        if (stream_on) {
+            init_stream();
         }
         for (const group & g : groups) {
             if (g.n_slots > 0) {
@@ -1729,6 +2063,18 @@ struct llama_moe_cache::impl {
     // stops the hosted MoE's server thread and frees its mailbox; it synchronizes the backend, so the context calls this
     // while its backends are alive (the cache itself outlives them)
     void hosted_end() {
+        if (stream) {
+            const moe_cache_streamer & s = *stream;
+            const double ng = s.n_graphs ? (double) s.n_graphs : 1.0;
+            const double nj = s.n_jobs   ? (double) s.n_jobs   : 1.0;
+            LLAMA_LOG_INFO("llama_moe_cache: prefill streaming: %llu graphs, %llu layers, %llu ring lends, %.2f GiB uploaded, "
+                "%.2f GiB from cached slots, %.1f ms per graph waiting for copies, %.2f ms per layer waiting for the ring, "
+                "%.2f ms per layer issuing, %llu graphs ended early\n",
+                (unsigned long long) s.n_graphs, (unsigned long long) s.n_jobs, (unsigned long long) n_stream_lends,
+                s.bytes_up.load()/1073741824.0, s.bytes_moved.load()/1073741824.0, s.us_compute_wait/1e3/ng,
+                s.us_ring.load()/1e3/nj, s.us_issue.load()/1e3/nj, (unsigned long long) s.n_forced);
+            stream.reset(); // stops the issuer and finishes its copies before the banks go
+        }
         if (host) {
             host->log_stats();
             host.reset();
@@ -1925,7 +2271,7 @@ struct llama_moe_cache::impl {
         for (const llama_moe_host_served & sv : host_served) {
             layer & l = layers[sv.il];
             group & g = groups[l.ig];
-            const uint32_t share_q = g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+            const uint32_t share_q = g.lru.n_filled == g.lru.n_slots - g.lru.n_lent ? cpu_share_q : 0;
             auto n_cpu = [&](size_t n_miss) {
                 const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
                 l.cpu_acc = acc & 0xffff;
@@ -1983,6 +2329,261 @@ struct llama_moe_cache::impl {
         host->arm(host_list);
     }
 
+    // prefill streaming: the experts of a group's layers, and the first slot of its ring
+    static int32_t stream_n_expert(const group & g) {
+        return (int32_t) g.ref[0]->ne[2];
+    }
+
+    int32_t stream_ring0(const group & g) const {
+        return g.n_slots - moe_cache_streamer::n_buf*stream_n_expert(g);
+    }
+
+    // the group keeps at least one layer's worth of slots for generation while its ring is lent
+    bool stream_group_ok(const group & g, int32_t device) const {
+        return g.id == device && !g.ref.empty() && g.n_slots >= (moe_cache_streamer::n_buf + 1)*stream_n_expert(g);
+    }
+
+    void init_stream() {
+        if (reader) {
+            LLAMA_LOG_WARN("%s: prefill streaming needs the host experts in memory, not read with direct I/O; it is off\n", __func__);
+            return;
+        }
+        for (size_t id = 0; id < devices.size() && !stream; ++id) {
+            bool any = false;
+            for (const group & g : groups) {
+                any = any || stream_group_ok(g, (int32_t) id);
+            }
+            if (!any) {
+                continue;
+            }
+            stream = moe_cache_streamer::create(devices[id].backend);
+            if (stream) {
+                stream_device = (int32_t) id;
+            }
+        }
+        if (!stream) {
+            LLAMA_LOG_WARN("%s: prefill streaming needs a device with events and room for %d layers of experts in its "
+                "cache plus one; it is off\n", __func__, moe_cache_streamer::n_buf);
+            return;
+        }
+        stream_desc.stream      = stream_hook;
+        stream_desc.stream_user = this;
+        stream_ticket.assign(layers.size(), 0);
+        stream_buf.assign(layers.size(), 0);
+        stream_waited.assign(layers.size(), 0);
+        for (const group & g : groups) {
+            if (stream_group_ok(g, stream_device)) {
+                LLAMA_LOG_INFO("%s: prefill streaming: %d of the %d slots of a group of %zu layers form a ring of %d layers "
+                    "for the ubatches of more than %lld tokens\n", __func__, moe_cache_streamer::n_buf*stream_n_expert(g),
+                    g.n_slots, g.layers.size(), moe_cache_streamer::n_buf, (long long) max_batch);
+            }
+        }
+    }
+
+    static void * stream_hook(void * user, int phase, int il) {
+        return static_cast<impl *>(user)->stream_phase(phase, il);
+    }
+
+    // compute thread, from the stream ops of the running graph
+    void * stream_phase(int phase, int il) {
+        if (!stream || il < 0 || il >= (int) stream_ticket.size() || stream_ticket[il] == 0) {
+            return nullptr;
+        }
+        const uint64_t t = stream_ticket[il];
+        switch (phase) {
+            case GGML_MOE_HOST_STREAM_WAIT:
+                // one wait per layer: its other projections' waits find the stream ordered already
+                if (stream_waited[il] == t) {
+                    return nullptr;
+                }
+                stream_waited[il] = t;
+                return stream->wait_issued(t, stream_buf[il]);
+            case GGML_MOE_HOST_STREAM_RECORD:
+                return stream->ev_used[stream_buf[il]];
+            case GGML_MOE_HOST_STREAM_RECORDED:
+                stream->release(t);
+                return nullptr;
+            default:
+                return nullptr;
+        }
+    }
+
+    // the views of layer il's experts in its ring entry, behind their waits, for a ubatch the slot maps do not take
+    // returns false if the layer keeps the copy of its host experts by the scheduler
+    bool build_stream(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) {
+        const int32_t il = layer.il;
+        if (!stream || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return false;
+        }
+        const group & gr = groups[layers[il].ig];
+        if (!stream_group_ok(gr, stream_device) || selected_experts->ne[1] == 0) {
+            return false;
+        }
+
+        // the ring entry follows the order of the streamed layers in the graph; a layer computed twice in one graph
+        // (loop passes) streams its first pass only
+        int n_streamed = 0;
+        int32_t last = -1;
+        for (int i = 0; i < ggml_graph_n_nodes(g.gf); ++i) {
+            const ggml_tensor * node = ggml_graph_node(g.gf, i);
+            const int32_t * p = (const int32_t *) node->op_params;
+            if (node->op != GGML_OP_MOE_HOST || p[0] != 2) { // 2: a stream wait (see ggml_moe_host_stream_wait)
+                continue;
+            }
+            if (p[1] == il) {
+                return false;
+            }
+            if (p[1] != last) {
+                n_streamed++;
+                last = p[1];
+            }
+        }
+        const int buf = n_streamed % moe_cache_streamer::n_buf;
+        const int32_t ne = stream_n_expert(gr);
+        const int32_t rb = stream_ring0(gr) + buf*ne;
+
+        ggml_context * ctx0 = g.ctx0;
+        ggml_backend_t backend = devices[gr.id].backend;
+        std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> views;
+        for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+            if (w == nullptr) {
+                continue;
+            }
+            const auto it = bindings.find(w);
+            if (it == bindings.end() || it->second.il != il || w->ne[2] != ne) {
+                return false;
+            }
+            ggml_tensor * bank = gr.banks[it->second.ip];
+            ggml_tensor * v = ggml_view_3d(ctx0, bank, bank->ne[0], bank->ne[1], ne, bank->nb[1], bank->nb[2], rb*bank->nb[2]);
+            // the ring holds the experts in expert order: the matmul reads them with the selected experts and the scales
+            // of the host experts
+            ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, w->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
+            if (!ggml_backend_supports_op(backend, ggml_mul_mat_id_ext(ctx0, v, b, selected_experts, g.get_weight_scale(w), g.get_input_scale(w)))) {
+                return false;
+            }
+            ggml_tensor * vw = ggml_moe_host_stream_wait(ctx0, v, &stream_desc, il, buf);
+            if (!ggml_backend_supports_op(backend, vw)) {
+                return false;
+            }
+            views.emplace_back(w, vw);
+        }
+        if (views.empty()) {
+            return false;
+        }
+        for (const auto & [w, vw] : views) {
+            ggml_backend_sched_set_tensor_backend(g.sched, vw, backend);
+            g.cb(vw, "ffn_moe_stream_wait", il);
+            ggml_build_forward_expand(g.gf, vw);
+            stream_views[w] = vw;
+        }
+        return true;
+    }
+
+    // before a graph: lend the rings and queue the copies of the streamed layers of gf, in order; a graph without
+    // streamed layers gets the slots back
+    void stream_begin(ggml_cgraph * gf) {
+        if (!stream) {
+            return;
+        }
+        // the tickets of the last graph that it did not reach
+        stream->release_all();
+
+        stream_list.clear();
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            const int32_t * p = (const int32_t *) node->op_params;
+            if (node->op == GGML_OP_MOE_HOST && p[0] == 2 && (stream_list.empty() || stream_list.back().first != p[1])) {
+                stream_list.emplace_back(p[1], p[2]);
+            }
+        }
+        std::fill(stream_ticket.begin(), stream_ticket.end(), 0);
+
+        if (stream_list.empty()) {
+            bool lent = false;
+            for (const group & g : groups) {
+                lent = lent || g.lru.n_lent > 0;
+            }
+            if (lent) {
+                stream->drain();
+                for (group & g : groups) {
+                    if (g.lru.n_lent > 0) {
+                        g.lru.give_back();
+                    }
+                }
+            }
+            return;
+        }
+
+        bool fence = false;
+        for (const auto & [il, buf] : stream_list) {
+            group & g = groups[layers[il].ig];
+            if (g.lru.n_lent == 0) {
+                g.lru.lend(stream_ring0(g), g.n_slots);
+                n_stream_lends++;
+                fence = true;
+            }
+        }
+        if (fence) {
+            // the lent slots may still be read by the graphs queued before
+            ggml_backend_event_record(stream->ev_fence, stream->compute);
+        }
+
+        // a slot still uploading in the hosted MoE's admitter is read from the host experts instead
+        const uint64_t done = admit ? admit->n_done.load(std::memory_order_acquire) : 0;
+        std::vector<moe_cache_streamer::job> jobs;
+        jobs.reserve(stream_list.size());
+        for (const auto & [il, buf] : stream_list) {
+            const layer & l = layers[il];
+            const group & g = groups[l.ig];
+            moe_cache_streamer::job j;
+            j.ticket = ++stream->n_tickets;
+            j.buf    = buf;
+            j.after  = stream_last[buf];
+            j.fence  = fence;
+            stream_last[buf]  = j.ticket;
+            stream_ticket[il] = j.ticket;
+            stream_buf[il]    = buf;
+
+            const int32_t ne = stream_n_expert(g);
+            const int32_t rb = stream_ring0(g) + buf*ne;
+            const int32_t * slots = g.lru.slot_map[il];
+            const auto cached = [&](int32_t e) -> int32_t {
+                const int32_t s = slots[e];
+                return s < g.n_slots && (!admit || g.slot_batch[s] <= done) ? s : -1;
+            };
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                ggml_tensor * bank = g.banks[ip];
+                const size_t es = llama_moe_cache_expert_bytes(w);
+                for (int32_t e = 0; e < ne; ) {
+                    const int32_t s = cached(e);
+                    int32_t n = 1;
+                    if (s < 0) {
+                        while (e + n < ne && cached(e + n) < 0) {
+                            n++;
+                        }
+                        j.uploads.push_back({ bank, (size_t) (rb + e)*es, (const uint8_t *) w->data + e*w->nb[2], es, (size_t) n, w->nb[2] });
+                    } else {
+                        while (e + n < ne && cached(e + n) == s + n) {
+                            n++;
+                        }
+                        j.moves.push_back({ bank, s, rb + e, n });
+                    }
+                    e += n;
+                }
+            }
+            jobs.push_back(std::move(j));
+        }
+        stream->n_graphs++;
+        stream->submit(std::move(jobs));
+    }
+
+    ggml_tensor * get_stream_weight(const ggml_tensor * w) const {
+        const auto it = stream_views.find(w);
+        return it != stream_views.end() ? it->second : nullptr;
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
@@ -2033,7 +2634,7 @@ struct llama_moe_cache::impl {
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots - g.lru.n_lent ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -2100,8 +2701,8 @@ struct llama_moe_cache::impl {
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-        const char * profile, const char * profile_save, bool host_op) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, profile, profile_save, host_op)) {
+        const char * profile, const char * profile_save, bool host_op, bool stream) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, profile, profile_save, host_op, stream)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -2114,6 +2715,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
 
+    // the ring views are those of this layer only
+    pimpl->stream_views.clear();
+
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
     bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
@@ -2123,6 +2727,15 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
+        // prefill streaming: the matmuls read the layer's experts from a ring of cache slots, in expert order, filled
+        // on a second stream; otherwise the scheduler copies the host experts for the matmuls
+        if (pimpl->build_stream(g, layer, selected_experts)) {
+            llama_moe_cache_lookup res;
+            res.il     = il;
+            res.slots  = selected_experts;
+            res.stream = true;
+            return res;
+        }
         return {};
     }
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
@@ -2209,6 +2822,13 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     GGML_ASSERT(lookup.slots != nullptr);
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
+    if (lookup.stream) {
+        // prefill streaming: the down matmul is the layer's last read of its ring entry
+        experts = ggml_moe_host_stream_done(g.ctx0, experts, &pimpl->stream_desc, lookup.il);
+        ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(lookup.il));
+        g.cb(experts, "ffn_moe_down_streamed", lookup.il);
+        return experts;
+    }
     if (lookup.pub != nullptr) {
         // hosted MoE: the rows of the misses come from the host thread
         if (!ggml_is_contiguous(experts)) {
@@ -2240,6 +2860,14 @@ void llama_moe_cache::hosted_begin(ggml_cgraph * gf) {
 
 void llama_moe_cache::hosted_end() {
     pimpl->hosted_end();
+}
+
+void llama_moe_cache::stream_begin(ggml_cgraph * gf) {
+    pimpl->stream_begin(gf);
+}
+
+ggml_tensor * llama_moe_cache::get_stream_weight(const ggml_tensor * w) const {
+    return pimpl->get_stream_weight(w);
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {

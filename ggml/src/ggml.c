@@ -6900,7 +6900,7 @@ struct ggml_tensor * ggml_moe_host_publish(
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 2);
 
-    const struct ggml_moe_host_params p = { GGML_MOE_HOST_PUBLISH, il, mh };
+    const struct ggml_moe_host_params p = { GGML_MOE_HOST_PUBLISH, il, 0, 0, mh };
     ggml_set_op_params(result, &p, sizeof(p));
 
     result->op     = GGML_OP_MOE_HOST;
@@ -6924,7 +6924,7 @@ struct ggml_tensor * ggml_moe_host_gather(
 
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, hits->ne);
 
-    const struct ggml_moe_host_params p = { GGML_MOE_HOST_GATHER, il, mh };
+    const struct ggml_moe_host_params p = { GGML_MOE_HOST_GATHER, il, 0, 0, mh };
     ggml_set_op_params(result, &p, sizeof(p));
 
     result->op     = GGML_OP_MOE_HOST;
@@ -6932,6 +6932,44 @@ struct ggml_tensor * ggml_moe_host_gather(
     result->src[1] = hits;
 
     return result;
+}
+
+// ggml_moe_host_stream_wait, ggml_moe_host_stream_done (see ggml.h): in-place views, the op only orders the device
+static struct ggml_tensor * ggml_moe_host_stream_impl(
+        struct ggml_context        * ctx,
+        struct ggml_tensor         * a,
+        const struct ggml_moe_host * mh,
+        int                          mode,
+        int                          il,
+        int                          aux) {
+    GGML_ASSERT(mh != NULL && mh->stream != NULL && il >= 0);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, a);
+
+    const struct ggml_moe_host_params p = { mode, il, aux, 0, mh };
+    ggml_set_op_params(result, &p, sizeof(p));
+
+    result->op     = GGML_OP_MOE_HOST;
+    result->src[0] = a;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_host_stream_wait(
+        struct ggml_context        * ctx,
+        struct ggml_tensor         * w,
+        const struct ggml_moe_host * mh,
+        int                          il,
+        int                          buf) {
+    return ggml_moe_host_stream_impl(ctx, w, mh, GGML_MOE_HOST_STREAM_WAIT_OP, il, buf);
+}
+
+struct ggml_tensor * ggml_moe_host_stream_done(
+        struct ggml_context        * ctx,
+        struct ggml_tensor         * a,
+        const struct ggml_moe_host * mh,
+        int                          il) {
+    return ggml_moe_host_stream_impl(ctx, a, mh, GGML_MOE_HOST_STREAM_DONE_OP, il, 0);
 }
 
 struct ggml_tensor * ggml_gated_delta_net_ext(

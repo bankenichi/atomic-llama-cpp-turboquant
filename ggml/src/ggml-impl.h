@@ -214,13 +214,18 @@ static float ggml_get_op_params_f32(const struct ggml_tensor * tensor, uint32_t 
 
 // GGML_OP_MOE_HOST (see ggml_moe_host_publish)
 enum ggml_moe_host_mode {
-    GGML_MOE_HOST_PUBLISH = 0,
-    GGML_MOE_HOST_GATHER  = 1,
+    GGML_MOE_HOST_PUBLISH     = 0,
+    GGML_MOE_HOST_GATHER      = 1,
+    GGML_MOE_HOST_STREAM_WAIT_OP = 2, // ggml_moe_host_stream_wait
+    GGML_MOE_HOST_STREAM_DONE_OP = 3, // ggml_moe_host_stream_done
 };
 
+// op params as int32: [0] mode, [1] layer, [2] aux (the buffer tag of a stream wait, else 0)
 struct ggml_moe_host_params {
     int32_t mode; // enum ggml_moe_host_mode
     int32_t il;
+    int32_t aux;
+    int32_t pad;
     const struct ggml_moe_host * mh;
 };
 

@@ -2638,6 +2638,18 @@ extern "C" {
         int64_t    n_embd;
         int64_t    n_used;   // most experts per token
         int64_t    n_tokens; // most tokens per publish
+
+        // prefill streaming (ggml_moe_host_stream_wait, ggml_moe_host_stream_done): the caller's hook, run on the host
+        // by the backend when the op runs, in graph order; phase is an enum ggml_moe_host_stream_phase, the result a
+        // ggml_backend_event_t of the op's device or NULL. These modes use no other field.
+        void * (*stream)(void * user, int phase, int il);
+        void *   stream_user;
+    };
+
+    enum ggml_moe_host_stream_phase {
+        GGML_MOE_HOST_STREAM_WAIT     = 0, // the event the device waits for before the layer's expert matmuls (may block)
+        GGML_MOE_HOST_STREAM_RECORD   = 1, // the event the device records after the layer's last expert matmul
+        GGML_MOE_HOST_STREAM_RECORDED = 2, // the event of GGML_MOE_HOST_STREAM_RECORD is recorded (result unused)
     };
 
     // x: F32 [n_embd, n_tokens], ids: I32 [n_used, n_tokens], res: I32 [n_expert], the slot of each expert of the
@@ -2658,6 +2670,24 @@ extern "C" {
             struct ggml_context        * ctx,
             struct ggml_tensor         * pub,
             struct ggml_tensor         * hits,
+            const struct ggml_moe_host * mh,
+            int                          il);
+
+    // prefill streaming: the experts of layer il are copied to device memory on another stream while the graph runs.
+    // stream_wait: w is a view of the device experts that an expert matmul reads; the result, a view of w, makes the
+    // matmul wait for their copies. buf is the caller's tag for the device memory w is in (op param 2).
+    // stream_done: after the layer's last expert matmul, a: its result; the result, a view of a, tells the caller that
+    // the device has read the experts. Both run the hook mh->stream on the host (no CUDA graph capture).
+    GGML_API struct ggml_tensor * ggml_moe_host_stream_wait(
+            struct ggml_context        * ctx,
+            struct ggml_tensor         * w,
+            const struct ggml_moe_host * mh,
+            int                          il,
+            int                          buf);
+
+    GGML_API struct ggml_tensor * ggml_moe_host_stream_done(
+            struct ggml_context        * ctx,
+            struct ggml_tensor         * a,
             const struct ggml_moe_host * mh,
             int                          il);
 

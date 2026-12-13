@@ -1,12 +1,14 @@
 // test-moe-host: the GGML_OP_MOE_HOST protocol (ggml_moe_host_publish, ggml_moe_host_gather) on a GPU backend, with a
-// host thread in the role of the hosted MoE's server (src/llama-moe-host.cpp). Exits 0 without a device that supports
-// the op, as on machines without a GPU. Written by an AI agent (Claude Opus 5.5) for the fork's owner.
+// host thread in the role of the hosted MoE's server (src/llama-moe-host.cpp), and the prefill streaming modes
+// (ggml_moe_host_stream_wait, ggml_moe_host_stream_done). Exits 0 without a device that supports the op, as on
+// machines without a GPU. Written by an AI agent (Claude Opus 5.5) for the fork's owner.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -226,6 +228,111 @@ void verify(fixture & f, const std::vector<int32_t> & sel) {
     check(bad == 0, "the slots, miss flags and gathered rows");
 }
 
+// prefill streaming (ggml_moe_host_stream_wait, ggml_moe_host_stream_done): a second backend of the device fills a
+// weight that a matmul reads behind the wait; the hook sees wait, record and recorded, in order, at every compute
+struct stream_state {
+    ggml_backend_event_t copied = nullptr;
+    ggml_backend_event_t used   = nullptr;
+    std::vector<std::pair<int, int>> calls;
+};
+
+void * stream_hook(void * user, int phase, int layer) {
+    auto * s = static_cast<stream_state *>(user);
+    s->calls.emplace_back(phase, layer);
+    if (phase == GGML_MOE_HOST_STREAM_WAIT) {
+        return s->copied;
+    }
+    if (phase == GGML_MOE_HOST_STREAM_RECORD) {
+        return s->used;
+    }
+    return nullptr;
+}
+
+void test_stream(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.events) {
+        printf("SKIP: prefill streaming needs device events\n");
+        return;
+    }
+    ggml_backend_ptr copy(ggml_backend_dev_init(dev, nullptr));
+    stream_state s;
+    s.copied = ggml_backend_event_new(dev);
+    s.used   = ggml_backend_event_new(dev);
+    check(copy && s.copied && s.used, "a second backend and events");
+    if (!copy || !s.copied || !s.used) {
+        return;
+    }
+
+    ggml_moe_host mh = {};
+    mh.stream      = stream_hook;
+    mh.stream_user = &s;
+
+    constexpr int K = 64;
+    constexpr int N = 32;
+    constexpr int M = 8;
+    ggml_init_params params = { 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_tensor * w   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, K, N);
+    ggml_tensor * x   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, K, M);
+    ggml_tensor * ww  = ggml_moe_host_stream_wait(ctx.get(), w, &mh, il, 1);
+    ggml_tensor * y   = ggml_mul_mat(ctx.get(), ww, x);
+    ggml_tensor * out = ggml_moe_host_stream_done(ctx.get(), y, &mh, il);
+    check(ggml_backend_supports_op(backend, ww) && ggml_backend_supports_op(backend, out), "the device supports the stream ops");
+    check(ww->view_src == w && out->view_src == y, "the stream ops are views");
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    check(buf != nullptr, "the stream tensors are allocated");
+    if (!buf) {
+        ggml_backend_event_free(s.copied);
+        ggml_backend_event_free(s.used);
+        return;
+    }
+
+    std::vector<float> xv(K*M);
+    for (int i = 0; i < K*M; ++i) {
+        xv[i] = 0.01f*(i % 97);
+    }
+    ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<float> wv(K*N);
+        for (int i = 0; i < K*N; ++i) {
+            wv[i] = 0.001f*((i*7 + pass*13) % 101) - 0.05f;
+        }
+        // the weight arrives on the second backend's stream, then its event is recorded
+        ggml_backend_tensor_set_async(copy.get(), w, wv.data(), 0, ggml_nbytes(w));
+        ggml_backend_event_record(s.copied, copy.get());
+        check(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "the stream graph computed");
+        ggml_backend_event_synchronize(s.used);
+
+        std::vector<float> yv(N*M);
+        ggml_backend_tensor_get(out, yv.data(), 0, ggml_nbytes(out));
+        double err = 0.0;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    ref += (double) wv[n*K + k]*xv[m*K + k];
+                }
+                err = std::max(err, std::fabs(ref - yv[m*N + n]));
+            }
+        }
+        check(err < 1e-3, "the matmul read the streamed weight");
+    }
+    const std::vector<std::pair<int, int>> want = {
+        { GGML_MOE_HOST_STREAM_WAIT, il }, { GGML_MOE_HOST_STREAM_RECORD, il }, { GGML_MOE_HOST_STREAM_RECORDED, il },
+        { GGML_MOE_HOST_STREAM_WAIT, il }, { GGML_MOE_HOST_STREAM_RECORD, il }, { GGML_MOE_HOST_STREAM_RECORDED, il },
+    };
+    check(s.calls == want, "the stream hook phases, in order, at every compute");
+
+    buf.reset();
+    ggml_backend_event_free(s.copied);
+    ggml_backend_event_free(s.used);
+}
+
 } // namespace
 
 int main() {
@@ -296,6 +403,9 @@ int main() {
     std::vector<uint32_t> count(2*n_layer);
     ggml_backend_tensor_get(f.count, count.data(), 0, ggml_nbytes(f.count));
     check(count[il] == 4 && count[0] == 0, "the publish counts");
+
+    // 5. prefill streaming
+    test_stream(f.backend);
 
     f.buf.reset();
     f.buf_host.reset();

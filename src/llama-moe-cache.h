@@ -27,6 +27,7 @@ struct llama_moe_cache_lookup {
     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
     ggml_tensor * pub     = nullptr; // hosted MoE: the publish of the layer (ggml_moe_host_publish), its misses computed by the host thread
+    bool          stream  = false;   // prefill streaming: slots are the selected experts, the matmuls read the ring (get_stream_weight)
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -52,16 +53,28 @@ public:
     // host_op: graphs of up to llama_moe_host::max_tokens tokens compute the misses on a host thread with Basalt's CPU
     //          expert pool while the device computes the hits, in one split (llama-moe-host.h); the experts missed by a
     //          graph are admitted to the cache before the next one
+    // stream: prefill streaming; for the ubatches the slot maps do not take (more than 32 tokens), each group lends two
+    //         layers' worth of its slots as a ring, a second stream copies each layer's experts there ahead of its
+    //         matmuls (the cached ones from their slots, the others from the host experts), and the slots come back at
+    //         the next smaller ubatch (Basalt's prefill streaming)
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            const char * profile = nullptr, const char * profile_save = nullptr, bool host_op = false);
+            const char * profile = nullptr, const char * profile_save = nullptr, bool host_op = false, bool stream = false);
     ~llama_moe_cache();
 
     // before a graph is computed: with hosted layers, admit the experts missed by the last hosted graph, upload the
     // residency and start serving the layers of gf; nothing for a graph without hosted layers
     void hosted_begin(ggml_cgraph * gf);
 
-    // stops the hosted MoE (its server thread and mailbox); the context calls it before it frees its backends
+    // before a graph is computed, ahead of hosted_begin: with streamed layers, lend the rings and queue the copies of
+    // their experts; without, give the lent slots back
+    void stream_begin(ggml_cgraph * gf);
+
+    // stops the hosted MoE (its server thread and mailbox) and the prefill streaming; the context calls it before it
+    // frees its backends
     void hosted_end();
+
+    // prefill streaming: the ring view that the matmul of w reads, for the layer being built, nullptr if not streamed
+    ggml_tensor * get_stream_weight(const ggml_tensor * w) const;
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;

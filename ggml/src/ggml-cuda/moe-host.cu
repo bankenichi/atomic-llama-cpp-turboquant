@@ -12,6 +12,8 @@
 
 #include "moe-host.cuh"
 
+#include "ggml-backend-impl.h"
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #define GGML_CUDA_MOE_HOST 1
 #include "basalt/doorbell.cuh"
@@ -93,6 +95,14 @@ static __global__ void moe_host_gather_kernel(const int32_t * __restrict__ pub, 
     }
 }
 
+// prefill streaming: a stream query submits the work queued on the stream (WDDM batches submissions); not ready is
+// not an error, so it must not linger as the last error
+static void moe_host_submit(cudaStream_t stream) {
+    if (cudaStreamQuery(stream) == cudaErrorNotReady) {
+        (void) cudaGetLastError();
+    }
+}
+
 #endif // GGML_CUDA_MOE_HOST
 
 bool ggml_cuda_moe_host_supported(int cc, const ggml_tensor * op) {
@@ -104,6 +114,9 @@ bool ggml_cuda_moe_host_supported(int cc, const ggml_tensor * op) {
     const ggml_moe_host_params p = ggml_get_moe_host_params(op);
     if (p.mh == nullptr) {
         return false;
+    }
+    if (p.mode == GGML_MOE_HOST_STREAM_WAIT_OP || p.mode == GGML_MOE_HOST_STREAM_DONE_OP) {
+        return p.mh->stream != nullptr;
     }
     if (p.mode == GGML_MOE_HOST_PUBLISH) {
         return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_I32;
@@ -122,6 +135,26 @@ void ggml_cuda_op_moe_host(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_moe_host * mh = p.mh;
     const int il = p.il;
     cudaStream_t stream = ctx.stream();
+
+    // prefill streaming: the result is a view of src[0], the op only orders the stream with the caller's copy stream
+    if (p.mode == GGML_MOE_HOST_STREAM_WAIT_OP) {
+        // submit the work queued so far before the hook may block on the copies (WDDM batches submissions)
+        moe_host_submit(stream);
+        auto * ev = (ggml_backend_event_t) mh->stream(mh->stream_user, GGML_MOE_HOST_STREAM_WAIT, il);
+        if (ev != nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, (cudaEvent_t) ev->context, 0));
+        }
+        return;
+    }
+    if (p.mode == GGML_MOE_HOST_STREAM_DONE_OP) {
+        auto * ev = (ggml_backend_event_t) mh->stream(mh->stream_user, GGML_MOE_HOST_STREAM_RECORD, il);
+        if (ev != nullptr) {
+            CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, stream));
+            moe_host_submit(stream);
+            mh->stream(mh->stream_user, GGML_MOE_HOST_STREAM_RECORDED, il);
+        }
+        return;
+    }
 
     if (p.mode == GGML_MOE_HOST_PUBLISH) {
         const ggml_tensor * x   = dst->src[0];
