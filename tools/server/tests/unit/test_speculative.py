@@ -406,10 +406,15 @@ def test_draft_auto_gate_trace(gate: bool):
         server.stop()
     finally:
         del os.environ["LLAMA_SPEC_AUTO_TRACE"]
+    import re
     with open(trace, encoding="utf-8") as f:
         windows = [json.loads(line) for line in f if line.strip()]
+    with open(server.log_path, encoding="utf-8", errors="replace") as f:
+        log_text = f.read()
     os.remove(trace)
     os.remove(server.log_path)
+    # the gate's windows per request (the controller's description: "gate G of N windows with confidences")
+    n_gated = sum(int(g) for g in re.findall(r" gate (\d+) of \d+ windows with confidences", log_text))
     assert len(windows) > 50, len(windows)
     drafted = [w for w in windows if w["drafted"] > 0]
     assert drafted, "no window drafted"
@@ -422,6 +427,16 @@ def test_draft_auto_gate_trace(gate: bool):
         assert w["excl"] in (-1, 0, 1) and w["shadow"] in (-1, 0, 1), w
         if not gate:
             assert w["excl"] == -1, w  # nothing is left out without the gate
+    if not gate:
+        assert n_gated == 0, n_gated
+    elif n_gated == 0:
+        # the gate needs a skilful confidence and measured costs (two verify widths, three switch-penalty episodes):
+        # on this model and this many tokens it may not get there; say so rather than pass on nothing
+        pytest.xfail("the confidence gate did not engage in %d windows" % len(windows))
+    else:
+        # it engaged: some draft was cut below its request (a token left out, or the draft stopped short)
+        cut = [w for w in windows if w["excl"] != -1 or w["drafted"] < w["n_req"]]
+        assert cut, "the gate engaged in %d windows but cut nothing" % n_gated
 
 
 def test_draft_auto_continued_prompt():

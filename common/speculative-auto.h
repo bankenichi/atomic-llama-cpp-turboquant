@@ -118,6 +118,9 @@ struct common_spec_gate {
     int32_t n_keep  = 0;           // tokens kept
     int32_t excl_id = -1;          // the first token left out (-1: none was computed)
     double  q       = 1.0;         // Q of the kept tokens
+    int32_t calls   = 0;           // step() and cut() calls since begin(): a draft made without them is not the gate's
+    bool    foreign = false;       // the draft came from a drafter that did not report to the gate (an n-gram one
+                                   // after a gated drafter that kept nothing): its confidences do not pair with it
 
     void    begin();               // a new draft: clears what the last one recorded
     // autoregressive drafters: the next token (confidence c, token id) was drafted. 0: leave it out and stop drafting;
@@ -202,6 +205,7 @@ struct common_spec_auto {
     int64_t n_gate_left() const { return gate_left; }
     double  calibration(int32_t bin) const;          // the calibrated acceptance of a confidence bin
     double  gate_skill() const;                      // how much better the calibration predicts outcomes than their mean
+    int64_t n_cal_samples() const { return cal_samples; } // tokens whose outcome calibrated the confidence
     bool    gate_ready() const;                      // the gate may cut: a skilful confidence, the costs measured
 
     // one line: width, estimates, exploration
@@ -415,9 +419,9 @@ private:
     void    calibrate() const;            // cal_acc from cal (pooled adjacent violators over the bins)
     void    cal_add(float c, bool ok);    // a token of confidence c whose outcome is known: the calibration and its skill
     ema     acc_mean, err_cal, err_mean;  // the outcomes' mean; the squared errors of the calibration and of the mean
+    int64_t cal_samples = 0;              // cal_add calls
     // the gate's thresholds for a draft of cap tokens at rate R (tokens per ms)
     void    set_gate(common_spec_gate & g, int32_t cap, double R) const;
-    int32_t prev_verified = -1;           // the previous window's verify width (prev_key; -1 at a request's start)
     bool    gated_now = false;            // the window planned last was gated
     ema     run_tok, run_ms;              // tokens and ms of the timed windows (the gate's long-run rate)
 

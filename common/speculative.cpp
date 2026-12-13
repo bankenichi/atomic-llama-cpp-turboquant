@@ -56,7 +56,8 @@ static float common_spec_conf_of(const llama_token_data_array * cur_p, llama_tok
             return cur_p->data[i].p;
         }
     }
-    return cur_p->size > 0 ? cur_p->data[0].p : 0.0f;
+    // not among the first few (a sampled unlikely token): at most the last listed one's (the candidates are sorted)
+    return n > 0 ? cur_p->data[n - 1].p : 0.0f;
 }
 
 // a block drafter's draft through the gate: the best prefix of its tokens within the window's cap
@@ -3615,8 +3616,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (!dp.drafting || d.catchup_failed) {
             return false;
         }
-        // --spec-draft-auto's confidence gate stops token by token: the loop
-        if (dp.gate && dp.gate->on) {
+        // --spec-draft-auto's confidence gate stops token by token and learns from the confidences: the loop, also
+        // while the gate only records (else it would never get the samples to start)
+        if (dp.gate) {
             return false;
         }
 
@@ -6078,7 +6080,18 @@ void common_speculative_draft(common_speculative * spec) {
 
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+            // the gate's calls before this drafter: a draft it makes without calling the gate is not the gate's
+            std::vector<int32_t> gate_calls(dparams.size(), 0);
+            for (size_t s = 0; s < dparams.size(); ++s) {
+                gate_calls[s] = dparams[s].gate ? dparams[s].gate->calls : 0;
+            }
             impl->draft(dparams);
+            for (size_t s = 0; s < dparams.size(); ++s) {
+                auto & dp = dparams[s];
+                if (dp.gate && dp.drafting && dp.result && !dp.result->empty() && dp.gate->calls == gate_calls[s]) {
+                    dp.gate->foreign = true;
+                }
+            }
             impl->n_call_draft++;
         }
 

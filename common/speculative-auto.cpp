@@ -445,9 +445,12 @@ void common_spec_gate::begin() {
     n_keep  = 0;
     excl_id = -1;
     q       = 1.0;
+    calls   = 0;
+    foreign = false;
 }
 
 int32_t common_spec_gate::step(float c, int32_t id) {
+    calls++;
     const int32_t k = n_keep + 1;
     if (k > CAP) {
         n_keep++;
@@ -471,6 +474,7 @@ int32_t common_spec_gate::step(float c, int32_t id) {
 }
 
 int32_t common_spec_gate::cut(const float * c, const int32_t * ids, int32_t n) {
+    calls++;
     n = std::max<int32_t>(0, n);
     const int32_t m = std::min<int32_t>(n, CAP);
     n_conf = 0;
@@ -569,6 +573,7 @@ void common_spec_auto::cal_add(float c, bool ok) {
     err_mean.add((pm - x) * (pm - x), a);
     acc_mean.add(x, a);
     cal[b].add(x, a);
+    cal_samples++;
     cal_ok = false;
 }
 
@@ -884,8 +889,15 @@ common_spec_auto_plan common_spec_auto::plan(int32_t limit, bool shadow_ok, comm
     if (gate) {
         gate->begin();
         gate->on = false;
-        const bool ready = params.gate && res.n_req > 0 && n_cur > 0 && gate_ready();
-        if (ready && !probing && !bursting) {
+        // not while a probe or a burst runs (each measures one width: its windows must keep it), and only where a
+        // token past the drafted ones has a meaningful outcome (greedy or sample-and-match verification: the
+        // calibration's left-out samples are that outcome; under rejection sampling a token's acceptance is not
+        // whether it equals the target's next token)
+        // (the replay, tuning and held-out seeds: the gate on in probes moved the totals by -0.2 to -0.3 points and Gemma
+        // prose by +0.2 to +0.6; in bursts by nothing)
+        const bool ready = params.gate && shadow_ok && res.n_req > 0 && n_cur > 0 && !probing && !bursting &&
+                           gate_ready();
+        if (ready) {
             // the gate cuts the drafts that do not pay, so its cap is one past the width: the position past it, which a
             // shadow draft would sample now and then, is verified whenever its token pays (a cap at the longest width
             // drafted too far on the replay's prose and code, where a noisy confidence keeps tokens it should not)
@@ -1274,7 +1286,6 @@ void common_spec_auto::on_request() {
     ep_on      = false;
     probs_ok   = false;
     probs_med_ok = false;
-    prev_verified = -1;
     reset_shift();
     // the request starts at the best width measured so far, on the last text's longer estimates (the request's first
     // window rebuilds the graph anyway); a cold slot keeps its conservative start. Then the estimates are weighed down:
@@ -1314,6 +1325,9 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
         d[k].add(w.n_drafted >= k ? 1.0 : 0.0, windows);
     }
     double x1 = -1.0; // the first position's sample, if it got one
+    // a position the gate cut counts as not accepted: the estimates are those of the gated policy, which is what the
+    // width is chosen for (crediting only the drafted positions, plus the left-out token's outcome, was replayed: -1.1
+    // points within requests on Qwen3.6, -0.5 held out, Gemma within +-0.3)
     for (int32_t k = 1; k <= plan_verify && k < (int32_t) r.size(); ++k) {
         const double x = w.n_accepted >= k ? 1.0 : 0.0;
         r[k].add(x, windows);
@@ -1377,7 +1391,6 @@ void common_spec_auto::observe(const common_spec_auto_window & w) {
         gate_left += std::max(0, w.n_req - w.n_drafted);
     }
     gated_now     = false;
-    prev_verified = w.n_verified + 1;
 
     // the text changed within the request (see SHIFT_H): the request's estimates restart from the recent samples, so
     // the width follows within a few windows (down to 0 or back from it)

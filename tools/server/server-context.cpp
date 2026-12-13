@@ -328,6 +328,8 @@ struct server_slot {
         common_spec_auto_window w;                 // the window, filled as it runs
         llama_token shadow  = LLAMA_TOKEN_NULL;    // the draft token past the verified ones
         llama_token excl    = LLAMA_TOKEN_NULL;    // the first token the confidence gate left out
+        bool        shadow_ok = false;             // the verification makes a token's outcome its equality with the
+                                                   // target's next token (greedy, sample-and-match)
         int64_t     t0      = 0;                   // the window's start
         int         task_id = -1;                  // the request it belongs to
         double      t_catch_up = 0.0;              // ms the draft context took to catch up before this window's draft
@@ -448,6 +450,12 @@ struct server_slot {
         return f;
     }
 
+    // this server's lines in a trace file other servers may also append to: its start time, microseconds
+    static int64_t spec_auto_trace_run() {
+        static const int64_t run = ggml_time_us();
+        return run;
+    }
+
     void spec_auto_trace(const spec_auto_state & a) const {
         FILE * f = spec_auto_trace_file();
         if (!f) {
@@ -457,9 +465,10 @@ struct server_slot {
         for (int32_t k = 0; k < a.w.n_conf; ++k) {
             c += string_format(k ? ",%.4f" : "%.4f", (double) a.w.conf[k]);
         }
-        fprintf(f, "{\"slot\": %d, \"task\": %d, \"width\": %d, \"n_verify\": %d, \"n_req\": %d, \"drafted\": %d, "
+        fprintf(f, "{\"run\": %lld, \"slot\": %d, \"task\": %d, \"width\": %d, \"n_verify\": %d, \"n_req\": %d, \"drafted\": %d, "
                 "\"verified\": %d, \"accepted\": %d, \"shadow\": %d, \"excl\": %d, \"conf\": [%s], \"t_draft\": %.3f, "
-                "\"t_window\": %.3f, \"cost_ok\": %d}\n", id, a.task_id, spec_auto->width(), a.w.n_verify, a.w.n_req,
+                "\"t_window\": %.3f, \"cost_ok\": %d}\n", (long long) spec_auto_trace_run(), id, a.task_id,
+                spec_auto->width(), a.w.n_verify, a.w.n_req,
                 a.w.n_drafted, a.w.n_verified, a.w.n_accepted, a.w.shadow, a.w.excl, c.c_str(), a.w.t_draft_ms,
                 a.w.t_window_ms, a.w.cost_ok ? 1 : 0);
         fflush(f);
@@ -470,6 +479,7 @@ struct server_slot {
         auto & a = spec_auto_win;
         a = {};
         const auto plan = spec_auto->plan(limit, shadow_ok, &spec_gate);
+        a.shadow_ok = shadow_ok;
         a.w.n_verify = plan.n_verify;
         a.w.n_req    = plan.n_req;
         a.t0         = now;
@@ -4516,12 +4526,12 @@ private:
                 // a drafter without a confidence (an n-gram one, alone or after a gated drafter that kept nothing)
                 // does not pair with them
                 const auto & g = slot.spec_gate;
-                const bool own = (int32_t) draft.size() == g.n_keep;
+                const bool own = !g.foreign && (int32_t) draft.size() == g.n_keep;
                 a.w.n_conf = own ? std::min<int32_t>(g.n_conf, common_spec_gate::CAP) : 0;
                 for (int32_t k = 0; k < a.w.n_conf; ++k) {
                     a.w.conf[k] = g.conf[k];
                 }
-                a.excl = own && g.excl_id >= 0 ? (llama_token) g.excl_id : LLAMA_TOKEN_NULL;
+                a.excl = own && a.shadow_ok && g.excl_id >= 0 ? (llama_token) g.excl_id : LLAMA_TOKEN_NULL;
                 if ((int32_t) draft.size() > a.w.n_verify) {
                     a.shadow = draft[a.w.n_verify];
                     draft.resize(a.w.n_verify);
