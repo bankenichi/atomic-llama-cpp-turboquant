@@ -16424,9 +16424,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // and at prompt widths: CUDA runs Basalt's FP8 prompt GEMM where its targets are built (more than 16 columns, K a
-    // multiple of 64, the rows a multiple of 128, no scale or one per tensor; the activations rounded to E4M3 per row),
-    // ggml-cuda's own path for a scale per row. The 17-column cases above take it too
+    // and at prompt widths: with GGML_CUDA_BASALT_ON=fp8prompt CUDA runs Basalt's FP8 prompt GEMM where its targets are
+    // built (more than 16 columns, K a multiple of 64, the rows a multiple of 128; the activations rounded to E4M3 per
+    // row, a scale per row applied after the product), ggml-cuda's own path otherwise. The 17-column cases above too
     for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{8192, 256}, {256, 8192}, {2048, 2048}}) {
         for (int64_t n : {64, 512}) {
             for (int scale_gran : {0, 1, 2}) {

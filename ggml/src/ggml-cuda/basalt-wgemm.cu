@@ -165,7 +165,9 @@ bool ggml_cuda_basalt_fp8_prompt_supported(const ggml_tensor * op, int cc) {
     if (op->op != GGML_OP_MUL_MAT || a->type != GGML_TYPE_F8_E4M3 || b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return false;
     }
-    if (!ggml_cuda_basalt_on(cc, "fp8prompt")) {
+    // opt-in: with the pack's row scales this measured a mean KLD of 0.019 against ggml-cuda's FP8 product (E4M3
+    // activations under one scale for the tensor) on the Swift pack's prompt, at the same prefill speed
+    if (!ggml_cuda_basalt_opt_in(cc, "fp8prompt")) {
         return false;
     }
     // whole 128-row tiles, 16-byte weight rows (K a multiple of 64), the matrix 2D and row-major
