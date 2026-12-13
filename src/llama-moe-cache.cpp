@@ -2,6 +2,8 @@
 #include "llama-moe-host.h"
 #include "llama-moe-profile.h"
 
+#include "basalt/platform/memory.hpp"
+
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -1018,6 +1020,7 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_admitter::job> admit_jobs;
     size_t n_res_held = 0;      // residency entries of filled slots held back while their batch uploads (stats)
     size_t n_hosted_graphs = 0; // graphs started with hosted layers (stats)
+    std::vector<std::pair<void *, size_t>> host_locked; // host expert ranges locked resident for the hosted MoE
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
             const char * profile_path, const char * profile_save_path, bool host_op) :
@@ -1476,6 +1479,63 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: hosted MoE: the admissions upload on the compute stream (%s)\n", __func__,
                 reader ? "direct I/O reads the experts" : "no events or second stream on the device");
         }
+        lock_host_experts(hl);
+    }
+
+    // the host experts of the hosted layers stay resident while the hosted MoE runs, as Basalt keeps its expert arena
+    // (platform::lock_resident): otherwise the first touch of each page by the CPU pool costs a fault in the middle of a
+    // token, and the OS may trim the pages again under memory pressure
+    void lock_host_experts(const std::vector<llama_moe_host_layer> & hl) {
+        std::vector<std::pair<uint8_t *, uint8_t *>> r;
+        for (size_t il = 0; il < hl.size(); ++il) {
+            if (!host->layer_ok((int32_t) il)) {
+                continue;
+            }
+            for (const ggml_tensor * t : { hl[il].gate, hl[il].up, hl[il].down }) {
+                if (t != nullptr && t->data != nullptr) {
+                    uint8_t * p = (uint8_t *) t->data;
+                    r.push_back({ p, p + ggml_nbytes(t) }); // a strided view spans its experts' blobs
+                }
+            }
+        }
+        std::sort(r.begin(), r.end());
+        std::vector<std::pair<uint8_t *, uint8_t *>> merged;
+        for (const auto & x : r) {
+            if (!merged.empty() && x.first <= merged.back().second) {
+                merged.back().second = std::max(merged.back().second, x.second);
+            } else {
+                merged.push_back(x);
+            }
+        }
+        size_t total = 0;
+        for (const auto & x : merged) {
+            total += (size_t) (x.second - x.first);
+        }
+        const size_t avail  = llama_moe_cache_mem_available();
+        const size_t margin = 4ull << 30; // left to the rest of the system
+        if (avail != 0 && total + margin > avail) {
+            LLAMA_LOG_WARN("%s: hosted MoE: the host experts are not locked resident: %.2f GiB of them, %.2f GiB of "
+                "memory available\n", __func__, total/1024.0/1024.0/1024.0, avail/1024.0/1024.0/1024.0);
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        size_t locked = 0;
+        std::string note;
+        for (const auto & x : merged) {
+            const size_t n = (size_t) (x.second - x.first);
+            const basalt::platform::LockResult lr = basalt::platform::lock_resident(x.first, n);
+            if (lr.locked_bytes > 0) {
+                host_locked.push_back({ x.first, lr.locked_bytes });
+                locked += lr.locked_bytes;
+            }
+            note = lr.note;
+            if (!lr.ok || lr.locked_bytes < n) {
+                break; // the rest stays pageable
+            }
+        }
+        LLAMA_LOG_INFO("%s: hosted MoE: %.2f of %.2f GiB of host experts locked resident in %.1f s (%zu ranges; last: %s)\n",
+            __func__, locked/1024.0/1024.0/1024.0, total/1024.0/1024.0/1024.0, (ggml_time_us() - t0)/1e6,
+            merged.size(), note.c_str());
     }
 
     // --moe-cache-profile (llama-moe-profile.h): a missing file starts cold (the first session of a learned profile),
@@ -1681,6 +1741,10 @@ struct llama_moe_cache::impl {
                 (unsigned long long) admit->n_drains, n_hosted_graphs ? (double) n_res_held/n_hosted_graphs : 0.0);
             admit.reset(); // finishes the batches before the banks go
         }
+        for (const auto & [p, n] : host_locked) {
+            basalt::platform::unlock_resident(p, n);
+        }
+        host_locked.clear();
     }
 
     ~impl() {
