@@ -1,7 +1,9 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
 // file src/core/model_file.cpp. Copyright (c) 2026 Jesús Gulfo. MIT License; see licenses/LICENSE-basalt.
 // Changes in this port: ModelFile::register_gguf_view and its helper meta_value are left out, with the include of
-// basalt/artifact/gguf_reader.hpp they need (see model_file.hpp).
+// basalt/artifact/gguf_reader.hpp they need (see model_file.hpp). parse_json and ModelFile::load_meta take how many
+// items of an array to keep (default kJsonArrayKeep, as in Basalt): the fork builds its tokenizer from the whole
+// arrays of meta.gguf_kv.
 // src/core/model_file.cpp - the .basalt reader, the byte ranges the loaders share, a small JSON parser and the
 // hc8 table.  Host only.  See the header.
 #include "basalt/core/model_file.hpp"
@@ -118,6 +120,7 @@ struct JsonParser {
     const char* p;
     const char* end;
     const char* begin;
+    size_t keep;           ///< array items kept (the rest are only counted)
     std::string err;
 
     bool fail(const char* what) {
@@ -261,7 +264,7 @@ struct JsonParser {
             for (;;) {
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                if (v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
+                if (v.items.size() < keep) v.items.push_back(std::move(child));
                 ++v.count;
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -280,8 +283,8 @@ struct JsonParser {
 
 }  // namespace
 
-bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
-    JsonParser ps{text, text + n, text, {}};
+bool parse_json(const char* text, size_t n, Json& out, std::string& err, size_t array_keep) {
+    JsonParser ps{text, text + n, text, array_keep, {}};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
     ps.ws();
@@ -363,11 +366,11 @@ bool ModelFile::read(const std::string& name, std::vector<uint8_t>& out, std::st
     return read_range_at(FileRange(path_, s->offset, s->bytes), 0, out.data(), s->bytes, err);
 }
 
-bool ModelFile::load_meta(std::string& err) {
+bool ModelFile::load_meta(std::string& err, size_t array_keep) {
     if (meta_loaded_) return true;
     std::vector<uint8_t> raw;
     if (!read("meta", raw, err)) return false;
-    if (!parse_json((const char*) raw.data(), raw.size(), meta_, err)) { err = path_ + ": meta: " + err; return false; }
+    if (!parse_json((const char*) raw.data(), raw.size(), meta_, err, array_keep)) { err = path_ + ": meta: " + err; return false; }
     if (!meta_.is_object()) { err = path_ + ": meta is not a JSON object"; return false; }
     meta_loaded_ = true;
     return true;

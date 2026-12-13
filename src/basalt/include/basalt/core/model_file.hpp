@@ -2,7 +2,8 @@
 // file include/basalt/core/model_file.hpp. Copyright (c) 2026 Jesús Gulfo. MIT License; see licenses/LICENSE-basalt.
 // Changes in this port: ModelFile::register_gguf_view is left out (it served the pack to Basalt's own GGUF reader;
 // the fork builds a gguf_context instead, in src/llama-basalt.cpp), and so is the paragraph of the header comment
-// that describes it.
+// that describes it. parse_json and ModelFile::load_meta take how many items of an array to keep (default
+// kJsonArrayKeep, as in Basalt).
 #pragma once
 // Reader for the .basalt model file (the layout is in model_format.hpp), and the byte ranges the loaders read.
 //
@@ -76,8 +77,9 @@ struct Json {
     uint64_t u64() const { return u; }
 };
 
-/// Parses `text`.  False with `err` (and the position) on a syntax error.
-bool parse_json(const char* text, size_t n, Json& out, std::string& err);
+/// Parses `text`.  False with `err` (and the position) on a syntax error.  An array keeps its first `array_keep`
+/// items.
+bool parse_json(const char* text, size_t n, Json& out, std::string& err, size_t array_keep = Json::kJsonArrayKeep);
 
 class ModelFile {
 public:
@@ -97,8 +99,8 @@ public:
     FileRange range(const std::string& name) const;
     bool read(const std::string& name, std::vector<uint8_t>& out, std::string& err) const;
 
-    /// Parses the `meta` section (once).
-    bool load_meta(std::string& err);
+    /// Parses the `meta` section (once), keeping the first `array_keep` items of each array.
+    bool load_meta(std::string& err, size_t array_keep = Json::kJsonArrayKeep);
     const Json& meta() const { return meta_; }
 
 private:

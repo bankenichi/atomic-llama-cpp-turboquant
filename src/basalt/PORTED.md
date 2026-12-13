@@ -11,8 +11,8 @@ Upstream: Basalt v0.7.2, commit `c696074aa19b348df8efcdf2ce5da31f3a61293e`.
 | Fork file | Basalt file | Changes |
 |---|---|---|
 | `include/basalt/core/model_format.hpp` | `include/basalt/core/model_format.hpp` | none |
-| `include/basalt/core/model_file.hpp` | `include/basalt/core/model_file.hpp` | `ModelFile::register_gguf_view` left out, with the comment paragraph about it (the fork builds a `gguf_context` instead: `src/llama-basalt.cpp`) |
-| `src/core/model_file.cpp` | `src/core/model_file.cpp` | `register_gguf_view` and its helper `meta_value` left out, with their include |
+| `include/basalt/core/model_file.hpp` | `include/basalt/core/model_file.hpp` | `ModelFile::register_gguf_view` left out, with the comment paragraph about it (the fork builds a `gguf_context` instead: `src/llama-basalt.cpp`); `parse_json` and `ModelFile::load_meta` take how many array items to keep (default as in Basalt) |
+| `src/core/model_file.cpp` | `src/core/model_file.cpp` | `register_gguf_view` and its helper `meta_value` left out, with their include; `parse_json` and `load_meta` take how many array items to keep, so the fork reads the whole tokenizer arrays |
 | `include/basalt/platform/file.hpp` | `include/basalt/platform/file.hpp` | none |
 | `src/platform/file.cpp` | `src/platform/file.cpp` | none |
 | `include/basalt/platform/win.hpp` | `include/basalt/platform/win.hpp` | none |
