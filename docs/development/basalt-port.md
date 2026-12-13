@@ -1,4 +1,4 @@
-# Basalt's mechanisms in the fork (round A, 2026-12)
+# Basalt's mechanisms in the fork (rounds A and K, 2026-12)
 
 Written by an AI agent (Claude Opus 5.5) for the fork's owner, on `feat/basalt-port`. Purpose: the fork uses the
 mechanisms that Basalt developed for MoE models with experts in host memory, for every model it loads, GGUF or
@@ -16,6 +16,7 @@ lists every ported file and its changes, and `NOTICE.md` credits the source.
 | `.basalt` packs | the pack reader, its JSON reader and its platform file calls (`src/basalt/`) | `src/llama-basalt.cpp`: a view of the pack for the model loader (metadata, tensor table, bytes in place or derived) |
 | Hosted MoE | the CPU expert pool and its kernels (`llama-basalt-cpu`, x86-64, C++20), the GPU-host doorbell, `lock_resident` | `GGML_OP_MOE_HOST` (`ggml.h`, CUDA in `ggml-cuda/moe-host.cu`); the host thread `src/llama-moe-host.cpp`; the cache's admitter on a second stream |
 | Prefill streaming | the stream-all size (`kStreamAllMin*`, `stream_all_min_for_gbps`); the threaded issue is adapted | the ring of lent cache slots and the issuer thread in `src/llama-moe-cache.cpp`; two more modes of `GGML_OP_MOE_HOST` (wait, done) |
+| Basalt's kernels (round K) | the shared CUDA targets, unchanged (`ggml/src/ggml-cuda/basalt/`); Qwen4's `dense_sk` | `ggml/src/ggml-cuda/basalt/CMakeLists.txt` and `glue/core.cu`; the `I8` type with the row scale as a `ggml_mul_mat_ext` operand (`ggml-cuda/basalt-dense.cu`, the CPU's `I8` dot) |
 
 The ported targets build as C++20, as Basalt does; libllama stays C++17, so the headers it includes keep to C++17.
 
@@ -206,6 +207,84 @@ once, and `unlock_resident` lowers the minimum again (both marked in `memory.cpp
 generation, and the next prompt waited for all of it: 210 s for 15 tokens after a 7,230-token answer. The queue now
 holds at most two batches; the misses of the graphs beyond are not admitted. On the pack the prompt evals had stayed
 at 0.4-1.4 s, and its decode without drafting is no slower with the bound (above).
+
+## Round K: Basalt's kernels in ggml-cuda
+
+Round K puts Basalt's GPU kernels behind ggml's own ops. Nothing keys on the model's architecture: a ggml op goes to a
+Basalt kernel by its weight type and shape, so a GGUF model with those types uses it as well as a `.basalt` pack.
+Basalt's shared kernel layer (the targets `kernels`, `kernels_tile`, `window_gemm`, `fp8_tma`, `mmq` and the prompt
+GEMMs in `src/prefill`) comes first. Kernels that Basalt wrote for Qwen4 alone (`models/qwen4exp`) are used only where
+the shared layer has no equivalent, and are named so in every table below.
+
+### K0: the shared targets, built beside ggml-cuda
+
+Basalt's shared CUDA sources are in `ggml/src/ggml-cuda/basalt/` at Basalt's own paths, unchanged but for a provenance
+header (148 files; `src/basalt/PORTED.md` lists them). `ggml/src/ggml-cuda/basalt/CMakeLists.txt` builds them as
+Basalt's own targets, with Basalt's architecture and per-file flags, as C++20 static libraries that ggml-cuda links.
+
+- **When they are built.** Basalt needs CUDA 13.0 or newer and a compute capability 12.0 or 12.1 (Blackwell consumer
+  cards). The targets are built when the build's architectures include 120 or 121 and the toolkit is 13.0 or newer;
+  otherwise they are absent and every op keeps ggml-cuda's own kernel. HIP and MUSA builds never build them.
+- **What they need from Basalt's core.** One function: `basalt::core::plan_sms`, the multiprocessor count that sizes
+  Basalt's persistent grids. The fork supplies it as glue (`glue/core.cu`, Basalt's two functions copied unchanged).
+  The core headers the kernels include (`device.hpp`, `diag.hpp`, `on_device.hpp`) are header-only apart from that
+  function. Basalt's pinned-memory and load-plan code is not needed. From ggml, Basalt's `mmq` calls
+  `ggml_type_size`, `ggml_blck_size` and `ggml_type_name`, which the fork's `ggml-base` supplies (same type ids and
+  block sizes).
+- **Names shared with ggml-cuda.** Basalt's `mmq` is ggml-cuda's MMQ as Basalt carries it, and keeps ggml-cuda's
+  names for its host helpers and their types (`ggml_cuda_info`, `ggml_backend_cuda_context`, `ggml_cuda_pool` and six
+  more), with other layouts. Linked into one library, a duplicate inline member or vtable would be merged with
+  ggml-cuda's without an error. The `mmq` target compiles these names with a `basalt_` prefix (compile definitions;
+  the files stay unchanged). The list is every global symbol both sets of objects define, read from the built objects.
+- **Link check.** `--target ggml-basalt-link-check` links every object of every target into one program, so a symbol
+  that no target or glue defines fails the link by name. It is not part of the default build.
+- **What is left out.** `src/ngram/ple_reader.cpp` (part of Basalt's `kernels` target): a host-side file reader for
+  Basalt's own model files, which the fork reads its own way.
+
+### K1, step 1: the int8 decode projections (`dense_sk`, Qwen4-specific)
+
+The Swift pack stores its dense projections as int8 rows with one FP32 scale per row. Before this step the loader
+rebuilt them as Q8_0 blocks and a separate scale multiply (`ggml_mul_mat` then `ggml_mul`). Now they load as a new ggml
+type, `I8` (plain row-major int8), and `ggml_mul_mat_ext` takes the row scale as an operand. On CUDA it runs
+Basalt's `dense_sk` with the scale folded in. The CPU computes the same op, so `test-backend-ops` checks it.
+
+`dense_sk` is in Basalt's Qwen4 directory. Basalt's shared layer has an equivalent, `native_i8row_mmvq` in
+`native_mmvq.cu`, which K1 moves this op to once the shared targets are wired (the comparison will be in this
+section).
+
+| Measure (the pack, `--moe-host-op`, RTX 5080) | Before (Q8_0 + scale) | After (`I8` on `dense_sk`) | Code |
+|---|---:|---:|---|
+| Kernels per decode token | 3,042.1 | 2,829.5 | Qwen4-specific |
+| int8 GEMV time per token | 2.53 ms | 2.50 ms | Qwen4-specific |
+| Row-scale kernels per token | 415, 0.73 ms | 203, 0.35 ms (the int8 rows' 211 are gone; the rest follow other weight types) | Qwen4-specific |
+| Decode, graph trace | 74.9 tok/s | 77.0 tok/s (+2.8 %) | Qwen4-specific |
+| Prefill, 16k prompt | 1,627 ms per 1k tokens | 1,624 ms per 1k tokens | (not used in prefill) |
+| Derived tensors built at load | 2,216.9 MiB | 320.3 MiB | glue |
+
+Per shape the GEMVs take the same time (rows 8192: 0.870 → 0.860 ms; the output head: 0.600 → 0.588 ms; rows 2048:
+0.458 → 0.480 ms; rows 4096: 0.357 → 0.332 ms; rows 512: 0.247 → 0.242 ms per token). The gain is the scale kernels
+and the launches they took. Flag: none, on by default for a pack's int8 rows; `LLAMA_BASALT_INT8_AS_Q8_0=1` restores
+the Q8_0 form.
+
+**Quality.** The I8 form against the Q8_0 form on the pack (`llama-perplexity` KLD, the Q8_0 form as base, two runs
+identical), beside the same measure for a change that only reorders float sums, ggml-cuda's fusions turned off
+(`GGML_CUDA_DISABLE_FUSION=1`):
+
+| ubatch | I8 against Q8_0 | Q8_0, fusions off, against Q8_0 | I8, fusions off, against Q8_0 | Same top token (I8) |
+|---|---:|---:|---:|---:|
+| 4 (decode-like) | 0.0172 ± 0.0032 | 0.0124 ± 0.0020 | 0.0149 ± 0.0022 | 94.5 % |
+| 512 (prompt) | 0.0253 ± 0.0025 | 0.0202 ± 0.0015 | 0.0248 ± 0.0027 | 94.1 % |
+
+The pack's MoE routing turns float-order changes into KLD of 0.01-0.02. I8 is 1.3 and 1.7 standard errors above the
+fusions-off yardstick, within noise. `test-basalt-dense` shows the kernels are not the cause: with the same int8 codes
+and the same q8_1 activations, both forms match a double-precision reference.
+
+- **1 to 8 columns:** both forms are within 8.4e-8 relative RMS of the reference and within 1.9e-7 of each other.
+- **Wider:** ggml-cuda takes MMQ for Q8_0, which keeps the activation scale as float. `dense_sk` rounds it to half as
+  mmvq does, so the two forms then differ by about 2e-4. Each is within 8e-6 of the reference for its own scale.
+
+Tests: `test-backend-ops -o MUL_MAT` (14 `I8` cases against the CPU), `test-basalt-view` (every tensor of the pack's
+view equals the converted GGUF's, the `I8` tensors included), `test-moe-host`, and `test-basalt-dense` (above).
 
 ## Not yet ported
 
