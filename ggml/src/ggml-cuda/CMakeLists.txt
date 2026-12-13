@@ -140,7 +140,7 @@ if (CUDAToolkit_FOUND)
     add_subdirectory(basalt)
     if (GGML_CUDA_BASALT)
         target_link_libraries(ggml-cuda PRIVATE ${GGML_CUDA_BASALT_TARGETS})
-        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_BASALT)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_BASALT GGML_CUDA_BASALT_CC_MASK=${GGML_CUDA_BASALT_CC_MASK})
     endif()
 
     if (GGML_CUDA_GRAPHS)

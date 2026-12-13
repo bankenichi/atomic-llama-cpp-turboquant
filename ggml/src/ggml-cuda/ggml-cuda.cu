@@ -8,6 +8,7 @@
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/basalt-dense.cuh"
+#include "ggml-cuda/basalt-wgemm.cuh"
 #include "ggml-cuda/mul-gathered.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -2981,6 +2982,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_MUL_MAT: {
                 if (dst->src[0]->type == GGML_TYPE_I8) { // row-scaled int8 rows, the scale folded in (basalt-dense.cu)
                     ggml_cuda_basalt_dense(ctx, dst);
+                    break;
+                }
+                // FP8 E4M3 weights at decode widths on Basalt's window_gemm, the weight scale folded in (basalt-wgemm.cu)
+                if (ggml_cuda_basalt_wgemm_supported(dst, ggml_cuda_info().devices[ctx.device].cc)) {
+                    ggml_cuda_basalt_wgemm(ctx, dst);
                     break;
                 }
                 const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);

@@ -152,3 +152,12 @@ endforeach()
 
 set(GGML_CUDA_BASALT ON PARENT_SCOPE)
 set(GGML_CUDA_BASALT_TARGETS ${_basalt_targets} PARENT_SCOPE)
+# the capabilities built, for ggml-cuda's device check: bit 0 12.0, bit 1 12.1
+set(_basalt_mask 0)
+if ("120" IN_LIST _basalt_cc)
+    math(EXPR _basalt_mask "${_basalt_mask} | 1")
+endif()
+if ("121" IN_LIST _basalt_cc)
+    math(EXPR _basalt_mask "${_basalt_mask} | 2")
+endif()
+set(GGML_CUDA_BASALT_CC_MASK ${_basalt_mask} PARENT_SCOPE)

@@ -1,0 +1,110 @@
+// Glue (round K1 of the Basalt port): ggml's MUL_MAT of FP8 E4M3 weights at decode widths on Basalt's window_gemm.
+// Written for the fork; the kernels are Basalt's shared layer, unchanged (basalt/src/kernels/cuda/window_gemm*.cu,
+// target ggml-basalt-window-gemm; src/basalt/PORTED.md).
+
+#include "basalt-wgemm.cuh"
+
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+bool ggml_cuda_basalt_on(int cc, const char * name) {
+#if defined(GGML_CUDA_BASALT) && defined(GGML_CUDA_BASALT_CC_MASK)
+    // the compute capabilities Basalt's targets are built for (basalt/CMakeLists.txt): bit 0 12.0, bit 1 12.1
+    const bool built = (cc == 1200 && (GGML_CUDA_BASALT_CC_MASK & 1)) || (cc == 1210 && (GGML_CUDA_BASALT_CC_MASK & 2));
+    if (!built) {
+        return false;
+    }
+    static const std::string off = [] {
+        const char * e = std::getenv("GGML_CUDA_BASALT_OFF");
+        return std::string(",") + (e ? e : "") + ",";
+    }();
+    return off.find(",all,") == std::string::npos && off.find(std::string(",") + name + ",") == std::string::npos;
+#else
+    GGML_UNUSED(cc);
+    GGML_UNUSED(name);
+    return false;
+#endif
+}
+
+#if !defined(GGML_CUDA_BASALT)
+
+bool ggml_cuda_basalt_wgemm_supported(const ggml_tensor *, int) { return false; }
+void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("window_gemm: not built"); }
+
+#else
+
+#include "basalt/kernels/window_gemm.hpp"
+
+namespace wg = basalt::kernels::wgemm;
+
+// a decode window: Basalt's window_gemm takes up to 16 activation rows a group (window_gemm.hpp)
+static constexpr int64_t k_basalt_wgemm_max_cols = 16;
+
+bool ggml_cuda_basalt_wgemm_supported(const ggml_tensor * op, int cc) {
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    if (op->op != GGML_OP_MUL_MAT || a->type != GGML_TYPE_F8_E4M3 || b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_cuda_basalt_on(cc, "wgemm")) {
+        return false;
+    }
+    // FP8: K a multiple of 128 (the narrowest K slice), whole tiles of 16 rows, the matrix 2D and row-major
+    const int64_t K = a->ne[0], rows = a->ne[1];
+    if (K % 128 != 0 || rows % 16 != 0 || a->ne[2] != 1 || a->ne[3] != 1 || !ggml_is_contiguous(a)) {
+        return false;
+    }
+    // the activations: F32 rows of K values, the columns of a 3D/4D src1 flattened
+    const int64_t T = b->ne[1]*b->ne[2]*b->ne[3];
+    if (T < 1 || T > k_basalt_wgemm_max_cols || b->nb[0] != sizeof(float) ||
+            ((b->ne[2] > 1 || b->ne[3] > 1) && !ggml_is_contiguous(b)) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    // the weight scale: none, one for the tensor or one per row (F32); no activation scale
+    const ggml_tensor * s = ggml_get_src_scale(op, 0);
+    if (s != nullptr && (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) ||
+            (ggml_nelements(s) != 1 && ggml_nelements(s) != rows))) {
+        return false;
+    }
+    return ggml_get_src_scale(op, 1) == nullptr;
+}
+
+void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    const ggml_tensor * s = ggml_get_src_scale(dst, 0);
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t K    = a->ne[0];
+    const int64_t rows = a->ne[1];
+    const int     T    = (int) (b->ne[1]*b->ne[2]*b->ne[3]);
+    // window_gemm reads 16-byte pieces of each weight row (ggml's buffers are aligned far beyond that)
+    GGML_ASSERT(((uintptr_t) a->data & 15) == 0 && "window_gemm: FP8 weights not 16-byte aligned");
+
+    // the activations as bf16 rows (window_gemm's pack); rows of src1 are nb[1] apart
+    ggml_cuda_pool_alloc<char> act(ctx.pool(), wg::act_bytes(K));
+    wg::pack((const float *) b->data, (int64_t) (b->nb[1]/sizeof(float)), K, T, act.get(), stream);
+
+    wg::Call c;
+    c.fmt = wg::Format::F8;
+    c.K   = K;
+    c.n   = 1;
+    c.epi = wg::Epilogue::Store;
+    wg::Matrix & m = c.m[0];
+    m.w    = (const uint8_t *) a->data;
+    m.rows = rows;
+    m.y    = (float *) dst->data;
+    m.ld_y = rows;
+    if (s != nullptr) {
+        if (ggml_nelements(s) == 1) {
+            m.scale = (const float *) s->data;
+        } else {
+            m.row_scales = (const float *) s->data;
+        }
+    }
+    // FP8 keeps the whole K in each block: no split-K workspace
+    wg::gemm(c, act.get(), T, wg::Workspace{}, stream);
+}
+
+#endif // GGML_CUDA_BASALT
