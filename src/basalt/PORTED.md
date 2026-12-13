@@ -17,7 +17,7 @@ Upstream: Basalt v0.7.2, commit `c696074aa19b348df8efcdf2ce5da31f3a61293e`.
 | `src/platform/file.cpp` | `src/platform/file.cpp` | none |
 | `include/basalt/platform/win.hpp` | `include/basalt/platform/win.hpp` | none |
 | `include/basalt/platform/memory.hpp` | `include/basalt/platform/memory.hpp` | only `alloc_aligned`, `free_aligned`, `lock_resident` and `unlock_resident` (the last two in round A step 3) |
-| `src/platform/memory.cpp` | `src/platform/memory.cpp` | only `alloc_aligned`, `free_aligned`, `lock_resident` and `unlock_resident` with `enable_privilege` (the last three in round A step 3) |
+| `src/platform/memory.cpp` | `src/platform/memory.cpp` | only `alloc_aligned`, `free_aligned`, `lock_resident` and `unlock_resident` with `enable_privilege` (the last three in round A step 3); on Windows `lock_resident` adds its 512 MiB margin to the working-set minimum once, not on every call (a caller locking 120 regions raised a hard minimum of 60 GiB) |
 
 Round A step 3, the CPU expert pool and its kernels (Basalt's `kernels_cpu` and `ggml_quants` targets), with the
 platform and instrumentation headers they include:

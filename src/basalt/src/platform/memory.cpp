@@ -1,7 +1,8 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
 // file src/platform/memory.cpp. Copyright (c) 2026 Jesús Gulfo. MIT License; see licenses/LICENSE-basalt.
 // Changes in this port: only alloc_aligned, free_aligned, lock_resident and unlock_resident (with enable_privilege,
-// which lock_resident calls) are taken (see memory.hpp), with the includes they need.
+// which lock_resident calls) are taken (see memory.hpp), with the includes they need. On Windows, lock_resident adds
+// its 512 MiB margin to the working-set minimum once, not on every call (marked "port change").
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 #include "basalt/platform/memory.hpp"
 
@@ -55,7 +56,9 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
         quota_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
     } else {
         const SIZE_T margin = (SIZE_T) 512 << 20;
-        const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
+        // port change: the room for the rest of the process is added once, when the minimum does not hold it yet; added
+        // per call, a caller that locks many regions raised a hard minimum of the regions plus 512 MiB each
+        const SIZE_T new_min = min_ws + (SIZE_T) bytes + (min_ws < margin ? margin : 0);
         const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
         // The minimum goes in as the hard limit: only a hard minimum keeps the locked pages from being trimmed back
         // out. The maximum stays soft, so the process can still grow past it.
