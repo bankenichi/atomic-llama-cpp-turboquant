@@ -338,4 +338,21 @@ The files under `include/basalt/ggml/` and `src/kernels/cpu/ggml/` are ggml code
 this repository); the `THIRD_PARTY_LICENSES` they mention is Basalt's file. Their functions carry a `basalt_` prefix in
 this port, so they link beside the fork's own ggml.
 
+## Hooks in upstream-owned files
+
+The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
+without any test failing (the kernel then never runs and the fork falls back to its own path). Each row names the file,
+the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
+identifier in its file. This list starts with round K step 4; the hooks of earlier rounds are added with the fork's
+functionality inventory.
+
+| File | Function or place | Identifier | What it does |
+|---|---|---|---|
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | includes | `#include "ggml-cuda/basalt-gdn.cuh"` | the GDN prompt chain glue |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_evaluate_and_capture` | `ggml_cuda_basalt_gdn_reset` | clears a pending chain before each graph |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_evaluate_and_capture` | `ggml_cuda_basalt_gdn_take`, `ggml_cuda_basalt_gdn_begin` | records a chain at its CONCAT, runs it at its last node, skips its other nodes |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_graph_optimize` | `ggml_cuda_basalt_gdn_add_alloc_deps` | keeps the chain's inputs allocated until its last node |
+| `ggml/src/ggml-cuda/common.cuh` | `struct ggml_backend_cuda_context` | `basalt_gdn` | the chain recorded for the graph being evaluated |
+| `tests/test-backend-ops.cpp` | `struct test_gdn_prompt`, `make_test_cases_eval` | `GDN_PROMPT` | the chain against the CPU |
+
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

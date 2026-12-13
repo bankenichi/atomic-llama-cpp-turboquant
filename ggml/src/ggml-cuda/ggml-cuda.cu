@@ -11,6 +11,7 @@
 #include "ggml-cuda/basalt-wgemm.cuh"
 #include "ggml-cuda/basalt-experts.cuh"
 #include "ggml-cuda/basalt-factor.cuh"
+#include "ggml-cuda/basalt-gdn.cuh"
 #include "ggml-cuda/mul-gathered.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -3778,6 +3779,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             cuda_ctx->gdn_gathers().reset();
             cuda_ctx->fwht_q8().reset();
             cuda_ctx->gdn_conv().reset();
+            ggml_cuda_basalt_gdn_reset(*cuda_ctx);
 
 
             // GGML_CUDA_OP_TIMING=1: see ggml_cuda_op_timing
@@ -3842,6 +3844,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (timing) {
                     ggml_cuda_op_timing_of(cuda_ctx->device).record(node, cuda_ctx->stream(cuda_ctx->device, 0));
+                }
+
+                // a GDN prompt chain on Basalt's prompt kernels (basalt-gdn.cu): recorded at its CONCAT, run at its
+                // last node; the nodes in between have nothing left to do
+                if (ggml_cuda_basalt_gdn_take(*cuda_ctx, node)) {
+                    continue;
+                }
+                if (node->op == GGML_OP_CONCAT && !is_concurrent_event_active &&
+                        ggml_cuda_basalt_gdn_begin(*cuda_ctx, cgraph, i)) {
+                    continue;
                 }
 
                 // GDN decode conv chain: the conv-state gather moves into the fused launch at its CONCAT, which
@@ -4218,6 +4230,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
     }
+    // the GDN prompt chains read some inputs at their last node (basalt-gdn.cu)
+    ggml_cuda_basalt_gdn_add_alloc_deps(*cuda_ctx, cgraph, params);
 
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);

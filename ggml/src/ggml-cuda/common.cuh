@@ -1789,6 +1789,8 @@ struct ggml_backend_cuda_context {
     ggml_cuda_gdn_gather_context gdn_gather_context;
     ggml_cuda_fwht_q8_context    fwht_q8_context;
     ggml_cuda_gdn_conv_context   gdn_conv_context;
+    // the GDN prompt chains recorded for the graph being evaluated (basalt-gdn.cu; its type is that file's)
+    std::shared_ptr<void>        basalt_gdn;
 
     ~ggml_backend_cuda_context();
 

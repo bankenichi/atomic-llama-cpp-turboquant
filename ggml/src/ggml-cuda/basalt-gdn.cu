@@ -1,0 +1,580 @@
+// Glue (round K2, step 4 of the Basalt port): the gated delta-net layer of a prompt chunk on Basalt's prompt kernels.
+// Written for the fork; the kernels are Basalt's (basalt/src/kernels/cuda/gdn_prompt.cu, which Basalt adapted from
+// ninfer; see src/basalt/PORTED.md). The pattern, its conditions and why the call needs allocation dependencies are in
+// basalt-gdn.cuh. Written by an AI agent (Claude Opus 5.5).
+
+#include "basalt-gdn.cuh"
+
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(GGML_CUDA_BASALT)
+// Basalt's targets are not built here (basalt/CMakeLists.txt): the chain stays on ggml-cuda's ops
+void ggml_cuda_basalt_gdn_add_alloc_deps(ggml_backend_cuda_context &, ggml_cgraph *, ggml_backend_graph_optimize_params *) {}
+void ggml_cuda_basalt_gdn_reset(ggml_backend_cuda_context &) {}
+bool ggml_cuda_basalt_gdn_begin(ggml_backend_cuda_context &, const ggml_cgraph *, int) { return false; }
+bool ggml_cuda_basalt_gdn_take(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
+#else
+
+#include "basalt-wgemm.cuh"
+#include "graph.cuh"
+#include "basalt/kernels/gdn_prompt.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <initializer_list>
+
+namespace bk = basalt::kernels;
+
+namespace {
+
+// the geometry gdn_prompt.cu takes (gdn_prompt_supported): state size, key heads, conv taps; 32 or 48 value heads
+constexpr int64_t kS    = 128;
+constexpr int64_t kHK   = 16;
+constexpr int64_t kTaps = 4;
+// Basalt's decode window holds 32 rows (basalt/include/basalt/dense/model.hpp, kWindow); its prompt chunks are longer
+constexpr int64_t kMinTokens = 33;
+// the chain's nodes follow its CONCAT within this many graph nodes (about 45 on the Qwen4 and Qwen3.5 graphs)
+constexpr int kWindow = 256;
+
+struct chain {
+    // the nodes, in graph order (conv_store, state_store and zact may be absent)
+    const ggml_tensor * cat = nullptr, * conv_store = nullptr, * conv = nullptr, * silu = nullptr;
+    const ggml_tensor * qn = nullptr, * qs = nullptr, * kn = nullptr, * ks = nullptr, * gdn = nullptr;
+    const ggml_tensor * state_store = nullptr, * onorm = nullptr, * ogamma = nullptr, * zact = nullptr, * out = nullptr;
+    // what the call reads: qkv is the transposed view CONCAT reads ([T][C] rows), z the gate's input
+    const ggml_tensor * qkv = nullptr, * hist = nullptr, * conv_w = nullptr, * gate = nullptr, * beta = nullptr;
+    const ggml_tensor * state = nullptr, * z = nullptr, * gamma = nullptr;
+    // positions in the graph matched: where the graph reads what the call reads at `out`, and the CPYs it writes at `out`
+    int i_cat = -1, i_conv_store = -1, i_gdn = -1, i_state_store = -1, i_zread = -1, i_out = -1;
+    int64_t T = 0, hv = 0, C = 0;
+    float eps = 0.0f;
+    bk::GdnGate act = bk::GdnGate::Sigmoid;
+};
+
+// the chain being run in this evaluation: recorded at its CONCAT, done at its `out`
+struct pending {
+    bool  active      = false;
+    bool  state_ready = false;   // the GATED_DELTA_NET has put the initial state in Basalt's layout
+    chain m;
+};
+
+pending & pending_of(ggml_backend_cuda_context & ctx) {
+    if (!ctx.basalt_gdn) {
+        ctx.basalt_gdn = std::make_shared<pending>();
+    }
+    return *static_cast<pending *>(ctx.basalt_gdn.get());
+}
+
+const ggml_tensor * base_of(const ggml_tensor * t) { return t->view_src ? t->view_src : t; }
+size_t offs_of(const ggml_tensor * t) { return t->view_src ? t->view_offs : 0; }
+
+float f32_param(const ggml_tensor * t, int i) {
+    float v;
+    memcpy(&v, (const char *) t->op_params + i*sizeof(float), sizeof(float));
+    return v;
+}
+
+bool f32c(const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); }
+
+bool is_unary(const ggml_tensor * t, ggml_unary_op op) { return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == op; }
+
+// t is `of`, or a contiguous view of all of it (a reshape)
+bool same_as(const ggml_tensor * t, const ggml_tensor * of) {
+    return t == of || (base_of(t) == of && offs_of(t) == 0 && ggml_is_contiguous(t) && ggml_nelements(t) == ggml_nelements(of));
+}
+
+// The chain from the CONCAT g->nodes[i], from the ops, shapes and layouts alone (graph_optimize runs before the tensors
+// have data). False where a node differs from the pattern in basalt-gdn.cuh.
+bool match(const ggml_cgraph * g, int i, chain & m) {
+    const size_t fs = sizeof(float);
+    const ggml_tensor * cat = g->nodes[i];
+    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cat->type != GGML_TYPE_F32 ||
+            cat->ne[2] != 1 || cat->ne[3] != 1 || cat->ne[0] < kTaps - 1 + kMinTokens || !ggml_is_contiguous(cat)) {
+        return false;
+    }
+    const int64_t C = cat->ne[1];
+    const int64_t T = cat->ne[0] - (kTaps - 1);
+    const ggml_tensor * hist = cat->src[0];
+    const ggml_tensor * xt   = cat->src[1];
+    if (!f32c(hist) || hist->ne[0] != kTaps - 1 || hist->ne[1] != C || ggml_nelements(hist) != (kTaps - 1)*C) {
+        return false;
+    }
+    // qkv [C, T] seen through its transpose: a token's C values contiguous, the tokens C values apart
+    if (xt->type != GGML_TYPE_F32 || xt->ne[0] != T || xt->ne[1] != C || xt->ne[2] != 1 || xt->ne[3] != 1 ||
+            xt->nb[1] != fs || xt->nb[0] != (size_t) C*fs) {
+        return false;
+    }
+    // C = 2 * 16 * 128 (q, k) + hv * 128 (v)
+    if (C <= 2*kHK*kS || (C - 2*kHK*kS) % kS != 0) {
+        return false;
+    }
+    const int64_t hv = (C - 2*kHK*kS)/kS;
+    if (!bk::gdn_prompt_supported((int) kS, (int) kHK, (int) hv, (int) kTaps)) {
+        return false;
+    }
+
+    m = chain{};
+    m.cat = cat;
+    m.i_cat = i;
+    m.hist = hist;
+    m.qkv = xt;
+    m.T = T;
+    m.hv = hv;
+    m.C = C;
+
+    const int end = std::min(g->n_nodes, i + kWindow);
+    for (int j = i + 1; j < end && m.out == nullptr; ++j) {
+        const ggml_tensor * n = g->nodes[j];
+        switch (n->op) {
+            case GGML_OP_SSM_CONV: {
+                if (n->src[0] != cat) {
+                    break;
+                }
+                const ggml_tensor * w = n->src[1];
+                if (m.conv || !f32c(w) || w->ne[0] != kTaps || w->ne[1] != C || n->type != GGML_TYPE_F32 ||
+                        n->ne[0] != C || n->ne[1] != T || n->ne[2] != 1) {
+                    return false;
+                }
+                m.conv = n;
+                m.conv_w = w;
+                break;
+            }
+            case GGML_OP_CPY: {
+                const ggml_tensor * s = n->src[0];
+                const ggml_tensor * d = n->src[1];
+                if (base_of(s) == cat) {
+                    // the conv state: the last 3 columns of x into the cell
+                    if (m.conv_store || s->ne[0] != kTaps - 1 || s->ne[1] != C || s->ne[2] != 1 || s->ne[3] != 1 ||
+                            s->nb[1] != cat->nb[1] || offs_of(s) != (size_t) T*fs || !f32c(d) ||
+                            ggml_nelements(d) != (kTaps - 1)*C) {
+                        return false;
+                    }
+                    m.conv_store = n;
+                    m.i_conv_store = j;
+                } else if (m.gdn && base_of(s) == m.gdn) {
+                    // the final state into the cell
+                    const int64_t ns = kS*kS*hv;
+                    if (m.state_store || offs_of(s) != (size_t) (kS*hv*T)*fs || ggml_nelements(s) != ns ||
+                            !ggml_is_contiguous(s) || !f32c(d) || ggml_nelements(d) != ns) {
+                        return false;
+                    }
+                    m.state_store = n;
+                    m.i_state_store = j;
+                }
+                break;
+            }
+            case GGML_OP_UNARY: {
+                if (m.conv && n->src[0] == m.conv) {
+                    if (m.silu || !is_unary(n, GGML_UNARY_OP_SILU) || !f32c(n)) {
+                        return false;
+                    }
+                    m.silu = n;
+                }
+                break;
+            }
+            case GGML_OP_RMS_NORM: {
+                const ggml_tensor * s = n->src[0];
+                if (m.silu && base_of(s) == m.silu) {
+                    // q (offset 0) or k (after q's 16 heads): [128, 16, T] rows of the conv output
+                    if (s->ne[0] != kS || s->ne[1] != kHK || s->ne[2] != T || s->ne[3] != 1 || s->nb[1] != kS*fs ||
+                            s->nb[2] != (size_t) C*fs || !f32c(n)) {
+                        return false;
+                    }
+                    if (offs_of(s) == 0 && !m.qn) {
+                        m.qn = n;
+                    } else if (offs_of(s) == (size_t) (kHK*kS)*fs && !m.kn) {
+                        m.kn = n;
+                    } else {
+                        return false;
+                    }
+                } else if (m.gdn && base_of(s) == m.gdn) {
+                    // the closing norm over the GDN's output rows [128, hv, T]
+                    if (m.onorm || offs_of(s) != 0 || s->ne[0] != kS || s->ne[1] != hv || s->ne[2] != T || s->ne[3] != 1 ||
+                            s->nb[1] != kS*fs || s->nb[2] != (size_t) (kS*hv)*fs || !f32c(n)) {
+                        return false;
+                    }
+                    m.onorm = n;
+                }
+                break;
+            }
+            case GGML_OP_SCALE: {
+                const bool q = m.qn && n->src[0] == m.qn;
+                const bool k = m.kn && n->src[0] == m.kn;
+                if (!q && !k) {
+                    break;
+                }
+                // the L2 norm: rms_norm(x, eps/128) / sqrt(128) = x / sqrt(sum(x^2) + eps)
+                if (fabsf(f32_param(n, 0)*sqrtf((float) kS) - 1.0f) > 1e-6f || f32_param(n, 1) != 0.0f || !f32c(n) ||
+                        (q && m.qs) || (k && m.ks)) {
+                    return false;
+                }
+                (q ? m.qs : m.ks) = n;
+                break;
+            }
+            case GGML_OP_GATED_DELTA_NET: {
+                if (!m.qs || !m.ks || !same_as(n->src[0], m.qs)) {
+                    break;
+                }
+                const ggml_tensor * v  = n->src[2];
+                const ggml_tensor * ga = n->src[3];
+                const ggml_tensor * be = n->src[4];
+                const ggml_tensor * st = n->src[5];
+                // activated scalar gates, K = 1, no replay, rows mode or raw gates, one sequence
+                if (m.gdn || !same_as(n->src[1], m.ks) || n->type != GGML_TYPE_F32 ||
+                        ggml_get_op_params_i32(n, 0) != 1 || ggml_get_op_params_i32(n, 1) != 0 ||
+                        ggml_gated_delta_net_is_rows(n) || ggml_gated_delta_net_has_raw_gates(n) || n->src[6] != nullptr ||
+                        n->ne[0] != kS*hv || n->ne[1] != T + kS) {
+                    return false;
+                }
+                if (base_of(v) != m.silu || offs_of(v) != (size_t) (2*kHK*kS)*fs || v->ne[0] != kS || v->ne[1] != hv ||
+                        v->ne[2] != T || v->ne[3] != 1 || v->nb[1] != kS*fs || v->nb[2] != (size_t) C*fs) {
+                    return false;
+                }
+                if (!f32c(ga) || ga->ne[0] != 1 || ggml_nelements(ga) != hv*T || !f32c(be) || be->ne[0] != 1 ||
+                        ggml_nelements(be) != hv*T || !f32c(st) || ggml_nelements(st) != kS*kS*hv) {
+                    return false;
+                }
+                m.gdn = n;
+                m.i_gdn = j;
+                m.gate = ga;
+                m.beta = be;
+                m.state = st;
+                break;
+            }
+            case GGML_OP_MUL: {
+                if (m.onorm && !m.ogamma && (n->src[0] == m.onorm || n->src[1] == m.onorm)) {
+                    const ggml_tensor * w = n->src[0] == m.onorm ? n->src[1] : n->src[0];
+                    if (!f32c(w) || w->ne[0] != kS || ggml_nelements(w) != kS || !f32c(n)) {
+                        return false;
+                    }
+                    m.ogamma = n;
+                    m.gamma = w;
+                } else if (m.ogamma && (n->src[0] == m.ogamma || n->src[1] == m.ogamma)) {
+                    const ggml_tensor * a = n->src[0] == m.ogamma ? n->src[1] : n->src[0];
+                    if (is_unary(a, GGML_UNARY_OP_SIGMOID)) {
+                        m.act = bk::GdnGate::Sigmoid;
+                    } else if (is_unary(a, GGML_UNARY_OP_SILU)) {
+                        m.act = bk::GdnGate::Silu;
+                    } else {
+                        return false;
+                    }
+                    m.zact = a;
+                    m.z = a->src[0];
+                    m.out = n;
+                    m.i_out = j;
+                }
+                break;
+            }
+            case GGML_OP_GLU: {
+                if (!m.ogamma || (n->src[0] != m.ogamma && n->src[1] != m.ogamma)) {
+                    break;
+                }
+                // silu(z) * the normed rows, as ggml_swiglu_split(z, normed) builds it
+                if (n->src[1] != m.ogamma || n->src[0] == nullptr || ggml_get_glu_op(n) != GGML_GLU_OP_SWIGLU ||
+                        ggml_get_op_params_i32(n, 1) != 0) {
+                    return false;
+                }
+                m.act = bk::GdnGate::Silu;
+                m.z = n->src[0];
+                m.out = n;
+                m.i_out = j;
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    if (!m.conv || !m.silu || !m.qn || !m.qs || !m.kn || !m.ks || !m.gdn || !m.onorm || !m.ogamma || !m.out) {
+        return false;
+    }
+    // Basalt takes one epsilon: the L2 norms' (rms_norm's eps/128, times 128) must be the closing norm's
+    const float eq = f32_param(m.qn, 0)*(float) kS;
+    const float ek = f32_param(m.kn, 0)*(float) kS;
+    const float eo = f32_param(m.onorm, 0);
+    if (!(eo > 0.0f) || eq != ek || fabsf(eq - eo) > 1e-5f*eo) {
+        return false;
+    }
+    m.eps = eo;
+    const ggml_tensor * z = m.z;
+    if (z->type != GGML_TYPE_F32 || !ggml_is_contiguous(z) || z->ne[0] != kS || z->ne[1] != hv || z->ne[2] != T ||
+            z->ne[3] != 1 || !f32c(m.out) || ggml_nelements(m.out) != kS*hv*T) {
+        return false;
+    }
+    // where the graph reads z: at the gate's activation (which may come before the CONCAT), or at `out` (the GLU)
+    m.i_zread = m.i_out;
+    if (m.zact) {
+        m.i_zread = -1;
+        for (int j = m.i_out - 1; j >= std::max(0, i - kWindow); --j) {
+            if (g->nodes[j] == m.zact) {
+                m.i_zread = j;
+                break;
+            }
+        }
+        if (m.i_zread < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The chain's inner tensors are read by its own nodes only, and none is a graph output.
+bool exclusive(const ggml_cgraph * g, const chain & m) {
+    const ggml_tensor * inner[] = { m.cat, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks, m.gdn, m.onorm, m.ogamma, m.zact };
+    const ggml_tensor * mine[]  = { m.cat, m.conv_store, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks, m.gdn, m.state_store,
+                                    m.onorm, m.ogamma, m.zact, m.out };
+    const ggml_tensor * lo = nullptr;
+    const ggml_tensor * hi = nullptr;
+    for (const ggml_tensor * t : inner) {
+        if (t == nullptr) {
+            continue;
+        }
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return false;
+        }
+        lo = lo == nullptr || t < lo ? t : lo;
+        hi = hi == nullptr || t > hi ? t : hi;
+    }
+    for (int j = std::min(m.i_cat, m.i_zread) + 1; j < g->n_nodes; ++j) {
+        const ggml_tensor * n = g->nodes[j];
+        // a view computes nothing: its readers are checked through it (allocation dependencies are views too)
+        if (ggml_cuda_is_view_or_noop(n) || std::find(std::begin(mine), std::end(mine), n) != std::end(mine)) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (n->src[s] == nullptr) {
+                continue;
+            }
+            const ggml_tensor * b = base_of(n->src[s]);
+            if (b >= lo && b <= hi && std::find(std::begin(inner), std::end(inner), b) != std::end(inner)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct span {
+    const char * b = nullptr;
+    const char * e = nullptr;
+};
+span span_of(const ggml_tensor * t) {
+    const char * b = (const char *) t->data;
+    return { b, b + ggml_nbytes(t) };
+}
+bool overlap(const span & x, const span & y) { return x.b < y.e && y.b < x.e; }
+
+// The call reads qkv, hist, gate, beta and z at `out`, where the graph reads them earlier; it keeps the initial state
+// and the recurrence's output in the GDN node's buffer from the GDN to `out`; and it writes the two cells at `out`,
+// where the graph writes them earlier. So no node run in between may write any of those, or touch the cells.
+bool intact(const ggml_cgraph * g, const chain & m) {
+    struct held {
+        span s;
+        int  from;
+    };
+    const held reads[] = {
+        { span_of(m.qkv),  m.i_cat  },
+        { span_of(m.hist), m.i_cat  },
+        { span_of(m.gate), m.i_gdn  },
+        { span_of(m.beta), m.i_gdn  },
+        { span_of(m.z),    m.i_zread },
+        { span_of(m.gdn),  m.i_gdn  },
+    };
+    held cells[2];
+    int n_cells = 0;
+    if (m.conv_store) {
+        cells[n_cells++] = { span_of(m.conv_store->src[1]), m.i_conv_store };
+    }
+    if (m.state_store) {
+        cells[n_cells++] = { span_of(m.state_store->src[1]), m.i_state_store };
+    }
+    // `out` itself: the closing norm writes it while it reads z and the recurrence's output
+    const span o = span_of(m.out);
+    for (const held & r : reads) {
+        if (r.s.b == nullptr || overlap(o, r.s)) {
+            return false;
+        }
+    }
+    const ggml_tensor * mine[] = { m.cat, m.conv_store, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks, m.gdn, m.state_store,
+                                   m.onorm, m.ogamma, m.zact, m.out };
+    const int from = std::min(m.i_cat, m.i_zread);
+    for (int j = from + 1; j < m.i_out; ++j) {
+        const ggml_tensor * n = g->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                std::find(std::begin(mine), std::end(mine), n) != std::end(mine)) {
+            continue;
+        }
+        const span w = span_of(n);
+        for (const held & r : reads) {
+            if (j > r.from && overlap(w, r.s)) {
+                return false;
+            }
+        }
+        for (int c = 0; c < n_cells; ++c) {
+            if (j <= cells[c].from) {
+                continue;
+            }
+            if (overlap(w, cells[c].s)) {
+                return false;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (n->src[s] != nullptr && n->src[s]->data != nullptr && overlap(span_of(n->src[s]), cells[c].s)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool aligned(const ggml_tensor * t) { return t->data != nullptr && ((uintptr_t) t->data & 15) == 0; }
+
+// out[c][r] = in[r][c] of a rows x cols FP32 matrix; in is base, or row ids[0] (row_stride floats apart) of base
+__global__ void basalt_gdn_transpose(const float * __restrict__ base, const int32_t * __restrict__ ids, int64_t row_stride,
+                                     float * __restrict__ out, int rows, int cols) {
+    __shared__ float tile[32][33];
+    const float * in = ids != nullptr ? base + (int64_t) ids[0]*row_stride : base;
+    const int c0 = blockIdx.x*32;
+    const int r0 = blockIdx.y*32;
+    for (int k = threadIdx.y; k < 32; k += blockDim.y) {
+        const int r = r0 + k;
+        const int c = c0 + threadIdx.x;
+        if (r < rows && c < cols) {
+            tile[k][threadIdx.x] = in[(int64_t) r*cols + c];
+        }
+    }
+    __syncthreads();
+    for (int k = threadIdx.y; k < 32; k += blockDim.y) {
+        const int c = c0 + k;
+        const int r = r0 + threadIdx.x;
+        if (r < rows && c < cols) {
+            out[(int64_t) c*rows + r] = tile[threadIdx.x][k];
+        }
+    }
+}
+
+void transpose(const float * base, const int32_t * ids, int64_t row_stride, float * out, int rows, int cols,
+               cudaStream_t stream) {
+    const dim3 grid((cols + 31)/32, (rows + 31)/32);
+    basalt_gdn_transpose<<<grid, dim3(32, 8), 0, stream>>>(base, ids, row_stride, out, rows, cols);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Basalt's state, [key][value head][value] in FP32, in the GDN node's own rows for its state (ggml's [head][value][key]
+// would go there): written at the GDN from the state the graph gathered, read and written by the call at `out`
+float * basalt_state(const chain & m) {
+    return (float *) ((char *) m.gdn->data + (size_t) (kS*m.hv*m.T)*sizeof(float));
+}
+
+} // namespace
+
+void ggml_cuda_basalt_gdn_add_alloc_deps(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
+                                         ggml_backend_graph_optimize_params * params) {
+    if (!ggml_cuda_basalt_on(ggml_cuda_info().devices[ctx.device].cc, "gdnprompt")) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        chain m;
+        if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !match(cgraph, i, m) || !exclusive(cgraph, m)) {
+            continue;
+        }
+        ggml_tensor * until = const_cast<ggml_tensor *>(m.out);
+        for (const ggml_tensor * t : { base_of(m.qkv), base_of(m.hist), base_of(m.gate), base_of(m.beta), base_of(m.z), m.gdn }) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), until);
+        }
+        i = m.i_out;
+    }
+}
+
+void ggml_cuda_basalt_gdn_reset(ggml_backend_cuda_context & ctx) {
+    if (ctx.basalt_gdn) {
+        pending & p = pending_of(ctx);
+        p.active = false;
+        p.state_ready = false;
+    }
+}
+
+bool ggml_cuda_basalt_gdn_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_basalt_on(ggml_cuda_info().devices[ctx.device].cc, "gdnprompt")) {
+        return false;
+    }
+    pending & p = pending_of(ctx);
+    // one chain at a time; none where nodes may run on other streams; none where the decode conv fusion took the CONCAT
+    if (p.active || !ctx.stream_context().concurrent_events.empty() || ctx.gdn_conv().gathers.count(cgraph->nodes[i])) {
+        return false;
+    }
+    chain m;
+    if (!match(cgraph, i, m) || !exclusive(cgraph, m)) {
+        return false;
+    }
+    // 16-byte pieces of qkv, conv_w and the packets (Basalt's cp.async and float4 loads)
+    for (const ggml_tensor * t : { m.qkv, m.hist, m.conv_w, m.gate, m.beta, m.state, m.z, m.gamma, m.gdn, m.out }) {
+        if (!aligned(t)) {
+            return false;
+        }
+    }
+    if ((m.conv_store && m.conv_store->src[1]->data == nullptr) || (m.state_store && m.state_store->src[1]->data == nullptr) ||
+            !intact(cgraph, m)) {
+        return false;
+    }
+    p.active = true;
+    p.state_ready = false;
+    p.m = m;
+    ggml_cuda_basalt_log_once("gdnprompt", "gdn_recurrence runs the GDN chain from %s to %s: %lld tokens, %lld value heads, %s gate",
+        m.cat->name, m.out->name, (long long) m.T, (long long) m.hv, m.act == bk::GdnGate::Sigmoid ? "sigmoid" : "SiLU");
+    return true;
+}
+
+bool ggml_cuda_basalt_gdn_take(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    if (!ctx.basalt_gdn) {
+        return false;
+    }
+    pending & p = pending_of(ctx);
+    if (!p.active) {
+        return false;
+    }
+    const chain & m = p.m;
+    cudaStream_t stream = ctx.stream();
+    if (node == m.gdn) {
+        // the initial state in Basalt's layout, read where the graph reads it (or through the gather a fusion registered
+        // for the GDN: ggml_cuda_try_gdn_gather_skip)
+        const ggml_cuda_gated_delta_net_gather * gth = ctx.gdn_gathers().find(m.gdn);
+        transpose(gth ? gth->base : (const float *) m.state->data, gth ? gth->ids : nullptr, gth ? gth->row_stride : 0,
+            basalt_state(m), (int) (kS*m.hv), (int) kS, stream);
+        p.state_ready = true;
+        return true;
+    }
+    if (node == m.out) {
+        GGML_ASSERT(p.state_ready && "basalt gdn: the chain's GATED_DELTA_NET was not reached before its last node");
+        const int64_t T  = m.T;
+        const int64_t C  = m.C;
+        const int     hv = (int) m.hv;
+        float * state = basalt_state(m);
+        ggml_cuda_pool_alloc<char>  work(ctx.pool(), bk::gdn_work_bytes(T, hv));
+        ggml_cuda_pool_alloc<float> hist(ctx.pool(), (size_t) ((kTaps - 1)*C));
+        CUDA_CHECK(cudaMemcpyAsync(hist.get(), m.hist->data, (size_t) ((kTaps - 1)*C)*sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        // the recurrence's output before the norm (BF16 [T][hv][128]) in the GDN node's rows for its own output
+        bk::gdn_recurrence(state, hist.get(), (const float *) m.qkv->data, (const float *) m.conv_w->data,
+            (const float *) m.gate->data, (const float *) m.beta->data, (const float *) m.z->data,
+            (const float *) m.gamma->data, m.eps, work.get(), m.gdn->data, nullptr, T, stream, m.act,
+            (float *) m.out->data, nullptr, nullptr, hv);
+        if (m.state_store) {
+            // back to ggml's [head][value][key]
+            transpose(state, nullptr, 0, (float *) m.state_store->src[1]->data, (int) kS, (int) (kS*m.hv), stream);
+        }
+        if (m.conv_store) {
+            // Basalt's history [C][3] is ggml's conv state [3, C]
+            CUDA_CHECK(cudaMemcpyAsync(m.conv_store->src[1]->data, hist.get(), (size_t) ((kTaps - 1)*C)*sizeof(float),
+                cudaMemcpyDeviceToDevice, stream));
+        }
+        p.active = false;
+        p.state_ready = false;
+        return true;
+    }
+    for (const ggml_tensor * t : { m.cat, m.conv_store, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks, m.state_store, m.onorm,
+                                   m.ogamma, m.zact }) {
+        if (t != nullptr && node == t) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#endif // GGML_CUDA_BASALT

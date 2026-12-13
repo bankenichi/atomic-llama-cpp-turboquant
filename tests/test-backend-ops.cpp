@@ -8922,6 +8922,144 @@ struct test_moe_blob : public test_case {
     }
 };
 
+// The gated delta-net layer of a prompt chunk as the Qwen3.5 and Qwen4 graphs build it (delta-net-base.cpp,
+// build_conv_state_store, build_gdn_l2_norm, build_recurrent_attn, build_norm_gated): the conv-state CONCAT and its
+// store, SSM_CONV, SILU, the q/k L2 norms, GATED_DELTA_NET and its state store, the closing RMS_NORM * gamma and the
+// gate (gate 0: * SIGMOID(z), Qwen4; 1: GLU SWIGLU(z, normed), Qwen3.5; 2: * SILU(z)); state size 128, 16 key heads.
+// Where Basalt's targets are built, CUDA runs the chain from more than 32 tokens on Basalt's prompt kernels
+// (ggml-cuda/basalt-gdn.cu; GGML_CUDA_BASALT_LOG=1 prints a line), at 32 on ggml-cuda's ops; the CPU runs the ops.
+// The output holds both cells and the chain's output; with `two` a second chunk reads the cells the first wrote and
+// its cells and output follow. Written by an AI agent (Claude Opus 5.5).
+struct test_gdn_prompt : public test_case {
+    const int     gate;
+    const int64_t hv;
+    const int64_t n_tokens;
+    const bool    two;
+
+    static constexpr int64_t S  = 128;
+    static constexpr int64_t HK = 16;
+
+    std::string vars() override { return VARS_TO_STR4(gate, hv, n_tokens, two); }
+    std::string op_desc(ggml_tensor *) override { return "GDN_PROMPT"; }
+    bool run_whole_graph() override { return true; }
+    // Basalt's kernels round q and k to BF16 and run the chunks on TF32/BF16 tensor cores; the CPU runs FP32
+    double max_nmse_err() override { return 1e-4; }
+
+    test_gdn_prompt(int gate, int64_t hv, int64_t n_tokens, bool two = false)
+        : gate(gate), hv(hv), n_tokens(n_tokens), two(two) {}
+
+    struct chunk_out {
+        ggml_tensor * conv_cell;
+        ggml_tensor * state_cell;
+        ggml_tensor * out;
+    };
+
+    chunk_out build_chunk(ggml_context * ctx, ggml_tensor * hist, ggml_tensor * state, ggml_tensor * conv_cache,
+            ggml_tensor * ssm_cache, ggml_tensor * conv_w, ggml_tensor * gamma, int idx) {
+        const int64_t C = 2*HK*S + hv*S;
+        const int64_t T = n_tokens;
+        const float eps = 1e-6f;
+
+        ggml_tensor * qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T);
+        ggml_format_name(qkv, "qkv_%d", idx);
+        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, hv, T, 1);
+        ggml_format_name(g, "g_%d", idx);
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, hv, T, 1);
+        ggml_format_name(beta, "beta_%d", idx);
+        ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S*hv, T);
+        ggml_format_name(z, "z_%d", idx);
+
+        // build_conv_state: the history and the chunk's inputs along time, the last 3 columns stored
+        ggml_tensor * x = ggml_concat(ctx, ggml_reshape_3d(ctx, hist, 3, C, 1), ggml_transpose(ctx, qkv), 0);
+        ggml_tensor * last = ggml_view_3d(ctx, x, 3, C, 1, x->nb[1], x->nb[2], ggml_row_size(x->type, T));
+        ggml_tensor * conv_cell = ggml_cpy(ctx, last, ggml_view_1d(ctx, conv_cache, 3*C, 0));
+
+        ggml_tensor * c = ggml_silu(ctx, ggml_ssm_conv(ctx, x, conv_w));
+        const size_t nb1 = ggml_row_size(c->type, C);
+        ggml_tensor * q = ggml_view_4d(ctx, c, S, HK, T, 1, ggml_row_size(c->type, S), nb1, nb1*T, 0);
+        ggml_tensor * k = ggml_view_4d(ctx, c, S, HK, T, 1, ggml_row_size(c->type, S), nb1, nb1*T,
+            ggml_row_size(c->type, HK*S));
+        ggml_tensor * v = ggml_view_4d(ctx, c, S, hv, T, 1, ggml_row_size(c->type, S), nb1, nb1*T,
+            ggml_row_size(c->type, 2*HK*S));
+        // build_gdn_l2_norm
+        q = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps/S), 1.0f/sqrtf((float) S));
+        k = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps/S), 1.0f/sqrtf((float) S));
+
+        ggml_tensor * s0 = ggml_reshape_4d(ctx, state, S, S, hv, 1);
+        ggml_tensor * r = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, s0, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * o = ggml_view_4d(ctx, r, S, hv, T, 1, ggml_row_size(r->type, S), ggml_row_size(r->type, S*hv),
+            ggml_row_size(r->type, S*hv*T), 0);
+        ggml_tensor * s1 = ggml_view_4d(ctx, r, S, S, hv, 1, ggml_row_size(r->type, S), ggml_row_size(r->type, S*S),
+            ggml_row_size(r->type, S*S*hv), ggml_row_size(r->type, S*hv*T));
+        ggml_tensor * state_cell = ggml_cpy(ctx, s1, ggml_view_1d(ctx, ssm_cache, S*S*hv, 0));
+
+        ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, o, eps), gamma);
+        ggml_tensor * z4 = ggml_reshape_4d(ctx, z, S, hv, T, 1);
+        ggml_tensor * out;
+        if (gate == 0) {
+            out = ggml_mul(ctx, normed, ggml_sigmoid(ctx, z4));
+        } else if (gate == 1) {
+            out = ggml_swiglu_split(ctx, z4, normed);
+        } else {
+            out = ggml_mul(ctx, normed, ggml_silu(ctx, z4));
+        }
+        return { conv_cell, state_cell, out };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t C = 2*HK*S + hv*S;
+        ggml_tensor * conv_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+        ggml_set_name(conv_w, "conv_w");
+        ggml_tensor * gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
+        ggml_set_name(gamma, "gamma");
+        ggml_tensor * conv_cache = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3*C);
+        ggml_set_name(conv_cache, "conv_cache");
+        ggml_tensor * ssm_cache = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S*S*hv);
+        ggml_set_name(ssm_cache, "ssm_cache");
+
+        const auto flat = [&](ggml_tensor * t) { return ggml_reshape_1d(ctx, t, ggml_nelements(t)); };
+        // the cells before the chain's output in the graph, as the models build them; a later chunk after it
+        const auto join = [&](const chunk_out & a, ggml_tensor * rest) {
+            ggml_tensor * tail = ggml_concat(ctx, flat(a.state_cell), flat(a.out), 0);
+            if (rest != nullptr) {
+                tail = ggml_concat(ctx, tail, rest, 0);
+            }
+            return ggml_concat(ctx, flat(a.conv_cell), tail, 0);
+        };
+        const chunk_out a = build_chunk(ctx, conv_cache, ssm_cache, conv_cache, ssm_cache, conv_w, gamma, 0);
+        if (!two) {
+            return join(a, nullptr);
+        }
+        // the second chunk reads the cells through the first one's stores
+        ggml_tensor * hist2 = a.conv_cell;
+        ggml_tensor * state2 = a.state_cell;
+        // its own pieces, built before the first chunk's join so that the first chunk's nodes come first
+        ggml_tensor * first = join(a, nullptr);
+        const chunk_out b = build_chunk(ctx, hist2, state2, conv_cache, ssm_cache, conv_w, gamma, 1);
+        return ggml_concat(ctx, first, join(b, nullptr), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr || t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (strncmp(t->name, "g_", 2) == 0) {
+                // the log decays a[h] * softplus(alpha + dt) of the models
+                init_tensor_uniform(t, -3.0f, -1e-3f);
+            } else if (strncmp(t->name, "beta_", 5) == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "gamma") == 0) {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else if (strncmp(t->name, "z_", 2) == 0) {
+                init_tensor_uniform(t, -3.0f, 3.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // The binary-factor (S1_32) routed experts of the Flash-Next student, built as the model builds them
 // (llm_build_factored_mm_id in src/llama-factored.h, then build_moe_ffn's gate/up views and SwiGLU): per bank the
 // experts' s_pre gathered and multiplied in, sign(V)^T, sign(U), the s_post gathered and multiplied in. At up to 16
@@ -16468,6 +16606,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int n : { 1, 4, 16 }) {
             test_cases.emplace_back(new test_moe_blob(type, type, type, false, 32, 8, 2048, 512, n));
         }
+    }
+    // the GDN layer of a prompt chunk (test_gdn_prompt): the three gate forms, 32 and 48 value heads, at 32 tokens
+    // (ggml-cuda's ops) and above (Basalt's prompt kernels: 33, whole 16-token chunks, a partial last chunk, a long
+    // chunk); and second chunks reading the cells the first wrote
+    for (int gate : { 0, 1, 2 }) {
+        for (int64_t hv : { 32, 48 }) {
+            for (int64_t n : { 32, 33, 64, 300 }) {
+                test_cases.emplace_back(new test_gdn_prompt(gate, hv, n));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_gdn_prompt(0, 32, 1024));
+    for (int gate : { 0, 1 }) {
+        test_cases.emplace_back(new test_gdn_prompt(gate, 32, 100, true));
+        test_cases.emplace_back(new test_gdn_prompt(gate, 48, 40, true));
     }
     // the fork's own block types on Basalt's grouped expert kernel (fork addition, basalt/glue/fork_fmts.cuh): gate, up
     // and down of one type at 1 and 16 tokens, and at 17 (ggml-cuda's path on the same blobs)
