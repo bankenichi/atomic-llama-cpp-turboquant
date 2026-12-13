@@ -59,11 +59,12 @@ void ggml_cuda_basalt_dense(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
 
 #if defined(GGML_CUDA_BASALT)
-    // Up to 8 columns (where dense_sk takes its dp4a tiles) on Basalt's shared int8-row MMVQ, native_i8row_mmvq
-    // (basalt/src/kernels/cuda/native_mmvq.cu, target kernels). It reads the row scales right after the codes, as a
-    // pack stores them: the loader creates a weight's scale tensor right after the weight, so their device copies
-    // are adjacent too. Checked here; dense_sk otherwise. Wider windows keep dense_sk's tensor-core form (prefill).
-    if (ncols <= 8 && K % 256 == 0 && ((uintptr_t) a->data & 3) == 0 && ggml_cuda_basalt_on(cc, "i8row")) {
+    // GGML_CUDA_BASALT_ON=i8row: up to 8 columns on Basalt's shared int8-row MMVQ, native_i8row_mmvq
+    // (basalt/src/kernels/cuda/native_mmvq.cu, target kernels), instead of dense_sk's dp4a tiles. Opt-in: on the pack's
+    // decode shapes it is slower than dense_sk except on the output head (docs/development/basalt-port.md, K1 step 4).
+    // It reads the row scales right after the codes, as a pack stores them: the loader creates a weight's scale tensor
+    // right after the weight, so their device copies are adjacent too. Checked here; dense_sk otherwise.
+    if (ncols <= 8 && K % 256 == 0 && ((uintptr_t) a->data & 3) == 0 && ggml_cuda_basalt_opt_in(cc, "i8row")) {
         if ((const char *) s->data == (const char *) a->data + n_out*K) {
             ggml_cuda_basalt_log_once("i8row", "native_i8row_mmvq runs %s, K %lld into %lld rows, %lld columns", a->name,
                 (long long) K, (long long) n_out, (long long) ncols);

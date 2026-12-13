@@ -8898,9 +8898,9 @@ struct test_moe_blob : public test_case {
 };
 
 // Row-scaled int8 rows (I8) whose FP32 row scales follow the codes in one allocation, as a .basalt pack and the model
-// loader place them: CUDA runs up to 8 columns on Basalt's shared native_i8row_mmvq (it reads the scales after the
-// codes), wider windows on dense_sk; the CPU its I8 dot. GGML_CUDA_BASALT_LOG=1 prints a line when the shared kernel
-// runs. Written by an AI agent (Claude Opus 5.5).
+// loader place them: with GGML_CUDA_BASALT_ON=i8row CUDA runs up to 8 columns on Basalt's shared native_i8row_mmvq (it reads
+// the scales after the codes), otherwise and wider on dense_sk; the CPU its I8 dot. GGML_CUDA_BASALT_LOG=1 prints a line
+// when the shared kernel runs. Written by an AI agent (Claude Opus 5.5).
 struct test_mul_mat_i8_rows : public test_case {
     const int64_t k;
     const int64_t m;
@@ -16278,7 +16278,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_I8, GGML_TYPE_F32, 136, 33, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, 2));
     }
     // int8 rows with their scales right after the codes (the pack's layout): up to 8 columns on Basalt's shared
-    // native_i8row_mmvq where its targets are built, 9 on dense_sk
+    // native_i8row_mmvq with GGML_CUDA_BASALT_ON=i8row where its targets are built, dense_sk otherwise and at 9
     for (int64_t k : {2048, 4096}) {
         for (int64_t m : {512, 136}) {
             for (int64_t n : {1, 3, 8, 9}) {

@@ -11,6 +11,14 @@
 // (a comma-separated list of mechanisms, or "all"; `name` is one mechanism, e.g. "wgemm").
 bool ggml_cuda_basalt_on(int cc, const char * name);
 
+// Whether GGML_CUDA_BASALT_OFF names this mechanism (or "all"), for the fork's additions on Basalt's frame that do not
+// need Basalt's targets and run on any NVIDIA device with dp4a.
+bool ggml_cuda_basalt_named_off(const char * name);
+
+// A mechanism that is off unless named in GGML_CUDA_BASALT_ON (a comma-separated list): one measured slower than the
+// kernel it would replace, kept for comparison. Also needs ggml_cuda_basalt_on(cc, name).
+bool ggml_cuda_basalt_opt_in(int cc, const char * name);
+
 // GGML_CUDA_BASALT_LOG=1: each mechanism says once, on stderr, that it runs and on what (stderr because the tools'
 // log levels may hide ggml's info lines, llama-server's among them). printf-style; `name` the mechanism.
 void ggml_cuda_basalt_log_once(const char * name, const char * fmt, ...);

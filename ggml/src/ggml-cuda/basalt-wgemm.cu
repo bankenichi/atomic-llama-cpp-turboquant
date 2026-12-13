@@ -35,6 +35,14 @@ void ggml_cuda_basalt_log_once(const char * name, const char * fmt, ...) {
     fflush(stderr);
 }
 
+bool ggml_cuda_basalt_named_off(const char * name) {
+    static const std::string off = [] {
+        const char * e = std::getenv("GGML_CUDA_BASALT_OFF");
+        return std::string(",") + (e ? e : "") + ",";
+    }();
+    return off.find(",all,") != std::string::npos || off.find(std::string(",") + name + ",") != std::string::npos;
+}
+
 bool ggml_cuda_basalt_on(int cc, const char * name) {
 #if defined(GGML_CUDA_BASALT) && defined(GGML_CUDA_BASALT_CC_MASK)
     // the compute capabilities Basalt's targets are built for (basalt/CMakeLists.txt): bit 0 12.0, bit 1 12.1
@@ -42,16 +50,20 @@ bool ggml_cuda_basalt_on(int cc, const char * name) {
     if (!built) {
         return false;
     }
-    static const std::string off = [] {
-        const char * e = std::getenv("GGML_CUDA_BASALT_OFF");
-        return std::string(",") + (e ? e : "") + ",";
-    }();
-    return off.find(",all,") == std::string::npos && off.find(std::string(",") + name + ",") == std::string::npos;
+    return !ggml_cuda_basalt_named_off(name);
 #else
     GGML_UNUSED(cc);
     GGML_UNUSED(name);
     return false;
 #endif
+}
+
+bool ggml_cuda_basalt_opt_in(int cc, const char * name) {
+    static const std::string on = [] {
+        const char * e = std::getenv("GGML_CUDA_BASALT_ON");
+        return std::string(",") + (e ? e : "") + ",";
+    }();
+    return on.find(std::string(",") + name + ",") != std::string::npos && ggml_cuda_basalt_on(cc, name);
 }
 
 #if !defined(GGML_CUDA_BASALT)
