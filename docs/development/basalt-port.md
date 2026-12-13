@@ -634,9 +634,9 @@ routed experts the gate/up/activation/down chain at 1-16 tokens, prefill the sam
 
 | Weight type | Decode product | Routed experts | Prefill GEMM | Measured on |
 |---|---|---|---|---|
-| `I8` (int8 rows, FP32 row scale; packs) | Basalt Qwen4 chain (`dense_sk`); shared `native_i8row_mmvq` opt-in, 5 % slower (step 4) | (no int8 experts) | Basalt Qwen4 chain (`dense_sk` tensor-core form) | Qwen4 pack |
-| `F8_E4M3` | Basalt shared (`window_gemm`) with a 16-row tile per SM, else ggml-cuda (measured faster there, step 2) | ggml-cuda | ggml-cuda (K2) | Qwen4 pack |
-| NVFP4 | ggml-cuda (K1 d: `native_mmvq` measured first) | Basalt shared (`native_expert_grouped`) | ggml-cuda (K2) | Qwen4 pack |
+| `I8` (int8 rows, FP32 row scale; packs) | Basalt Qwen4 chain (`dense_sk`); shared `native_i8row_mmvq` opt-in, 5 % slower (step 4) | (no int8 experts) | Basalt Qwen4 chain (`dense_sk` tensor-core form); shared `i8_gemm` opt-in (`i8prompt`, KLD above the floor, K2 step 2) | Qwen4 pack |
+| `F8_E4M3` | Basalt shared (`window_gemm`) with a 16-row tile per SM, else ggml-cuda (measured faster there, step 2) | ggml-cuda | Basalt shared (`fp8_gemm`) above 16 columns, row scales applied after (K2 step 2) | Qwen4 pack |
+| NVFP4 | ggml-cuda (K1 d: `native_mmvq` measured first) | Basalt shared (`native_expert_grouped`); at prompt widths shared `moe_fp4` with FP4 activations, opt-in (`a4prompt`), else ggml-cuda (K2 step 2) | ggml-cuda | Qwen4 pack |
 | Q8_0, Q5_0, Q2_K-Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, MXFP4, Q2_0 | ggml-cuda (K1 d) | Basalt shared, on a pack's blobs or the MoE cache's blob banks | ggml-cuda (K2) | Qwen3.6 Q8_0 GGUF; Flash-Next incumbent (IQ2/IQ3, Q2_0) |
 | Q5_1, IQ4_NL | ggml-cuda (K1 d) | Basalt shared as the down matrix; as gate/up, fork addition (Basalt's gate/up kernels instantiated for them in `fork_fmts.cuh`) | ggml-cuda (K2) | Flash-Next incumbent (IQ4_NL down); test-backend-ops |
 | Q4_0, Q4_1, Q1_0, PQ1_0, PQ2_0, PTQ1_0 | ggml-cuda (K1 d) | fork addition: Basalt's grouped kernel with the fork's formats (`basalt/glue/fork_fmts.cuh`) | ggml-cuda (K2) | test-backend-ops (no model here has them as routed experts) |
@@ -719,6 +719,85 @@ What this says for K2:
 Order of work, by measured gain: NVFP4 routed experts on `moe_fp4` (blob banks and stream ring entries, where the
 experts already are in Basalt's blob layout); the int8 and FP8 prompt GEMMs; the chunking; the DeltaNet prompt
 kernels.
+
+### K2, steps 1 and 2: Basalt's prompt GEMMs, and which are on by default
+
+Three products of Basalt's shared prefill layer, unchanged, behind matchers in the glue:
+
+- **NVFP4 routed experts** on `moe_fp4` (`run_batch`, TMA): gate and up with the SwiGLU and the pack's scales fused,
+  then down, one launch a layer and product over the ubatch (`basalt-experts.cu`). Basalt's kernel takes the
+  activations as FP4. The pack's graph asks for 8 bits, so the path runs only with `GGML_CUDA_BASALT_ON=a4prompt`.
+- **int8 projections** (`I8`) from 17 columns on `i8::gemm_segmented` (`basalt-dense.cu`), rows a multiple of 128.
+  It is opt-in with `GGML_CUDA_BASALT_ON=i8prompt`; `dense_sk` stays the default at every width.
+- **FP8 E4M3 projections** above 16 columns on `fp8::gemm` (`basalt-wgemm.cu`). It takes no scale, one scale for
+  the matrix (folded into the GEMM), or one per row. The pack's projections have row scales; those are applied after
+  the product by ggml-cuda's own scale pass. The path is on by default; `GGML_CUDA_BASALT_OFF=fp8prompt` turns it off.
+
+**Streamed experts read their scales on the card.** With `--moe-stream` the ring held the expert weights, but the
+scales were still read from the host tensors. The scheduler then cut the graph at every expert product: 122 splits
+for a 4,096-token ubatch against 2 now. That also hid the pattern from the expert matcher, which saw no computing
+node after the gate product. The ring now holds each streamed layer's scale rows beside its weights, and they are
+uploaded with them (`llama-moe-cache.cpp`, `build_stream` and `stream_begin`).
+
+**Numerics.** KLD on the pack's prompt: 2 chunks of 4,096 tokens at ubatch 4,096, streamed, the experts on the host.
+The base is every K2 path off (ggml-cuda's prompt products). A rerun of the base gives 0, which says the run is
+deterministic, not where the noise is. A floor at the same precision does: ggml-cuda alone at a smaller ubatch, with
+the same types but other tilings and reduction orders. Measured, the floor is 0.019.
+
+| Run | Mean KLD | 99.9 % | Same top token |
+|---|---:|---:|---:|
+| Base again | 0.0000 | 0.00005 | 99.98 % |
+| ggml-cuda alone, ubatch 2,048 (floor) | 0.0193 | 0.451 | 94.90 % |
+| ggml-cuda alone, ubatch 1,024 (floor) | 0.0191 | 0.521 | 94.24 % |
+| Default: FP8 prompt GEMM | 0.0191 | 0.512 | 94.28 % |
+| + int8 prompt GEMM (`i8prompt`) | 0.0246 | 0.542 | 92.97 % |
+| + FP4 experts (`a4prompt`) | 0.0548 | 1.859 | 89.74 % |
+| + both | 0.0602 | 1.440 | 89.89 % |
+| ggml-cuda's own 4-bit activations (`GGML_CUDA_MMQ_PREC=q4`), for scale | 0.0539 | 1.622 | 90.35 % |
+| ggml-cuda's chunked GDN (`GGML_CUDA_GDN_MMA=1`, upstream's, opt-in), for scale | 0.0179 | 0.472 | 94.36 % |
+
+The FP8 GEMM sits on the floor, so it is on by default. The int8 GEMM is above it: Basalt rounds a token's 2,048
+activations under one scale, where `dense_sk` reads q8_1 with one scale per 32. The FP4 experts are a 4-bit step,
+the same size as ggml-cuda's own W4A4. Both stay opt-in.
+
+**Speed.** Prefill tok/s on the bench fixtures, the best prefill row (ub 4096, `--moe-stream`, `--moe-host-op`,
+page-locked), one launch per row. Two repeats in the same job spread 2-5 %; another job measured the same default at
+3,907-4,268.
+
+| Row | 16k | 64k | Card peak |
+|---|---:|---:|---:|
+| K2 off | 4,364 / 4,469 | 4,097 / 4,179 | 14,316-14,680 MiB |
+| Default (FP8 prompt GEMM) | 4,363 | 4,227 | 14,376 MiB |
+| + `i8prompt` | 4,686 | 4,475 | 14,350 MiB |
+| + `a4prompt` | 4,868 | 4,793 | 14,447 MiB |
+| + both | 5,310 / 5,523 | 5,058 / 5,125 | 14,315-14,461 MiB |
+| Basalt v0.7.2 | 19,481 | 16,852 | 14,995 MiB |
+
+**Where a ubatch's time goes now** (`GGML_CUDA_OP_TIMING`, ms per 4,096-token ubatch over the first 20k tokens of the
+64k fixture, the same row; the timer's events cost some speed):
+
+| Part | K2 off | Both opt-ins |
+|---|---:|---:|
+| Routed experts (`MUL_MAT_ID`) | 147 | 46 |
+| FP8 hyper-connection projections (K 256 ↔ 8192 rows) | 102 | 77 |
+| int8 projections | 96 | 51 |
+| Attention (`FLASH_ATTN_EXT`; 364 ms at 40-60k depth) | 84 | 83 |
+| Gated DeltaNet (the op 47, its conv 40) | 87 | 86 |
+| Hyper-connection mixing and norms (`DSV4_HC_PRE`, `RMS_NORM`, BF16 8192×4, the FP8 row scales) | 114 | 114 |
+| Waits on the stream (`MOE_HOST`) | < 4 | < 4 |
+| All timed kernels | 762 | 576 |
+
+### K2, step 3: the chunking, deferred
+
+The copies are hidden. The stream waits take under 1 % of the kernel time. A ubatch copies about 10.6 GB, the
+experts not in cached slots; at the 34.5 GB/s the trace above measured, that is 0.31 s, against 0.58-0.76 s of
+kernels. Basalt's chunk of 16k tokens copies each expert once rather than four times. That pays only once the
+kernels fall below the copies, so the chunking (and the slot lending that funds its buffers) waits for that.
+
+The chunked MMA GDN kernel already in ggml-cuda (upstream's, opt-in) was measured in passing. On the pack it takes
+the op from 23.3 to 20.0 ms per graph, under 1 % of a ubatch, at the KLD floor. Basalt's `gdn_prompt.cu` fuses the
+conv, the q/k norms, the recurrence and the closing gated norm (about 70 ms for 16k against the fork's 360 in the
+trace above). It is step 4.
 
 ## Not yet ported
 
