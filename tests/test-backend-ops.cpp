@@ -8718,6 +8718,183 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// A routed-expert FFN over one blob per expert: gate rows, up rows, down rows, and with a NVFP4 gate a 16-byte tail
+// holding the three weight scales (gate, up, down, 0), the experts `stride` bytes apart. A .basalt pack's expert
+// tensors and the MoE cache's blob banks have this layout. Where the Basalt targets are built, CUDA runs MUL_MAT_ID
+// (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down) at up to 16 tokens on Basalt's grouped expert kernel
+// (ggml-cuda/basalt-experts.cu) and, with GGML_CUDA_BASALT_LOG=1, prints one line saying so; the CPU runs the four ops.
+// Written by an AI agent (Claude Opus 5.5).
+struct test_moe_blob : public test_case {
+    const ggml_type type_gu;
+    const ggml_type type_up;
+    const ggml_type type_d;
+    const bool      gelu;
+    const int       n_mats;
+    const int       n_used;
+    const int64_t   n_embd;
+    const int64_t   n_ff;
+    const int       n_tokens;
+
+    size_t off_up = 0, off_down = 0, bytes = 0, stride = 0;
+
+    std::string vars() override {
+        return VARS_TO_STR9(type_gu, type_up, type_d, gelu, n_mats, n_used, n_embd, n_ff, n_tokens);
+    }
+    std::string op_desc(ggml_tensor *) override { return "MOE_BLOB"; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    // two products with 8-bit activations on both backends, as test_mul_mat_id
+    double max_nmse_err() override { return 5e-4; }
+
+    test_moe_blob(ggml_type type_gu, ggml_type type_up, ggml_type type_d, bool gelu, int n_mats, int n_used,
+            int64_t n_embd, int64_t n_ff, int n_tokens)
+        : type_gu(type_gu), type_up(type_up), type_d(type_d), gelu(gelu), n_mats(n_mats), n_used(n_used),
+          n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens) {
+        GGML_ASSERT(n_used <= n_mats);
+        off_up   = (size_t) n_ff*ggml_row_size(type_gu, n_embd);
+        off_down = off_up + (size_t) n_ff*ggml_row_size(type_up, n_embd);
+        bytes    = off_down + (size_t) n_embd*ggml_row_size(type_d, n_ff) + (type_gu == GGML_TYPE_NVFP4 ? 16 : 0);
+        // the MoE cache's stride (Basalt's native_expert_stride): whole Q8_0 / NVFP4 blocks and whole 16 bytes
+        const size_t blk = type_gu == GGML_TYPE_Q8_0 || type_gu == GGML_TYPE_NVFP4 ? ggml_type_size(type_gu) : 1;
+        size_t a = blk, b = 16;
+        while (b != 0) {
+            const size_t r = a % b;
+            a = b;
+            b = r;
+        }
+        const size_t unit = blk/a*16;
+        stride = (bytes + unit - 1)/unit*unit;
+    }
+
+    ggml_tensor * expert_view(ggml_context * ctx, ggml_tensor * blob, ggml_type type, int64_t ne0, int64_t ne1, size_t offs) {
+        ggml_tensor * t = ggml_new_tensor_3d(ctx, type, ne0, ne1, n_mats);
+        t->nb[2]     = stride;
+        t->nb[3]     = stride*n_mats;
+        t->view_src  = blob;
+        t->view_offs = offs;
+        return t;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_w) override {
+        ggml_tensor * blob = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I8, stride, n_mats);
+        ggml_set_name(blob, "blob");
+        ggml_tensor * gate_w = expert_view(ctx_w, blob, type_gu, n_embd, n_ff, 0);
+        ggml_set_name(gate_w, "gate_w");
+        ggml_tensor * up_w = expert_view(ctx_w, blob, type_up, n_embd, n_ff, off_up);
+        ggml_set_name(up_w, "up_w");
+        ggml_tensor * down_w = expert_view(ctx_w, blob, type_d, n_ff, n_embd, off_down);
+        ggml_set_name(down_w, "down_w");
+
+        ggml_tensor * s[3] = { nullptr, nullptr, nullptr };
+        const ggml_type types[3] = { type_gu, type_up, type_d };
+        for (int i = 0; i < 3; ++i) {
+            if (ggml_needs_scale(types[i])) {
+                s[i] = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, n_mats);
+                ggml_format_name(s[i], "scale_%d", i);
+            }
+        }
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * g = ggml_mul_mat_id_ext(ctx, gate_w, x, ids, s[0], nullptr);
+        ggml_tensor * u = ggml_mul_mat_id_ext(ctx, up_w, x, ids, s[1], nullptr);
+        ggml_tensor * h = gelu ? ggml_geglu_split(ctx, g, u) : ggml_swiglu_split(ctx, g, u);
+        ggml_tensor * out = ggml_mul_mat_id_ext(ctx, down_w, h, ids, s[2], nullptr);
+        // 8-bit activations (Basalt's q8_1 rows; ggml-cuda would take 4-bit ones for the FP4 types on Blackwell)
+        for (ggml_tensor * mm : { g, u, out }) {
+            ggml_prec_set_src(mm, GGML_PREC_Q8, 1);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // every expert's blob: random rows quantized in place, the NVFP4 tail, and the scale tensors equal to the tail
+    void init_blob(ggml_context * ctx, ggml_tensor * blob) {
+        std::vector<uint8_t> data(ggml_nbytes(blob), 0);
+        std::vector<float> scales[3];
+        std::random_device rd;
+        std::vector<uint32_t> seeds(n_mats);
+        for (int e = 0; e < n_mats; ++e) {
+            seeds[e] = rd();
+            for (auto & sc : scales) {
+                sc.push_back(0.5f + (float) (seeds[e] % 1000)/1000.0f);
+                seeds[e] = seeds[e]*1664525u + 1013904223u;
+            }
+        }
+        auto fill = [&](int e) {
+            std::default_random_engine gen(seeds[e]);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            uint8_t * base = data.data() + (size_t) e*stride;
+            auto quantize = [&](ggml_type type, int64_t rows, int64_t cols, uint8_t * dst) {
+                std::vector<float> f((size_t) rows*cols);
+                for (float & v : f) {
+                    v = dist(gen);
+                }
+                std::vector<float> im(cols, 1.0f);
+                ggml_quantize_chunk(type, f.data(), dst, 0, rows, cols, im.data());
+            };
+            quantize(type_gu, n_ff, n_embd, base);
+            quantize(type_up, n_ff, n_embd, base + off_up);
+            quantize(type_d, n_embd, n_ff, base + off_down);
+            if (type_gu == GGML_TYPE_NVFP4) {
+                const ggml_type types[3] = { type_gu, type_up, type_d };
+                float tail[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+                for (int i = 0; i < 3; ++i) {
+                    if (types[i] == GGML_TYPE_NVFP4) {
+                        tail[i] = scales[i][e];
+                    }
+                }
+                memcpy(base + bytes - sizeof(tail), tail, sizeof(tail));
+            }
+        };
+        std::vector<std::future<void>> tasks;
+        for (int e = 0; e < n_mats; ++e) {
+            tasks.push_back(std::async(std::launch::async, fill, e));
+        }
+        for (auto & t : tasks) {
+            t.get();
+        }
+        ggml_backend_tensor_set(blob, data.data(), 0, data.size());
+        for (int i = 0; i < 3; ++i) {
+            if (ggml_tensor * s = ggml_get_tensor(ctx, ("scale_" + std::to_string(i)).c_str())) {
+                ggml_backend_tensor_set(s, scales[i].data(), 0, n_mats*sizeof(float));
+            }
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr || strncmp(t->name, "scale_", 6) == 0) {
+                continue; // written with the blob
+            }
+            if (strcmp(t->name, "blob") == 0) {
+                init_blob(ctx, t);
+            } else if (t->type == GGML_TYPE_I32) {
+                // distinct experts per token, any of the n_mats
+                std::vector<int32_t> all(n_mats);
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    for (int i = 0; i < n_mats; ++i) {
+                        all[i] = i;
+                    }
+                    std::shuffle(all.begin(), all.end(), rng);
+                    ggml_backend_tensor_set(t, all.data(), r*t->nb[1], t->ne[0]*sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -16045,6 +16222,41 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1},
                     {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, scale_gran));
             }
+        }
+    }
+    // routed experts over Basalt-layout blobs (test_moe_blob): each type Basalt's grouped expert kernel takes as gate, up
+    // and down, at 1 and 16 tokens; the types it takes only as down, in the usual recipes' mixes; a gate/up mix (the gu2
+    // kernels, n_embd 2560 only; at 512 ggml-cuda's path); GEGLU; 17 tokens (ggml-cuda's path); and the 35B-A3B experts'
+    // shape (2048 x 512) for NVFP4, Q8_0 and IQ3_XXS
+    for (ggml_type type : { GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+                            GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S,
+                            GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ1_M, GGML_TYPE_MXFP4,
+                            GGML_TYPE_NVFP4, GGML_TYPE_Q2_0 }) {
+        for (int n : { 1, 16 }) {
+            test_cases.emplace_back(new test_moe_blob(type, type, type, false, 16, 4, 512, 256, n));
+        }
+    }
+    for (const auto & tt : std::vector<std::array<ggml_type, 3>>{
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }, { GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 },
+            { GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL }, { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS },
+            { GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_Q8_0 } }) {
+        for (int n : { 1, 16 }) {
+            test_cases.emplace_back(new test_moe_blob(tt[0], tt[1], tt[2], false, 16, 4, 512, 256, n));
+        }
+    }
+    for (int n : { 1, 16 }) {
+        test_cases.emplace_back(new test_moe_blob(GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS, false, 16, 4, 2560, 512, n));
+    }
+    test_cases.emplace_back(new test_moe_blob(GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS, false, 16, 4, 512, 256, 16));
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_NVFP4 }) {
+        for (int n : { 1, 16 }) {
+            test_cases.emplace_back(new test_moe_blob(type, type, type, true, 16, 4, 512, 256, n));
+        }
+    }
+    test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 16, 4, 512, 256, 17));
+    for (ggml_type type : { GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_IQ3_XXS }) {
+        for (int n : { 1, 4, 16 }) {
+            test_cases.emplace_back(new test_moe_blob(type, type, type, false, 32, 8, 2048, 512, n));
         }
     }
     // scaled weights sliced out of a larger tensor

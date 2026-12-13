@@ -9,6 +9,7 @@
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/basalt-dense.cuh"
 #include "ggml-cuda/basalt-wgemm.cuh"
+#include "ggml-cuda/basalt-experts.cuh"
 #include "ggml-cuda/mul-gathered.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -3915,6 +3916,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             *cuda_ctx, node, rms, (float *) row_scale_ptr->get());
                         gb10_virtual_rms.push_back({ mul, node, weight, consumer_type, row_scale_ptr, consumers });
                         i += 2;
+                        continue;
+                    }
+                }
+
+                // a routed-expert FFN (gate, up, GLU, down) over expert blobs on Basalt's grouped expert kernel
+                // (basalt-experts.cu)
+                if (node->op == GGML_OP_MUL_MAT_ID && !is_concurrent_event_active) {
+                    const int consumed = ggml_cuda_basalt_try_experts(*cuda_ctx, cgraph, i);
+                    if (consumed > 0) {
+                        i += consumed - 1;
                         continue;
                     }
                 }
