@@ -1,6 +1,7 @@
-// Glue (round K1 of the Basalt port): ggml's MUL_MAT of FP8 E4M3 weights at decode widths on Basalt's window_gemm.
-// Written for the fork; the kernels are Basalt's shared layer, unchanged (basalt/src/kernels/cuda/window_gemm*.cu,
-// target ggml-basalt-window-gemm; src/basalt/PORTED.md).
+// Glue (rounds K1 and K2 of the Basalt port): ggml's MUL_MAT of FP8 E4M3 weights at decode widths on Basalt's
+// window_gemm, and at prompt widths on its FP8 prompt GEMM. Written for the fork; the kernels are Basalt's shared layer,
+// unchanged (basalt/src/kernels/cuda/window_gemm*.cu, target ggml-basalt-window-gemm; basalt/src/prefill/fp8_gemm.cu,
+// target ggml-basalt-prefill-fp8; src/basalt/PORTED.md).
 
 #include "basalt-wgemm.cuh"
 
@@ -70,12 +71,16 @@ bool ggml_cuda_basalt_opt_in(int cc, const char * name) {
 
 bool ggml_cuda_basalt_wgemm_supported(const ggml_tensor *, int) { return false; }
 void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("window_gemm: not built"); }
+bool ggml_cuda_basalt_fp8_prompt_supported(const ggml_tensor *, int) { return false; }
+void ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("fp8 prompt GEMM: not built"); }
 
 #else
 
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/prefill/fp8_gemm.hpp"
 
-namespace wg = basalt::kernels::wgemm;
+namespace wg  = basalt::kernels::wgemm;
+namespace f8p = basalt::prefill::fp8;
 
 // a decode window: Basalt's window_gemm takes up to 16 activation rows a group (window_gemm.hpp)
 static constexpr int64_t k_basalt_wgemm_max_cols = 16;
@@ -152,6 +157,61 @@ void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
     // FP8 keeps the whole K in each block: no split-K workspace
     wg::gemm(c, act.get(), T, wg::Workspace{}, stream);
+}
+
+bool ggml_cuda_basalt_fp8_prompt_supported(const ggml_tensor * op, int cc) {
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    if (op->op != GGML_OP_MUL_MAT || a->type != GGML_TYPE_F8_E4M3 || b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_cuda_basalt_on(cc, "fp8prompt")) {
+        return false;
+    }
+    // whole 128-row tiles, 16-byte weight rows (K a multiple of 64), the matrix 2D and row-major
+    const int64_t K = a->ne[0], rows = a->ne[1];
+    if (K % 64 != 0 || rows % 128 != 0 || a->ne[2] != 1 || a->ne[3] != 1 || !ggml_is_contiguous(a) ||
+            ((uintptr_t) a->data & 15) != 0) {
+        return false;
+    }
+    // a prompt chunk: more columns than window_gemm's; F32 rows of K values, a 3D/4D src1 flattened when contiguous
+    const int64_t T = b->ne[1]*b->ne[2]*b->ne[3];
+    if (T <= k_basalt_wgemm_max_cols || b->nb[0] != sizeof(float) || ((b->ne[2] > 1 || b->ne[3] > 1) && !ggml_is_contiguous(b)) ||
+            !ggml_is_contiguous(op) || ((uintptr_t) op->data & 7) != 0) {
+        return false;
+    }
+    // the activations rounded to 8 bits, as ggml-cuda's FP8 path does: not where the graph asks for more, nor for F32
+    // accumulation (ggml-cuda then takes cuBLAS's F32 product)
+    const ggml_prec p = ggml_prec_get_src(op, 1);
+    if ((p != GGML_PREC_UNDEFINED && p != GGML_PREC_Q8) || ggml_prec_get_acc(op) == GGML_PREC_F32) {
+        return false;
+    }
+    // the weight scale: none or one for the matrix (fp8::gemm's w_scale); no activation scale
+    const ggml_tensor * s = ggml_get_src_scale(op, 0);
+    if (s != nullptr && (s->type != GGML_TYPE_F32 || ggml_nelements(s) != 1)) {
+        return false;
+    }
+    return ggml_get_src_scale(op, 1) == nullptr;
+}
+
+void ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    const ggml_tensor * s = ggml_get_src_scale(dst, 0);
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t K    = a->ne[0];
+    const int64_t rows = a->ne[1];
+    const int64_t T    = b->ne[1]*b->ne[2]*b->ne[3];
+    ggml_cuda_basalt_log_once("fp8prompt", "fp8 gemm runs FP8 E4M3 %s, K %lld into %lld rows, %lld columns", a->name,
+        (long long) K, (long long) rows, (long long) T);
+
+    // the activations as E4M3 rows with one FP32 scale each (rows of src1 nb[1] apart; contiguous when flattened)
+    const int64_t ld = b->ne[2] == 1 && b->ne[3] == 1 ? (int64_t) (b->nb[1]/sizeof(float)) : K;
+    ggml_cuda_pool_alloc<char> act(ctx.pool(), f8p::act_bytes(T, K));
+    f8p::quantize((const float *) b->data, T, K, ld, act.get(), stream);
+    f8p::gemm((const uint8_t *) a->data, rows, K, s != nullptr ? (const float *) s->data : nullptr, act.get(), T,
+        dst->data, rows, f8p::Epilogue::Store, stream);
 }
 
 #endif // GGML_CUDA_BASALT

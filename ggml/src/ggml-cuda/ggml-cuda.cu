@@ -2986,9 +2986,14 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_cuda_basalt_dense(ctx, dst);
                     break;
                 }
-                // FP8 E4M3 weights at decode widths on Basalt's window_gemm, the weight scale folded in (basalt-wgemm.cu)
+                // FP8 E4M3 weights at decode widths on Basalt's window_gemm, at prompt widths on its FP8 prompt GEMM, the
+                // weight scale folded in (basalt-wgemm.cu)
                 if (ggml_cuda_basalt_wgemm_supported(dst, ggml_cuda_info().devices[ctx.device].cc)) {
                     ggml_cuda_basalt_wgemm(ctx, dst);
+                    break;
+                }
+                if (ggml_cuda_basalt_fp8_prompt_supported(dst, ggml_cuda_info().devices[ctx.device].cc)) {
+                    ggml_cuda_basalt_fp8_prompt(ctx, dst);
                     break;
                 }
                 const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);

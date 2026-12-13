@@ -2,8 +2,10 @@
 // runs it on Basalt's dense_sk with the scale folded in) against the Q8_0 form of the same rows (block scale 1.0, the
 // row scale applied after the product) on the same GPU backend, and both against a double-precision reference over the
 // q8_1 activations both forms quantize to, with their scale as half (as mmvq and dense_sk keep it) and as float (as
-// MMQ does). The shapes are Swift-Qwen4-35B-A3B's int8 projections; 1 to 8 columns take dense_sk's dp4a tiles, wider
-// windows its tensor-core form. Prints each form's relative RMS error against both references and the largest relative
+// MMQ does), and against a third over Basalt's int8 rows (one scale a token, amax / 127: the I8 form's activations on
+// Basalt's int8 prompt GEMM, which ggml-cuda takes from 17 columns for rows a multiple of 128). The shapes are
+// Swift-Qwen4-35B-A3B's int8 projections; 1 to 8 columns take dense_sk's dp4a tiles, wider windows its tensor-core
+// form or the prompt GEMM. Prints each form's relative RMS error against the references and the largest relative
 // difference between the forms. Exits 0 (skipped) without a GPU that takes the op.
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -26,7 +28,7 @@ struct shape {
 // K, rows, columns: the 8192-row qkv, the 512-row shared-expert gate/up, the 2048-row outputs (K 4096), 4096-row gate,
 // and the 248,320-row head; 1 to 9 columns (decode windows) and 16 to 512 (prompt ubatches)
 const shape kShapes[] = {
-    {2048, 8192, 1}, {2048, 8192, 4}, {2048, 8192, 128},
+    {2048, 8192, 1}, {2048, 8192, 4}, {2048, 8192, 17}, {2048, 8192, 128},
     {2048, 512, 4},  {2048, 512, 512},
     {4096, 2048, 4}, {4096, 2048, 512},
     {2048, 4096, 4}, {2048, 4096, 9},
@@ -54,9 +56,25 @@ void q8_1_ref(const float * x, int K, std::vector<int8_t> & q, std::vector<doubl
     }
 }
 
-// each form's relative RMS error against the reference with the activation scale as half [0] and as float [1]
+// Basalt's int8 rows (basalt/prefill/i8_rows.cuh): s = amax / 127 over the token's K values, q = rint(x * (127 / amax))
+// clamped to +-127; the product scales the exact int32 sum once
+void i8_row_ref(const float * x, int K, std::vector<int8_t> & q, double & s) {
+    q.resize(K);
+    float amax = 0.0f;
+    for (int i = 0; i < K; ++i) {
+        amax = std::max(amax, std::fabs(x[i]));
+    }
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    for (int i = 0; i < K; ++i) {
+        q[i] = (int8_t) std::max(-127.0f, std::min(127.0f, std::nearbyint(x[i] * inv)));
+    }
+    s = amax / 127.0f;
+}
+
+// each form's relative RMS error against the reference with the q8_1 activation scale as half [0], as float [1], and
+// against Basalt's int8 rows [2]
 struct result {
-    double err_i8[2] = {0, 0}, err_q8[2] = {0, 0}, max_rel_diff = 0;
+    double err_i8[3] = {0, 0, 0}, err_q8[3] = {0, 0, 0}, max_rel_diff = 0;
 };
 
 bool run(ggml_backend_t backend, const shape & s, result & r, bool & supported) {
@@ -114,32 +132,39 @@ bool run(ggml_backend_t backend, const shape & s, result & r, bool & supported) 
     ggml_backend_tensor_get(yi, oi.data(), 0, ggml_nbytes(yi));
     ggml_backend_tensor_get(yq, oq.data(), 0, ggml_nbytes(yq));
 
-    double se_i[2] = {0, 0}, se_q[2] = {0, 0}, ss = 0, ref_max = 0;
-    std::vector<int8_t> q;
+    double se_i[3] = {0, 0, 0}, se_q[3] = {0, 0, 0}, ss = 0, ref_max = 0;
+    std::vector<int8_t> q, qr;
     std::vector<double> d16, d32;
-    std::vector<double> ref16(s.N), ref32(s.N);
+    std::vector<double> ref[3] = { std::vector<double>(s.N), std::vector<double>(s.N), std::vector<double>(s.N) };
     for (int c = 0; c < s.cols; ++c) {
         q8_1_ref(x.data() + (size_t) c * s.K, s.K, q, d16, d32);
+        double sr = 0;
+        i8_row_ref(x.data() + (size_t) c * s.K, s.K, qr, sr);
         for (int n = 0; n < s.N; ++n) {
             const int8_t * wr = w.data() + (size_t) n * s.K;
             double acc16 = 0, acc32 = 0;
+            int64_t dot_row = 0;
             for (int b = 0; b < s.K / 32; ++b) {
                 int64_t dot = 0;
-                for (int i = 0; i < 32; ++i) dot += (int64_t) wr[b*32 + i] * q[b*32 + i];
+                for (int i = 0; i < 32; ++i) {
+                    dot     += (int64_t) wr[b*32 + i] * q[b*32 + i];
+                    dot_row += (int64_t) wr[b*32 + i] * qr[b*32 + i];
+                }
                 acc16 += d16[b] * (double) dot;
                 acc32 += d32[b] * (double) dot;
             }
-            ref16[n] = acc16 * sc[n];
-            ref32[n] = acc32 * sc[n];
-            ref_max = std::max(ref_max, std::fabs(ref16[n]));
+            ref[0][n] = acc16 * sc[n];
+            ref[1][n] = acc32 * sc[n];
+            ref[2][n] = (double) dot_row * sr * sc[n];
+            ref_max = std::max(ref_max, std::fabs(ref[0][n]));
         }
         for (int n = 0; n < s.N; ++n) {
             const double a = oi[(size_t) c * s.N + n], b = oq[(size_t) c * s.N + n];
-            se_i[0] += (a - ref16[n]) * (a - ref16[n]);
-            se_i[1] += (a - ref32[n]) * (a - ref32[n]);
-            se_q[0] += (b - ref16[n]) * (b - ref16[n]);
-            se_q[1] += (b - ref32[n]) * (b - ref32[n]);
-            ss      += ref16[n] * ref16[n];
+            for (int k = 0; k < 3; ++k) {
+                se_i[k] += (a - ref[k][n]) * (a - ref[k][n]);
+                se_q[k] += (b - ref[k][n]) * (b - ref[k][n]);
+            }
+            ss += ref[0][n] * ref[0][n];
         }
     }
     for (int c = 0; c < s.cols; ++c) {
@@ -148,7 +173,7 @@ bool run(ggml_backend_t backend, const shape & s, result & r, bool & supported) 
             r.max_rel_diff = std::max(r.max_rel_diff, std::fabs(a - b) / ref_max);
         }
     }
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 3; ++k) {
         r.err_i8[k] = std::sqrt(se_i[k] / ss);
         r.err_q8[k] = std::sqrt(se_q[k] / ss);
     }
@@ -171,11 +196,13 @@ int main() {
         return 0;
     }
     std::printf("backend %s\n", ggml_backend_name(backend));
-    // both forms quantize the activations to the same q8_1 codes and take exact int32 dots; only the float sums' order
-    // and the precision of the activation scale (half or float, see q8_1_ref) differ, so each form is within float
-    // rounding of one of the two references (the bound allows the rare q8_1 code that a fast-math division rounds the
-    // other way)
+    // each form quantizes the activations to the codes of one reference (q8_1 for Q8_0 and for I8 below 17 columns or
+    // with GGML_CUDA_BASALT_OFF=i8prompt, Basalt's int8 rows for I8 on its prompt GEMM) and takes exact int32 dots; only
+    // the float sums' order and the precision of the activation scale (half or float, see q8_1_ref) differ, so each form
+    // is within float rounding of one reference (the bound allows the rare code that a fast-math division rounds the
+    // other way). The I8 form's line names the reference it matches; GGML_CUDA_BASALT_LOG=1 names the kernels
     const double kBound = 1e-5;
+    const char * kRefName[3] = { "q8_1 half", "q8_1 float", "int8 rows" };
     int failed = 0, run_n = 0;
     for (const shape & s : kShapes) {
         result r;
@@ -189,11 +216,13 @@ int main() {
             continue;
         }
         ++run_n;
-        const bool ok = std::min(r.err_i8[0], r.err_i8[1]) <= kBound && std::min(r.err_q8[0], r.err_q8[1]) <= kBound;
+        const int i8_ref = (int) (std::min_element(r.err_i8, r.err_i8 + 3) - r.err_i8);
+        const bool ok = r.err_i8[i8_ref] <= kBound && std::min(r.err_q8[0], r.err_q8[1]) <= kBound;
         failed += ok ? 0 : 1;
-        std::printf("K %5d  N %6d  cols %3d: rel RMS vs reference (half / float act. scale) I8 %.2e / %.2e, "
-            "Q8_0 %.2e / %.2e; max |I8 - Q8_0| / max|ref| %.2e  %s\n", s.K, s.N, s.cols, r.err_i8[0], r.err_i8[1],
-            r.err_q8[0], r.err_q8[1], r.max_rel_diff, ok ? "OK" : "FAIL");
+        std::printf("K %5d  N %6d  cols %3d: rel RMS vs reference (q8_1 half / q8_1 float / int8 rows) I8 %.2e / %.2e / "
+            "%.2e (%s), Q8_0 %.2e / %.2e / %.2e; max |I8 - Q8_0| / max|ref| %.2e  %s\n", s.K, s.N, s.cols, r.err_i8[0],
+            r.err_i8[1], r.err_i8[2], kRefName[i8_ref], r.err_q8[0], r.err_q8[1], r.err_q8[2], r.max_rel_diff,
+            ok ? "OK" : "FAIL");
     }
     ggml_backend_free(backend);
     if (run_n == 0) {

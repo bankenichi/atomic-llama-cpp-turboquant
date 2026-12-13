@@ -16402,9 +16402,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // int8 rows with their scales right after the codes (the pack's layout): up to 8 columns on Basalt's shared
     // native_i8row_mmvq with GGML_CUDA_BASALT_ON=i8row where its targets are built, dense_sk otherwise and at 9
+    // and at prompt widths (17 columns or more): CUDA runs Basalt's int8 prompt GEMM (gemm_segmented, the activations
+    // rounded to int8 per row) where its targets are built and the rows are a multiple of 128 (512), dense_sk else (136)
     for (int64_t k : {2048, 4096}) {
         for (int64_t m : {512, 136}) {
-            for (int64_t n : {1, 3, 8, 9}) {
+            for (int64_t n : {1, 3, 8, 9, 17, 128, 512}) {
                 test_cases.emplace_back(new test_mul_mat_i8_rows(k, m, n));
             }
         }
@@ -16416,6 +16418,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{8192, 256}, {256, 8192}, {144, 384}}) {
         for (int64_t n : {1, 3, 8, 16, 17}) {
             for (int scale_gran : {1, 2}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1},
+                    {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, scale_gran));
+            }
+        }
+    }
+    // and at prompt widths: CUDA runs Basalt's FP8 prompt GEMM where its targets are built (more than 16 columns, K a
+    // multiple of 64, the rows a multiple of 128, no scale or one per tensor; the activations rounded to E4M3 per row),
+    // ggml-cuda's own path for a scale per row. The 17-column cases above take it too
+    for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{8192, 256}, {256, 8192}, {2048, 2048}}) {
+        for (int64_t n : {64, 512}) {
+            for (int scale_gran : {0, 1, 2}) {
                 test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1},
                     {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, scale_gran));
             }
