@@ -117,6 +117,18 @@ and the function that scales it with the link speed.
 | `src/models/qwen4exp/load/helpers.hpp` | `src/models/qwen4exp/load/helpers.hpp` | only `stream_all_min_for_gbps` |
 | `src/models/qwen4exp/load/helpers.cpp` | `src/models/qwen4exp/load/helpers.cpp` | only `stream_all_min_for_gbps`, with its comment |
 
+Round K1, Basalt's decode kernels inside ggml-cuda. ggml does not include from `src/`, so these files keep Basalt's paths
+under `ggml/src/ggml-cuda/basalt/` (`include/` and `src/`); `log.hpp` and `format_check.hpp` there are copies of the
+files above.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/kernels/pdl.hpp` | `include/basalt/kernels/pdl.hpp` | none |
+| `include/basalt/log.hpp` | `include/basalt/log.hpp` | none |
+| `include/basalt/platform/format_check.hpp` | `include/basalt/platform/format_check.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/dense_tc.hpp` | `include/basalt/models/qwen4exp/kernels/dense_tc.hpp` | `dense_sk` takes optional row-scale pointers (default null: the scales right after the codes, as in Basalt) |
+| `src/models/qwen4exp/kernels/dense_sk.cu` | `src/models/qwen4exp/kernels/dense_sk.cu` | the kernels take the optional row-scale pointers; the unused include of `native_mmvq.hpp` left out; the dp4a tile kernel traps below sm_61 and the tensor-core form below sm_80 (guards only; the glue does not launch them there) |
+
 The target `llama-basalt-port` builds the reader and the platform files, and `llama-basalt-cpu` the expert pool and its
 kernels, as C++20 as Basalt does. libllama stays C++17, so the headers it includes keep to C++17. `llama-basalt-cpu` is
 built on x86-64 only, with Basalt's per-file vector-extension flags, and only when the compiler takes them; elsewhere
