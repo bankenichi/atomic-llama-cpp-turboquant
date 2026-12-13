@@ -1,7 +1,9 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
 // file src/kernels/cuda/iq_kernels.cu. Copyright (c) 2026 Jesús Gulfo. MIT License; see licenses/LICENSE-basalt.
 // Basalt credits ggml and llama.cpp (https://github.com/ggml-org/ggml, MIT) for kernels adapted in src/kernels/cuda/; see licenses/THIRD_PARTY_LICENSES-basalt.
-// Changes in this port: none.
+// Changes in this port: one hook for the fork's own block types (glue/fork_fmts.cuh, under BASALT_FORK_FMTS): the
+// format lists GU_FMTS and D_FMTS, iq_row_bytes and native_expert_supported also take that file's formats (see
+// src/basalt/PORTED.md).
 // src/kernels/cuda/iq_kernels.cu - see include/basalt/kernels/iq_kernels.hpp.
 //
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp

@@ -1,6 +1,7 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
 // file include/basalt/prefill/moe_fp4.hpp. Copyright (c) 2026 Jesús Gulfo. MIT License; see licenses/LICENSE-basalt.
-// Changes in this port: none.
+// Changes in this port: Batch::dst_ids (the TMA down product's output rows in the caller's order; see
+// src/basalt/PORTED.md).
 // include/basalt/prefill/moe_fp4.hpp - the prompt path's NVFP4 experts on the FP4 block-scaled tensor cores.
 // Weights stay in the pack's NVFP4 blocks (read in place from each expert's blob); activations are rounded to FP4
 // codes with a UE4M3 scale per 16 values and one FP32 scale per token (W4A4).  A layer's input is rounded once per
@@ -156,6 +157,8 @@ struct Batch {
     /// Widths the TMA kernels take (tma_fits): the down product leaves BF16 rows in dm16 when set, else FP32 rows
     /// in dm.
     uint16_t* dm16 = nullptr;
+    /// Port change: with the TMA kernels, the down product's row r goes to row dst_ids[r] of dm or dm16 (null: row r).
+    const int32_t* dst_ids = nullptr;
 };
 /// Whether run_batch takes the TMA kernels for these widths.
 bool tma_fits(int n_embd, int ff);

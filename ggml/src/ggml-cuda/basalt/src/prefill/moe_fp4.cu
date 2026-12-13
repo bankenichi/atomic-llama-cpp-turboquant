@@ -3,7 +3,8 @@
 // Basalt credits ggml and llama.cpp (https://github.com/ggml-org/ggml, MIT) for kernels adapted in src/prefill/; see licenses/THIRD_PARTY_LICENSES-basalt.
 // Basalt credits Infernix (https://github.com/Wallawalla47/Infernix, Apache-2.0) for code or design in this file; see licenses/THIRD_PARTY_LICENSES-basalt.
 // Basalt credits ninfer (https://github.com/Neroued/ninfer, Apache-2.0) for code or design in this file; see licenses/THIRD_PARTY_LICENSES-basalt.
-// Changes in this port: none.
+// Changes in this port: the TMA down product writes row r to row dst_ids[r] when Batch::dst_ids is set (tma::Args
+// carries it); run_batch refuses dst_ids on its other kernels (see src/basalt/PORTED.md).
 // src/prefill/moe_fp4.cu - see include/basalt/prefill/moe_fp4.hpp.
 // The block-scaled MMA wrapper and the tile structure (64-token tiles x 128 weight rows, eight warps, activation
 // fragments through ldmatrix, scale registers per 64-wide K step) follow Infernix's grouped NVFP4 GEMM
@@ -1210,6 +1211,7 @@ struct Args {
     int64_t ld;
     size_t tail_off;
     uint16_t* dm16;           // down: BF16 rows, else FP32 rows in dm
+    const int32_t* dst_ids;   // down: row r goes to row dst_ids[r] (null: r)
 };
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
@@ -1455,7 +1457,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                     const int lc = idx / (S::warp_feat / 4), r4 = (idx % (S::warp_feat / 4)) * 4;
                     const int col = base + lc;
                     if (col >= columns) continue;
-                    const int64_t row = row0 + first + col;
+                    const int64_t row = a.dst_ids ? (int64_t) a.dst_ids[row0 + first + col] : row0 + first + col;
                     const int f = rb * S::features + warp_n * S::warp_feat + r4;
                     const float4 v = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r4);
                     if (a.dm16) {
@@ -1783,8 +1785,13 @@ void run_batch(const Batch& b, void* stream) {
         a.rows = kN; a.half = 0; a.k = kFF;
         a.a4 = (const uint8_t*) b.a4h; a.a4s = nullptr; a.gs = b.gsh; a.h = nullptr; a.dm = b.dm; a.ld = kN;
         a.dm16 = b.dm16;
+        a.dst_ids = b.dst_ids;
         tma::launch<false>(a, kN, b.down_off, b.total_rows, s);
         return;
+    }
+    if (b.dst_ids) {
+        basalt::log::error("basalt", "prefill fp4: output rows by dst_ids take the TMA kernels only");
+        std::exit(1);
     }
 
     BatchGemmArgs gu{};

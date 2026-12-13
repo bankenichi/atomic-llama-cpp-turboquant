@@ -132,8 +132,9 @@ files above.
 Round K0, Basalt's shared CUDA kernel layer: the sources of its targets `kernels`, `kernels_tile`, `mmq`,
 `prefill_fp8`, `fp8_tma`, `window_gemm`, `prefill_fp4`, `prefill_mxfp8`, `prefill_i8` and `prefill_q8`, with every
 header they include. They are under `ggml/src/ggml-cuda/basalt/` at Basalt's paths, next to the K1 files above.
-Every file compiled unchanged; one has since changed (`src/kernels/cuda/iq_kernels.cu`, for the fork's own weight
-types, below). Basalt's third-party notices for these files (ggml and llama.cpp, Infernix, ninfer,
+Every file compiled unchanged; three have since changed: `src/kernels/cuda/iq_kernels.cu`, for the fork's own weight
+types (below), and `include/basalt/prefill/moe_fp4.hpp` with `src/prefill/moe_fp4.cu`, for the order of the prompt
+experts' output rows (round K2). Basalt's third-party notices for these files (ggml and llama.cpp, Infernix, ninfer,
 ingine-batch, ExLlamaV3, sushi) are in `licenses/THIRD_PARTY_LICENSES-basalt`, Basalt's own file; each file's header
 names the projects it credits.
 
@@ -228,7 +229,7 @@ files; the fork reads its models its own way.
 | `include/basalt/prefill/fp8_gemm.hpp` | `include/basalt/prefill/fp8_gemm.hpp` | none |
 | `include/basalt/prefill/i8_gemm.hpp` | `include/basalt/prefill/i8_gemm.hpp` | none |
 | `include/basalt/prefill/i8_rows.cuh` | `include/basalt/prefill/i8_rows.cuh` | none |
-| `include/basalt/prefill/moe_fp4.hpp` | `include/basalt/prefill/moe_fp4.hpp` | none |
+| `include/basalt/prefill/moe_fp4.hpp` | `include/basalt/prefill/moe_fp4.hpp` | changed: `Batch::dst_ids` (null by default), the output row of each of the TMA down product's rows. Basalt combines its grouped rows itself (`dm_combine4`); ggml's graph wants the routed products in (token, slot) order, and the field saves a pass that would move every row (round K2, `basalt-experts.cu`) |
 | `include/basalt/prefill/moe_mmq.hpp` | `include/basalt/prefill/moe_mmq.hpp` | none |
 | `include/basalt/prefill/moe_mxfp8.hpp` | `include/basalt/prefill/moe_mxfp8.hpp` | none |
 | `include/basalt/prefill/q8_gemm.hpp` | `include/basalt/prefill/q8_gemm.hpp` | none |
@@ -312,7 +313,7 @@ files; the fork reads its models its own way.
 | `src/prefill/mmq/quantize.cuh` | `src/prefill/mmq/quantize.cuh` | none |
 | `src/prefill/mmq/quantize_swiglu.cu` | `src/prefill/mmq/quantize_swiglu.cu` | none |
 | `src/prefill/mmq/vecdotq.cuh` | `src/prefill/mmq/vecdotq.cuh` | none |
-| `src/prefill/moe_fp4.cu` | `src/prefill/moe_fp4.cu` | none |
+| `src/prefill/moe_fp4.cu` | `src/prefill/moe_fp4.cu` | changed: `tma::Args::dst_ids`, set from `Batch::dst_ids` for the down launch; the down epilogue writes row r at `dst_ids[r]` when it is set (two lines). `run_batch` exits with an error when `dst_ids` is set and the widths take its other kernels, which do not read it. Without `dst_ids` every kernel runs as before |
 | `src/prefill/moe_mmq.cu` | `src/prefill/moe_mmq.cu` | none |
 | `src/prefill/moe_mxfp8.cu` | `src/prefill/moe_mxfp8.cu` | none |
 | `src/prefill/q8_gemm.cu` | `src/prefill/q8_gemm.cu` | none |
