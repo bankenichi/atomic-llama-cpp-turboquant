@@ -1,5 +1,6 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
-// file include/basalt/ggml/ggml_common.h: ggml code that Basalt extracted from llama.cpp; its notice follows (MIT).
+// file include/basalt/ggml/ggml_common.h: ggml code that Basalt extracted from llama.cpp; its notice follows (MIT; the
+// THIRD_PARTY_LICENSES it names is Basalt's file: in this repository the ggml licence is LICENSE).
 // Changes in this port: none.
 // SPDX-License-Identifier: MIT
 // Block layouts and codebook tables of the ggml quantization formats Basalt reads, taken from ggml-common.h of

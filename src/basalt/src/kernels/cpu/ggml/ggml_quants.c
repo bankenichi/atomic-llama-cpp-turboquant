@@ -1,5 +1,6 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
-// file src/kernels/cpu/ggml/ggml_quants.c: ggml code that Basalt extracted from llama.cpp; its notice follows (MIT).
+// file src/kernels/cpu/ggml/ggml_quants.c: ggml code that Basalt extracted from llama.cpp; its notice follows (MIT; the
+// THIRD_PARTY_LICENSES it names is Basalt's file: in this repository the ggml licence is LICENSE).
 // Changes in this port: none.
 // SPDX-License-Identifier: MIT
 // Reference quantizers and dequantizers of the ggml formats Basalt reads (and of the legacy and K formats its tests

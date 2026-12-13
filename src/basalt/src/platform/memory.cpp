@@ -2,7 +2,8 @@
 // file src/platform/memory.cpp. Copyright (c) 2026 Jesús Gulfo. MIT License; see licenses/LICENSE-basalt.
 // Changes in this port: only alloc_aligned, free_aligned, lock_resident and unlock_resident (with enable_privilege,
 // which lock_resident calls) are taken (see memory.hpp), with the includes they need. On Windows, lock_resident adds
-// its 512 MiB margin to the working-set minimum once, not on every call (marked "port change").
+// its 512 MiB margin to the working-set minimum once, not on every call, and unlock_resident lowers the minimum by the
+// region again (both marked "port change").
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 #include "basalt/platform/memory.hpp"
 
@@ -134,6 +135,15 @@ void unlock_resident(void* p, uint64_t bytes) {
     const uint64_t chunk = 1ull << 30;
     for (uint64_t off = 0; off < bytes; off += chunk)
         VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
+    // port change: the working-set minimum that lock_resident raised by the region comes down by it again, keeping the
+    // 512 MiB margin; kept, a process that locks again (a second context) asked for the old regions on top of the new
+    // ones. A minimum that does not hold the region and the margin was not raised by lock_resident and is left alone.
+    HANDLE self = GetCurrentProcess();
+    SIZE_T min_ws = 0, max_ws = 0;
+    DWORD flags = 0;
+    const SIZE_T margin = (SIZE_T) 512 << 20;
+    if (GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags) && min_ws >= (SIZE_T) bytes + margin)
+        (void) SetProcessWorkingSetSizeEx(self, min_ws - (SIZE_T) bytes, max_ws, flags);
 #else
     munlock(p, bytes);
 #endif

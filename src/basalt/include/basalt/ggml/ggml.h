@@ -1,5 +1,6 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
-// file include/basalt/ggml/ggml.h: ggml code that Basalt extracted from llama.cpp; its notice follows (MIT).
+// file include/basalt/ggml/ggml.h: ggml code that Basalt extracted from llama.cpp; its notice follows (MIT; the
+// THIRD_PARTY_LICENSES it names is Basalt's file: in this repository the ggml licence is LICENSE).
 // Changes in this port: every function this extracted ggml defines with external linkage is renamed with a basalt_
 // prefix (a block of macros after the include guard), so that it links beside the fork's own ggml, whose functions
 // have the same names.
