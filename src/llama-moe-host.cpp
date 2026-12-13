@@ -22,6 +22,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -197,8 +198,24 @@ public:
         return true;
     }
 
+    void cancel() override {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (gen_done == gen_armed) {
+                return;
+            }
+        }
+        // the thread gives up on the armed graph at its next check, and wait_idle resets the protocol
+        cancelled.store(true, std::memory_order_relaxed);
+        std::vector<llama_moe_host_served> unused;
+        wait_idle(unused);
+        cancelled.store(false, std::memory_order_relaxed);
+    }
+
     void set_residency(const std::vector<int32_t> & res) override {
         GGML_ASSERT(res.size() == res_host.size());
+        // same size: the buffer stays and the copy below reads it; a pageable source is staged by the call, so the
+        // next assignment cannot change an upload still in flight (a page-locked res_host would need an event)
         res_host = res;
         ggml_backend_tensor_set_async(backend, t_res, res_host.data(), 0, ggml_nbytes(t_res));
     }
@@ -330,11 +347,17 @@ private:
                 const uint32_t want = host_count[il] + 1;
                 const auto t0 = clock::now();
                 uint32_t spins = 0;
+                // equality on purpose: a layer published twice before the host read it (build_lookup publishes a layer
+                // once per graph) would hold only the second publish, so it ends in the timeout and the abort, not served
                 while (load_word(mh.seq + il) != want) {
                     LLAMA_MOE_HOST_PAUSE();
                     if ((++spins & 1023u) == 0) {
                         if (stop) {
                             return;
+                        }
+                        if (cancelled.load(std::memory_order_relaxed)) {
+                            ok = false; // the graph failed before the device published this layer
+                            break;
                         }
                         if (clock::now() - t0 > std::chrono::seconds(20)) {
                             LLAMA_LOG_ERROR("%s: hosted MoE: layer %d was not published in 20 s (expected %u, seen %u)\n",
@@ -370,6 +393,9 @@ private:
                 }
             }
             if (!ok) {
+                // the device's waits return on the abort and its gathers read the host's rows: NaN rows make the
+                // outputs of this graph visibly invalid instead of plausible values from an earlier graph
+                std::fill(mh.y, mh.y + (size_t) max_tokens*n_used*n_embd, std::numeric_limits<float>::quiet_NaN());
                 store_word(mh.abort, 1);
                 st_failures++;
             }
@@ -475,7 +501,8 @@ private:
     std::thread thread;
     std::mutex mu;
     std::condition_variable cv;
-    bool stop = false;
+    std::atomic<bool> stop{false};      // read in the spin loop without the mutex
+    std::atomic<bool> cancelled{false}; // the armed graph failed to compute (cancel)
     bool failed = false;
     uint64_t gen_armed = 0;
     uint64_t gen_done  = 0;

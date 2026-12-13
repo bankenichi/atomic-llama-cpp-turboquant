@@ -65,6 +65,9 @@ public:
     // residency and start serving the layers of gf; nothing for a graph without hosted layers
     void hosted_begin(ggml_cgraph * gf);
 
+    // after a graph that hosted_begin started failed to compute: the hosted MoE stops serving it and resets
+    void hosted_cancel();
+
     // before a graph is computed, ahead of hosted_begin: with streamed layers, lend the rings and queue the copies of
     // their experts; without, give the lent slots back
     void stream_begin(ggml_cgraph * gf);

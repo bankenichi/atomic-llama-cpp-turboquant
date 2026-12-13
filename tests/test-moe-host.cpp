@@ -338,21 +338,32 @@ void test_stream(ggml_backend_t backend) {
 int main() {
     ggml_backend_load_all();
 
-    // the CPU backend never computes the op
+    // the CPU backend never computes the op: the MoE cache asks the backend before it builds the hosted layer or the
+    // streamed layer (build_lookup, build_stream), so on such a backend both keep today's path; on machines without a
+    // GPU this is the part of the test that runs
     {
         ggml_moe_host mh = {};
         mh.n_embd = n_embd;
         mh.n_used = n_used;
         mh.n_tokens = n_tokens;
-        ggml_init_params params = { 8*ggml_tensor_overhead(), nullptr, true };
+        mh.stream = [](void *, int, int) -> void * { return nullptr; }; // never called: the ops are only asked about
+        ggml_init_params params = { 12*ggml_tensor_overhead(), nullptr, true };
         ggml_context_ptr ctx(ggml_init(params));
-        ggml_tensor * x   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_used, n_tokens);
-        ggml_tensor * res = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert);
-        ggml_tensor * pub = ggml_moe_host_publish(ctx.get(), x, ids, res, &mh, il);
+        ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_used, n_tokens);
+        ggml_tensor * res  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert);
+        ggml_tensor * hits = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_embd, n_used, n_tokens);
+        ggml_tensor * w    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_embd, n_embd, n_expert);
+        ggml_tensor * pub  = ggml_moe_host_publish(ctx.get(), x, ids, res, &mh, il);
+        ggml_tensor * out  = ggml_moe_host_gather(ctx.get(), pub, hits, &mh, il);
+        ggml_tensor * wait = ggml_moe_host_stream_wait(ctx.get(), w, &mh, il, 0);
+        ggml_tensor * done = ggml_moe_host_stream_done(ctx.get(), out, &mh, il);
         ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (cpu != nullptr) {
-            check(!ggml_backend_supports_op(cpu, pub), "the CPU backend does not support the op");
+            check(!ggml_backend_supports_op(cpu, pub),  "the CPU backend does not support the publish");
+            check(!ggml_backend_supports_op(cpu, out),  "the CPU backend does not support the gather");
+            check(!ggml_backend_supports_op(cpu, wait), "the CPU backend does not support the stream wait");
+            check(!ggml_backend_supports_op(cpu, done), "the CPU backend does not support the stream done");
             ggml_backend_free(cpu);
         }
     }

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -237,12 +238,21 @@ struct builder {
         return ggml_row_size(type, n);
     }
 
-    size_t tensor_bytes(ggml_type type, const std::vector<int64_t> & ne, const std::string & where) const {
-        size_t rows = 1;
-        for (size_t i = 1; i < ne.size(); ++i) {
-            rows *= (size_t) ne[i];
+    // the sizes come from the pack's index: a damaged or hostile pack must not make a product wrap around to a small
+    // size that passes the bounds checks
+    size_t mul_size(size_t a, int64_t b, const std::string & where) const {
+        if (b <= 0 || a > SIZE_MAX / (size_t) b) {
+            fail(format("%s: a size of %zu x %lld is not positive or overflows", where.c_str(), a, (long long) b));
         }
-        return row_bytes(type, ne[0], where) * rows;
+        return a * (size_t) b;
+    }
+
+    size_t tensor_bytes(ggml_type type, const std::vector<int64_t> & ne, const std::string & where) const {
+        size_t bytes = row_bytes(type, ne[0], where);
+        for (size_t i = 1; i < ne.size(); ++i) {
+            bytes = mul_size(bytes, ne[i], where);
+        }
+        return bytes;
     }
 
     // ---- the tensors
@@ -313,7 +323,7 @@ struct builder {
         if (n % (int64_t) kQ8Block != 0) {
             fail(format("%s: int8 rows of %lld values are not whole Q8_0 blocks", name.c_str(), (long long) n));
         }
-        const size_t codes_abs = at(sec, off, (uint64_t) rows*n);
+        const size_t codes_abs = at(sec, off, tensor_bytes(GGML_TYPE_I8, {n, rows}, name)); // checks rows and n
         add_derived(name, GGML_TYPE_Q8_0, {n, rows}, [codes_abs, rows, n](const uint8_t * pack, uint8_t * dst) {
             int8_rows_to_q8_0((const int8_t *) (pack + codes_abs), (size_t) rows, (size_t) n, dst);
         });
@@ -440,9 +450,12 @@ struct builder {
                 ls.empty() ? "" : ls[0].c_str(), (long long) n_expert));
         }
         const int64_t h = n_embd, ff = n_ff_exp, ne = n_expert;
-        const size_t gate_b = (size_t) ff * row_bytes(GGML_TYPE_NVFP4, h, "experts");
-        const size_t down_b = (size_t) h  * row_bytes(GGML_TYPE_NVFP4, ff, "experts");
+        const size_t gate_b = mul_size(row_bytes(GGML_TYPE_NVFP4, h, "experts"), ff, "experts");
+        const size_t down_b = mul_size(row_bytes(GGML_TYPE_NVFP4, ff, "experts"), h, "experts");
+        mul_size(gate_b, 4, "experts"); // each below a quarter of SIZE_MAX: the blob sum cannot wrap
+        mul_size(down_b, 4, "experts");
         const size_t blob   = 2*gate_b + down_b + kNvfp4Tail;
+        mul_size(blob, ne, "experts"); // the expert offsets below
         for (size_t i = 1; i < ls.size(); ++i) {
             if (blank(ls[i])) {
                 continue;

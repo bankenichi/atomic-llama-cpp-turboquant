@@ -1340,6 +1340,7 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_admitter::job> admit_jobs;
     size_t n_res_held = 0;      // residency entries of filled slots held back while their batch uploads (stats)
     size_t n_hosted_graphs = 0; // graphs started with hosted layers (stats)
+    size_t n_admit_skipped = 0; // hosted graphs whose misses were not admitted, the admitter's queue being full (stats)
     std::vector<std::pair<void *, size_t>> host_locked; // host expert ranges locked resident for the hosted MoE
 
     // prefill streaming (--moe-stream), nullptr if off: each group of the device lends its last n_buf*n_expert slots
@@ -2085,9 +2086,11 @@ struct llama_moe_cache::impl {
         if (admit) {
             const uint64_t n = admit->n_submitted;
             LLAMA_LOG_INFO("llama_moe_cache: hosted MoE admissions: %llu batches, %.2f MiB on a second stream, %.1f ms "
-                "per batch busy, %llu waits by other paths, %.1f cached experts per graph not yet readable (uploading)\n",
+                "per batch busy, %llu waits by other paths, %.1f cached experts per graph not yet readable (uploading), "
+                "%zu of %zu graphs not admitted (queue full)\n",
                 (unsigned long long) n, admit->bytes.load()/1024.0/1024.0, n ? admit->us_busy.load()/1e3/n : 0.0,
-                (unsigned long long) admit->n_drains, n_hosted_graphs ? (double) n_res_held/n_hosted_graphs : 0.0);
+                (unsigned long long) admit->n_drains, n_hosted_graphs ? (double) n_res_held/n_hosted_graphs : 0.0,
+                n_admit_skipped, n_hosted_graphs);
             admit.reset(); // finishes the batches before the banks go
         }
         for (const auto & [p, n] : host_locked) {
@@ -2268,10 +2271,16 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: hosted MoE: the last graph failed, its experts are not admitted\n", __func__);
         }
         n_hosted_graphs++;
-        // with the admitter, the fills below form its next batch
+        // with the admitter, the fills below form its next batch. The queue holds at most two batches (one uploading,
+        // one waiting): when graphs miss more than the link uploads per graph, the batches beyond are not admitted. An
+        // unbounded queue grew by the difference every token, and the next prompt, whose copies wait for the admitter,
+        // waited for all of it (210 s for 15 tokens after a 7,230-token generation on a Q8_0 GGUF)
+        const bool admit_full = admit && admit->n_submitted - admit->n_done.load(std::memory_order_acquire) >= 2;
+        n_admit_skipped += admit_full;
         const uint64_t batch = admit ? admit->n_submitted + 1 : 0;
         admit_jobs.clear();
-        for (const llama_moe_host_served & sv : host_served) {
+        static const std::vector<llama_moe_host_served> none;
+        for (const llama_moe_host_served & sv : admit_full ? none : host_served) {
             layer & l = layers[sv.il];
             group & g = groups[l.ig];
             const uint32_t share_q = g.lru.n_filled == g.lru.n_slots - g.lru.n_lent ? cpu_share_q : 0;
@@ -2529,6 +2538,10 @@ struct llama_moe_cache::impl {
         for (const auto & [il, buf] : stream_list) {
             group & g = groups[layers[il].ig];
             if (g.lru.n_lent == 0) {
+                // an admission batch still uploading may target the slots lent now, and the ring's copies on the
+                // streamer's stream are not ordered after the admitter's: the batch finishes first (it only blocks
+                // when one is pending, after the decode graph that queued it)
+                admit_wait(g);
                 g.lru.lend(stream_ring0(g), g.n_slots);
                 n_stream_lends++;
                 fence = true;
@@ -2866,6 +2879,12 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
 
 void llama_moe_cache::hosted_begin(ggml_cgraph * gf) {
     pimpl->hosted_begin(gf);
+}
+
+void llama_moe_cache::hosted_cancel() {
+    if (pimpl->host) {
+        pimpl->host->cancel();
+    }
 }
 
 void llama_moe_cache::hosted_end() {

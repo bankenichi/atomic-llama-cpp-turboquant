@@ -689,6 +689,8 @@ llama_context::llama_context(
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
                 params.moe_cache_profile, params.moe_cache_profile_save, cparams.moe_host_op, cparams.moe_stream);
+        } else if (cparams.moe_host_op || cparams.moe_stream) {
+            LLAMA_LOG_WARN("%s: the hosted MoE op and prefill streaming need the MoE cache (moe_cache_size): ignored\n", __func__);
         }
 
         sched_reserve();
@@ -3885,6 +3887,9 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+        if (moe_cache) {
+            moe_cache->hosted_cancel(); // the layers armed for this graph will not be published
+        }
     }
 
     // stop polling while the other backends wrap up
