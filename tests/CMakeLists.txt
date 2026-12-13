@@ -671,3 +671,6 @@ target_link_libraries(test-basalt-view PRIVATE ggml llama-basalt-port)
 
 # the hosted MoE's op protocol on a GPU backend, with a host thread in the server's role (exits 0 without a GPU)
 llama_build_and_test(test-moe-host.cpp LABEL behavior LINK ggml)
+
+# a pack's int8 rows as I8 (Basalt's dense_sk) against their Q8_0 form and a double reference (exits 0 without a GPU)
+llama_build_and_test(test-basalt-dense.cpp LABEL behavior LINK ggml)
