@@ -1,10 +1,11 @@
 // src/llama-moe-profile: the expert profiles of the MoE cache's warm start (--moe-cache-profile), on buffers built here.
 //
 //   Basalt v1 and Strata STRP rankings to shares (a full ranking, a partial one, a file with more or fewer layers
-//   than the model), the layer-order ranking detected, the learned-frequency file's round trip, the merge of a
-//   session's lookups (weighting, clamping, the weight cap, an empty layer), and the refusals: unknown magic or
-//   version, another number of experts, sizes that disagree with the header, an entry out of range, an expert ranked
-//   twice, a share outside [0, 1], a negative weight, a bad model shape
+//   than the model), the layer-order ranking detected (and a ranking shorter than one layer not), the learned file's
+//   round trip and weight clamp, the merge of a session's tokens (weighting, clamping, the weight cap, an empty layer),
+//   and the refusals: unknown magic or version, another number of experts, sizes that disagree with the header, an
+//   entry out of range, an expert ranked twice, a share outside [0, 1], a negative or non-finite weight, an
+//   implausible layer count (before any allocation), a bad model shape
 //
 // With --file PATH --layers N --experts M --used K it parses a real profile instead and prints what it holds.
 
@@ -181,10 +182,15 @@ static void test_layer_order() {
     llama_moe_profile prof;
     CHECK(llama_moe_profile_parse(basalt_v1(nl, ne, order), nl, ne, 2, prof) == LLAMA_MOE_PROFILE_LAYER_ORDER, "Basalt layer order not detected");
     CHECK(prof.empty(), "layer order: profile not empty");
-    // a partial STRP ranking that starts in layer order is layer order too
+    // a partial STRP ranking of at least one layer that starts in layer order is layer order too
     llama_moe_profile prof2;
-    const std::vector<pair_le> head(order.begin(), order.begin() + 3);
+    const std::vector<pair_le> head(order.begin(), order.begin() + ne);
     CHECK(llama_moe_profile_parse(strp(1, nl, ne, head, false), nl, ne, 2, prof2) == LLAMA_MOE_PROFILE_LAYER_ORDER, "STRP layer order not detected");
+    // shorter than one layer: too short to tell, used as a ranking
+    llama_moe_profile prof4;
+    const std::vector<pair_le> short_head(order.begin(), order.begin() + ne - 1);
+    CHECK(llama_moe_profile_parse(strp(1, nl, ne, short_head, false), nl, ne, 2, prof4) == LLAMA_MOE_PROFILE_RANKING_STRATA, "a short ranking taken for layer order");
+    CHECK(prof4.p[0] > 0.0f && prof4.n_layer_file == nl, "short ranking: share %g, file layers %lld", prof4.p[0], (long long) prof4.n_layer_file);
     // one swap breaks it
     std::swap(order[1], order[2]);
     llama_moe_profile prof3;
@@ -203,7 +209,7 @@ static void test_learned_round_trip() {
     CHECK(memcmp(bytes.data(), "LMCP", 4) == 0, "magic");
     llama_moe_profile b;
     CHECK(llama_moe_profile_parse(bytes, 3, 4, 2, b) == LLAMA_MOE_PROFILE_LEARNED, "kind");
-    CHECK(b.n_layer == 3 && b.n_expert == 4, "shape");
+    CHECK(b.n_layer == 3 && b.n_expert == 4 && b.n_layer_file == 3, "shape");
     CHECK(b.weight == a.weight, "weights differ");
     CHECK(memcmp(b.p.data(), a.p.data(), a.p.size()*sizeof(float)) == 0, "shares differ");
     CHECK(llama_moe_profile_serialize(b) == bytes, "second serialization differs");
@@ -315,6 +321,35 @@ static void test_refusals() {
     a.p[5] = 0.5f;
     a.weight[1] = -1.0;
     CHECK(throws(llama_moe_profile_serialize(a), nl, ne, 2, "weight"), "LMCP negative weight");
+    a.weight[1] = INFINITY;
+    CHECK(throws(llama_moe_profile_serialize(a), nl, ne, 2, "weight"), "LMCP infinite weight");
+    a.weight[1] = NAN;
+    CHECK(throws(llama_moe_profile_serialize(a), nl, ne, 2, "weight"), "LMCP NaN weight");
+    // a weight above the cap is clamped to it
+    a.weight[1] = 4.0*LLAMA_MOE_PROFILE_MAX_WEIGHT;
+    {
+        llama_moe_profile c;
+        llama_moe_profile_parse(llama_moe_profile_serialize(a), nl, ne, 2, c);
+        CHECK(c.weight[1] == LLAMA_MOE_PROFILE_MAX_WEIGHT, "weight %g not clamped", c.weight[1]);
+    }
+    a.weight[1] = 1.0;
+
+    // an implausible layer count is refused before anything is allocated (a 24-byte file asking for 2^40 bytes)
+    std::vector<uint8_t> huge;
+    put(huge, "STRP", 4);
+    for (uint32_t v : { 1u, 0xFFFFFFFFu, ne, 0u, 0u }) {
+        put_u32(huge, v);
+    }
+    CHECK(throws(huge, nl, ne, 2, "number of layers"), "STRP with 2^32 - 1 layers");
+    std::vector<uint8_t> huge_b;
+    for (uint32_t v : { 1u, 70000u, ne, 70000u*ne, 70000u*ne }) {
+        put_u32(huge_b, v);
+    }
+    CHECK(throws(huge_b, nl, ne, 2, "number of layers"), "Basalt with 70000 layers");
+    auto l0 = lmcp;
+    const uint32_t zero = 0;
+    memcpy(l0.data() + 8, &zero, 4);
+    CHECK(throws(l0, nl, ne, 2, "number of layers"), "LMCP with 0 layers");
 
     bool bad_shape = false;
     try {

@@ -2305,6 +2305,26 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    // a NextN draft head's token ids are rows of a logits row as wide as the output head (ggml_set_rows in the MTP
+    // graphs, which the CUDA kernel does not bounds-check): refuse ids outside it at load
+    for (const auto & layer : layers) {
+        const ggml_tensor * ids = layer.nextn.draft_head_ids;
+        if (ids == nullptr || ids->buffer == nullptr || output == nullptr) {
+            continue;
+        }
+        if (ids->type != GGML_TYPE_I32) {
+            throw std::runtime_error(format("%s must be I32", ids->name));
+        }
+        std::vector<int32_t> v(ggml_nelements(ids));
+        ggml_backend_tensor_get(ids, v.data(), 0, ggml_nbytes(ids));
+        const int64_t n_vocab = output->ne[1];
+        for (const int32_t id : v) {
+            if (id < 0 || id >= n_vocab) {
+                throw std::runtime_error(format("%s: token id %d outside the output head's %lld rows", ids->name, id, (long long) n_vocab));
+            }
+        }
+    }
+
     load_tensors_hadamard();
 
     return true;

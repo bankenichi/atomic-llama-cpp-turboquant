@@ -2881,7 +2881,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_PROFILE"));
     add_opt(common_arg(
         {"--moe-cache-profile-save"}, "FNAME",
-        "at exit, write how often each expert was selected in this session, merged with the profile loaded by "
+        "at exit, write the share of this session's tokens that selected each expert, merged with the profile loaded by "
         "--moe-cache-profile; give both the same file to keep a learned profile across sessions (default: none)",
         [](common_params & params, const std::string & value) {
             params.moe_cache_profile_save = value;

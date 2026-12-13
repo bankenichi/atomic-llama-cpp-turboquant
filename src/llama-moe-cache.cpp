@@ -70,8 +70,9 @@ struct moe_cache_lru {
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
     std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
 
-    // for the learned profile (--moe-cache-profile-save): lookups of the layer and lookups that selected the expert
-    std::vector<int64_t> n_plans;  // [n_layer]
+    // for the learned profile (--moe-cache-profile-save): tokens of the layer's lookups and tokens that selected the
+    // expert, so a share is per token as in a ranking and in steady_crf (a lookup of T tokens advances the clock by T)
+    std::vector<int64_t> n_tok;    // [n_layer]
     std::vector<int64_t> n_picked; // [n_layer*n_expert]
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
@@ -103,7 +104,7 @@ struct moe_cache_lru {
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
-        n_plans.assign(n_layer, 0);
+        n_tok.assign(n_layer, 0);
         n_picked.assign((size_t) n_layer*n_expert, 0);
         seen.assign(n_expert, 0);
     }
@@ -258,11 +259,13 @@ struct moe_cache_lru {
 
         // update the CRF of all selected experts and promote hits before choosing victims for misses
         misses.clear();
-        n_plans[il]++;
+        n_tok[il] += n_tokens;
+        for (size_t i = 0; i < n_ids; ++i) {
+            n_picked[make_key(il, ids[i])]++;
+        }
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
             use(il, key);
-            n_picked[key]++;
             if (slots[e] < n_slots) {
                 move(slots[e], class_of(key));
                 n_hit++;
@@ -808,6 +811,9 @@ struct llama_moe_cache::impl {
     int32_t n_expert_model;
 
     llama_moe_profile prof;   // --moe-cache-profile, empty if none (llama-moe-profile.h)
+    llama_moe_profile_kind prof_kind = LLAMA_MOE_PROFILE_LEARNED;
+    int64_t     n_layer_main  = 0; // the model's layers without the NextN/MTP blocks (a ranking's layer count)
+    size_t      n_warm_placed = 0; // experts placed by the warm start
     std::string profile_save; // where the learned profile goes at exit, empty if nowhere
     size_t      n_cached_layers = 0;
 
@@ -847,7 +853,8 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
             const char * profile_path, const char * profile_save_path) :
-            n_expert_used(model.hparams.n_expert_used_max()), n_expert_model((int32_t) model.hparams.n_expert), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+            n_expert_used(model.hparams.n_expert_used_max()), n_expert_model((int32_t) model.hparams.n_expert),
+            n_layer_main(model.hparams.n_layer()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         init(model, no_alloc, backends, bufts, size);
         if (no_alloc || groups.empty()) {
             return;
@@ -863,6 +870,12 @@ struct llama_moe_cache::impl {
         if (profile_path != nullptr && *profile_path != '\0' && load_profile(profile_path)) {
             if (trace != nullptr) {
                 LLAMA_LOG_WARN("%s: the MoE cache trace does not record the warm start from the profile\n", __func__);
+            }
+            std::error_code ec;
+            if (prof_kind != LLAMA_MOE_PROFILE_LEARNED && !profile_save.empty() &&
+                    std::filesystem::equivalent(profile_path, profile_save, ec) && !ec) {
+                LLAMA_LOG_WARN("%s: the MoE cache profile %s is a ranking; saving to the same file replaces it with learned "
+                        "frequencies at exit\n", __func__, profile_path);
             }
             prefill();
         }
@@ -1236,18 +1249,22 @@ struct llama_moe_cache::impl {
             return false;
         }
         const std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        llama_moe_profile_kind kind;
         try {
-            kind = llama_moe_profile_parse(buf, (int32_t) layers.size(), n_expert_model, n_expert_used, prof);
+            prof_kind = llama_moe_profile_parse(buf, (int32_t) layers.size(), n_expert_model, n_expert_used, prof);
         } catch (const std::exception & e) {
             prof = {};
             throw std::runtime_error(format("MoE cache profile %s: %s", path.c_str(), e.what()));
         }
-        if (kind == LLAMA_MOE_PROFILE_LAYER_ORDER) {
+        if (prof_kind == LLAMA_MOE_PROFILE_LAYER_ORDER) {
             LLAMA_LOG_WARN("%s: MoE cache profile %s ranks the experts in layer order (no routing information), not used\n", __func__, path.c_str());
             return false;
         }
-        LLAMA_LOG_INFO("%s: MoE cache profile %s: %s\n", __func__, path.c_str(), llama_moe_profile_kind_name(kind));
+        LLAMA_LOG_INFO("%s: MoE cache profile %s: %s\n", __func__, path.c_str(), llama_moe_profile_kind_name(prof_kind));
+        // a learned file has the model's layers (NextN blocks included), a ranking those without them
+        if (prof.n_layer_file != (int64_t) layers.size() && prof.n_layer_file != n_layer_main) {
+            LLAMA_LOG_WARN("%s: MoE cache profile %s has %lld layers, the model %zu (%lld without its NextN blocks): it may "
+                    "be for another model\n", __func__, path.c_str(), (long long) prof.n_layer_file, layers.size(), (long long) n_layer_main);
+        }
         return true;
     }
 
@@ -1273,49 +1290,65 @@ struct llama_moe_cache::impl {
                 return a.first != b.first ? a.first > b.first : a.second < b.second;
             });
             cand.resize(std::min(cand.size(), (size_t) g.n_slots));
+            // place in order of increasing share (the list order), upload in file order: layer, tensor, expert, so an
+            // uncached model file is read forwards instead of in the order of the shares
+            std::vector<std::array<int32_t, 3>> ups; // layer, expert, slot
+            ups.reserve(cand.size());
             for (auto it = cand.rbegin(); it != cand.rend(); ++it) {
-                const int32_t il = g.lru.key_layer(it->second);
-                const int32_t e  = g.lru.key_expert(it->second);
-                const int32_t s  = g.lru.place(it->second, it->first);
-                const layer & l  = layers[il];
+                ups.push_back({ g.lru.key_layer(it->second), g.lru.key_expert(it->second), g.lru.place(it->second, it->first) });
+            }
+            std::sort(ups.begin(), ups.end());
+            for (size_t i0 = 0; i0 < ups.size(); ) {
+                const int32_t il = ups[i0][0];
+                size_t i1 = i0;
+                while (i1 < ups.size() && ups[i1][0] == il) {
+                    ++i1;
+                }
+                const layer & l = layers[il];
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w = l.experts[ip];
                     const size_t expert_size = w->nb[2];
-                    ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + e*expert_size, s*expert_size, expert_size);
-                    bytes += expert_size;
-                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
-                            const int64_t rows = g.scale_rows[ip][k];
-                            ggml_backend_tensor_set(scale_bank, l.scales[ip][k].data() + e*rows, s*rows*sizeof(float), rows*sizeof(float));
+                    for (size_t i = i0; i < i1; ++i) {
+                        const int32_t e = ups[i][1];
+                        const int32_t s = ups[i][2];
+                        ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + e*expert_size, s*expert_size, expert_size);
+                        bytes += expert_size;
+                        for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                            if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                                const int64_t rows = g.scale_rows[ip][k];
+                                ggml_backend_tensor_set(scale_bank, l.scales[ip][k].data() + e*rows, s*rows*sizeof(float), rows*sizeof(float));
+                            }
                         }
                     }
                 }
-                n_placed++;
+                i0 = i1;
             }
+            n_placed += ups.size();
         }
+        n_warm_placed = n_placed;
         LLAMA_LOG_INFO("%s: MoE cache warm start: %zu experts (%.2f MiB) placed from the profile in %.1f s\n", __func__,
             n_placed, bytes/1024.0/1024.0, (ggml_time_us() - t_start)/1e6);
     }
 
-    // the learned profile: the loaded one, if any, updated with the lookups of this session
+    // the learned profile: the loaded one, if any, updated with the tokens of this session
     void save_profile() const {
         const int32_t n_layer = (int32_t) layers.size();
         llama_moe_profile out = prof;
         if (out.n_layer != n_layer || out.n_expert != n_expert_model) {
             out.init(n_layer, n_expert_model);
         }
-        int64_t n_new = 0;
+        int64_t n_new = 0; // the most tokens of a layer
         for (int32_t il = 0; il < n_layer; ++il) {
             if (layers[il].ig < 0) {
                 continue;
             }
             const moe_cache_lru & lru = groups[layers[il].ig].lru;
-            const int64_t n_plans = lru.n_plans.empty() ? 0 : lru.n_plans[il];
-            if (n_plans == 0 || lru.n_expert != n_expert_model) {
+            const int64_t n_tok = lru.n_tok.empty() ? 0 : lru.n_tok[il];
+            if (n_tok == 0 || lru.n_expert != n_expert_model) {
                 continue;
             }
-            llama_moe_profile_merge(out, il, n_plans, lru.n_picked.data() + lru.make_key(il, 0));
-            n_new += n_plans;
+            llama_moe_profile_merge(out, il, n_tok, lru.n_picked.data() + lru.make_key(il, 0));
+            n_new = std::max(n_new, n_tok);
         }
         if (n_new == 0) {
             LLAMA_LOG_INFO("%s: no MoE cache lookups in this session, the profile %s is not written\n", __func__, profile_save.c_str());
@@ -1323,21 +1356,26 @@ struct llama_moe_cache::impl {
         }
         const std::vector<uint8_t> bytes = llama_moe_profile_serialize(out);
         const std::string tmp = profile_save + ".tmp";
+        std::error_code ec;
         {
+            // closed before the check, so an error of the final flush (a full disk) is seen and the old file is kept
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
             f.write((const char *) bytes.data(), (std::streamsize) bytes.size());
-            if (!f) {
+            f.close();
+            if (f.fail()) {
                 LLAMA_LOG_ERROR("%s: failed to write the MoE cache profile %s\n", __func__, tmp.c_str());
+                std::filesystem::remove(tmp, ec);
                 return;
             }
         }
-        std::error_code ec;
         std::filesystem::rename(tmp, profile_save, ec);
         if (ec) {
             LLAMA_LOG_ERROR("%s: failed to replace the MoE cache profile %s: %s\n", __func__, profile_save.c_str(), ec.message().c_str());
+            std::filesystem::remove(tmp, ec);
             return;
         }
-        LLAMA_LOG_INFO("%s: MoE cache profile %s written: %lld lookups of this session added\n", __func__, profile_save.c_str(), (long long) n_new);
+        LLAMA_LOG_INFO("%s: MoE cache profile %s written: the tokens of this session added (up to %lld per layer)\n", __func__,
+            profile_save.c_str(), (long long) n_new);
     }
 
     // the device that caches layer il
@@ -1617,7 +1655,7 @@ struct llama_moe_cache::impl {
         if (n_cached_layers > 0 && stats_warm.hits + stats_warm.misses > 0) {
             const size_t n = stats_warm.hits + stats_warm.misses;
             LLAMA_LOG_INFO("llama_moe_cache: warm-up (first %zu lookups of each layer, ubatch <= 8): hits = %zu, misses = %zu, hit rate = %.2f%%%s\n",
-                warm_lookups, stats_warm.hits, stats_warm.misses, 100.0*stats_warm.hits/n, prof.n_layer > 0 ? ", warm start from a profile" : ", cold start");
+                warm_lookups, stats_warm.hits, stats_warm.misses, 100.0*stats_warm.hits/n, n_warm_placed > 0 ? ", warm start from a profile" : ", cold start");
         }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);

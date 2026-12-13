@@ -1,6 +1,7 @@
 #include "llama-moe-profile.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -8,6 +9,7 @@
 void llama_moe_profile::init(int32_t n_layer, int32_t n_expert) {
     this->n_layer  = n_layer;
     this->n_expert = n_expert;
+    n_layer_file   = 0;
     weight.assign(n_layer, 0.0);
     p.assign((size_t) n_layer*n_expert, 0.0f);
 }
@@ -47,6 +49,9 @@ llama_moe_profile_kind llama_moe_profile_parse(const std::vector<uint8_t> & buf,
         if (version != 1) {
             throw bad("unknown version");
         }
+        if (nl == 0 || nl > LLAMA_MOE_PROFILE_MAX_LAYERS) {
+            throw bad("an implausible number of layers");
+        }
         if ((int64_t) ne != n_expert) {
             throw bad("made for another number of experts");
         }
@@ -55,17 +60,20 @@ llama_moe_profile_kind llama_moe_profile_parse(const std::vector<uint8_t> & buf,
         }
         const size_t off_p = 16 + (size_t) nl*sizeof(double);
         for (int32_t il = 0; il < std::min<int64_t>(n_layer, nl); ++il) {
-            memcpy(&out.weight[il], buf.data() + 16 + il*sizeof(double), sizeof(double));
-            memcpy(out.p.data() + (size_t) il*ne, buf.data() + off_p + (size_t) il*ne*sizeof(float), ne*sizeof(float));
-            if (!(out.weight[il] >= 0.0)) {
-                throw bad("a negative or NaN weight");
+            double w;
+            memcpy(&w, buf.data() + 16 + il*sizeof(double), sizeof(double));
+            if (!std::isfinite(w) || w < 0.0) {
+                throw bad("a negative or non-finite weight");
             }
+            out.weight[il] = std::min(w, LLAMA_MOE_PROFILE_MAX_WEIGHT);
+            memcpy(out.p.data() + (size_t) il*ne, buf.data() + off_p + (size_t) il*ne*sizeof(float), ne*sizeof(float));
         }
         for (float & v : out.p) {
             if (!(v >= 0.0f && v <= 1.0f)) {
                 throw bad("a share outside [0, 1]");
             }
         }
+        out.n_layer_file = nl;
         return LLAMA_MOE_PROFILE_LEARNED;
     }
 
@@ -82,12 +90,15 @@ llama_moe_profile_kind llama_moe_profile_parse(const std::vector<uint8_t> & buf,
     const uint32_t ne  = strp ? u32(12) : u32(8);
     const uint32_t n   = strp ? u32(20) : u32(12);
     const size_t   off = strp ? 24 : 20;
+    if (nl == 0 || nl > LLAMA_MOE_PROFILE_MAX_LAYERS) {
+        throw bad("an implausible number of layers");
+    }
     if ((int64_t) ne != n_expert) {
         throw bad("made for another number of experts");
     }
     const uint64_t n_all = (uint64_t) nl*ne;
-    if (n_all == 0 || (strp ? (n > n_all || buf.size() < off + 4*(size_t) n)
-                            : (n != n_all || u32(16) != n || buf.size() != off + 8*(size_t) n))) {
+    if (strp ? (n > n_all || buf.size() < off + 4*(size_t) n)
+             : (n != n_all || u32(16) != n || buf.size() != off + 8*(size_t) n)) {
         throw bad("the ranking does not match its header");
     }
     std::vector<std::pair<uint16_t, uint16_t>> ranked(n);
@@ -104,7 +115,9 @@ llama_moe_profile_kind llama_moe_profile_parse(const std::vector<uint8_t> & buf,
         ranked[r] = { le[0], le[1] };
     }
 
-    bool layer_order = n > 0;
+    // layer 0's experts in order, then layer 1's, ...: a placeholder with no routing information (common/expert-
+    // profile.h, is_layer_order); a partial ranking shorter than one layer is too short to tell
+    bool layer_order = n >= ne;
     for (uint32_t r = 0; r < n && layer_order; ++r) {
         layer_order = ranked[r].first == r/ne && ranked[r].second == r%ne;
     }
@@ -122,15 +135,16 @@ llama_moe_profile_kind llama_moe_profile_parse(const std::vector<uint8_t> & buf,
     for (int32_t il = 0; il < std::min<int64_t>(n_layer, nl); ++il) {
         out.weight[il] = LLAMA_MOE_PROFILE_RANKING_WEIGHT;
     }
+    out.n_layer_file = nl;
     return strp ? LLAMA_MOE_PROFILE_RANKING_STRATA : LLAMA_MOE_PROFILE_RANKING_BASALT;
 }
 
-void llama_moe_profile_merge(llama_moe_profile & prof, int32_t il, int64_t n_plans, const int64_t * n_picked) {
-    if (il < 0 || il >= prof.n_layer || n_plans <= 0) {
+void llama_moe_profile_merge(llama_moe_profile & prof, int32_t il, int64_t n_tokens, const int64_t * n_picked) {
+    if (il < 0 || il >= prof.n_layer || n_tokens <= 0) {
         return;
     }
     const double w0 = prof.weight[il];
-    const double w  = w0 + (double) n_plans;
+    const double w  = w0 + (double) n_tokens;
     for (int32_t e = 0; e < prof.n_expert; ++e) {
         float & v = prof.p[(size_t) il*prof.n_expert + e];
         v = (float) std::clamp((v*w0 + (double) n_picked[e])/w, 0.0, 1.0);
