@@ -1441,6 +1441,7 @@ struct llama_moe_cache::impl {
     std::array<uint64_t, moe_cache_streamer::n_buf> stream_last{}; // the last ticket of each ring entry
     std::vector<std::pair<int32_t, int32_t>> stream_list;           // the streamed layers of the graph being started, ring entries
     std::unordered_map<const ggml_tensor *, ggml_tensor *> stream_views; // host experts -> waited ring view, for the layer being built
+    std::unordered_map<const ggml_tensor *, llama_moe_cache_scales> stream_scales; // host experts -> their scales for the ring view, on the device
     size_t n_stream_lends = 0;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
@@ -2660,7 +2661,12 @@ struct llama_moe_cache::impl {
 
         ggml_context * ctx0 = g.ctx0;
         ggml_backend_t backend = devices[gr.id].backend;
-        std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> views;
+        struct stream_view {
+            const ggml_tensor *    w;
+            ggml_tensor *          vw;
+            llama_moe_cache_scales scales;
+        };
+        std::vector<stream_view> views;
         for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
             if (w == nullptr) {
                 continue;
@@ -2671,26 +2677,40 @@ struct llama_moe_cache::impl {
             }
             ggml_tensor * bank = gr.banks[it->second.ip];
             ggml_tensor * v = ggml_view_3d(ctx0, bank, bank->ne[0], bank->ne[1], ne, bank->nb[1], bank->nb[2], rb*bank->nb[2]);
-            // the ring holds the experts in expert order: the matmul reads them with the selected experts and the scales
-            // of the host experts
+            // the ring holds the experts in expert order: the matmul reads them with the selected experts, and their
+            // scales from the device: the scale banks' columns of the ring slots, which stream_begin fills with the
+            // layer's scales in expert order, or the device copy of a per-tensor scale (a scale in a host buffer would
+            // start a split of the scheduler at every matmul, between the gate, up and down products)
+            llama_moe_cache_scales rs = {};
+            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                if ((k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? g.get_weight_scale(w) : g.get_input_scale(w)) == nullptr) {
+                    continue;
+                }
+                ggml_tensor * sb = gr.scale_banks[it->second.ip][k];
+                rs[k] = sb == nullptr ? it->second.scales[k] : sb->ne[0] == 1 ?
+                    ggml_view_1d(ctx0, sb, ne, rb*sb->nb[1]) :
+                    ggml_view_2d(ctx0, sb, sb->ne[0], ne, sb->nb[1], rb*sb->nb[1]);
+            }
             ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, w->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
-            if (!ggml_backend_supports_op(backend, ggml_mul_mat_id_ext(ctx0, v, b, selected_experts, g.get_weight_scale(w), g.get_input_scale(w)))) {
+            if (!ggml_backend_supports_op(backend, ggml_mul_mat_id_ext(ctx0, v, b, selected_experts,
+                    rs[LLAMA_MOE_CACHE_SCALE_WEIGHT], rs[LLAMA_MOE_CACHE_SCALE_INPUT]))) {
                 return false;
             }
             ggml_tensor * vw = ggml_moe_host_stream_wait(ctx0, v, &stream_desc, il, buf);
             if (!ggml_backend_supports_op(backend, vw)) {
                 return false;
             }
-            views.emplace_back(w, vw);
+            views.push_back({ w, vw, rs });
         }
         if (views.empty()) {
             return false;
         }
-        for (const auto & [w, vw] : views) {
-            ggml_backend_sched_set_tensor_backend(g.sched, vw, backend);
-            g.cb(vw, "ffn_moe_stream_wait", il);
-            ggml_build_forward_expand(g.gf, vw);
-            stream_views[w] = vw;
+        for (const auto & sv : views) {
+            ggml_backend_sched_set_tensor_backend(g.sched, sv.vw, backend);
+            g.cb(sv.vw, "ffn_moe_stream_wait", il);
+            ggml_build_forward_expand(g.gf, sv.vw);
+            stream_views[sv.w]  = sv.vw;
+            stream_scales[sv.w] = sv.scales;
         }
         return true;
     }
@@ -2828,6 +2848,19 @@ struct llama_moe_cache::impl {
                     e += n;
                 }
             }
+            // the layer's scales into the scale banks' columns of the ring slots, in expert order (build_stream's views)
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    ggml_tensor * sb = g.scale_banks[ip][k];
+                    const std::vector<float> & v = l.scales[ip][k];
+                    if (sb == nullptr || v.empty()) {
+                        continue;
+                    }
+                    const size_t size = (size_t) ne*sb->nb[1];
+                    GGML_ASSERT(v.size()*sizeof(float) == size);
+                    j.uploads.push_back({ sb, (size_t) rb*sb->nb[1], v.data(), size, 1, size });
+                }
+            }
             jobs.push_back(std::move(j));
         }
         stream->n_graphs++;
@@ -2837,6 +2870,11 @@ struct llama_moe_cache::impl {
     ggml_tensor * get_stream_weight(const ggml_tensor * w) const {
         const auto it = stream_views.find(w);
         return it != stream_views.end() ? it->second : nullptr;
+    }
+
+    ggml_tensor * get_stream_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
+        const auto it = stream_scales.find(w);
+        return it != stream_scales.end() ? it->second[kind] : nullptr;
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
@@ -2972,6 +3010,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     // the ring views are those of this layer only
     pimpl->stream_views.clear();
+    pimpl->stream_scales.clear();
 
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
     bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
@@ -3125,6 +3164,10 @@ void llama_moe_cache::hosted_end() {
 
 void llama_moe_cache::stream_begin(ggml_cgraph * gf) {
     pimpl->stream_begin(gf);
+}
+
+ggml_tensor * llama_moe_cache::get_stream_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
+    return pimpl->get_stream_scales(w, kind);
 }
 
 ggml_tensor * llama_moe_cache::get_stream_weight(const ggml_tensor * w) const {

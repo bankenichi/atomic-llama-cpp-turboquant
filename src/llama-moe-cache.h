@@ -79,6 +79,10 @@ public:
     // prefill streaming: the ring view that the matmul of w reads, for the layer being built, nullptr if not streamed
     ggml_tensor * get_stream_weight(const ggml_tensor * w) const;
 
+    // prefill streaming: the weight or input scales of the ring view of w on the cache device, in expert order (or the
+    // device copy of a per-tensor scale), nullptr if w is not streamed or has no such scale
+    ggml_tensor * get_stream_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
+
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
