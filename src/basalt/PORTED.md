@@ -99,6 +99,13 @@ platform and instrumentation headers they include:
 | `src/platform/process.cpp` | `src/platform/process.cpp` | none |
 | `src/platform/system.cpp` | `src/platform/system.cpp` | none |
 
+Round A step 3, the doorbell between the GPU and the host thread that computes the experts in host memory. This file
+lives with the CUDA backend, so its path is outside `src/basalt/`:
+
+| Fork file | Basalt file | Changes |
+|---|---|---|
+| `ggml/src/ggml-cuda/basalt/doorbell.cuh` | `include/basalt/kernels/doorbell.cuh`, with `spin_pause` from `include/basalt/kernels/dp4a.hpp` | `spin_pause` defined in the file instead of including `dp4a.hpp`; it pauses only on sm_70 and newer, where `__nanosleep` exists |
+
 The target `llama-basalt-port` builds the reader and the platform files, and `llama-basalt-cpu` the expert pool and its
 kernels, as C++20 as Basalt does. libllama stays C++17, so the headers it includes keep to C++17. `llama-basalt-cpu` is
 built on x86-64 only, with Basalt's per-file vector-extension flags, and only when the compiler takes them; elsewhere
