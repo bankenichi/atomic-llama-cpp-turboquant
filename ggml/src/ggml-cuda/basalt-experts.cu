@@ -59,6 +59,7 @@ struct basalt_experts_match {
     const ggml_tensor * glu  = nullptr;
     ggml_tensor       * down = nullptr;
     int last = -1; // index of the down product's node
+    bool merged = false; // gate and up rows from one merged gate_up tensor (gate == up, the gate-up product)
     bk::NativeExpertLayout L;
 };
 
@@ -89,8 +90,47 @@ static bool basalt_scale_ok(const ggml_tensor * mm) {
     return s != nullptr && s->type == GGML_TYPE_F32 && ggml_nelements(s) == mm->src[0]->ne[2];
 }
 
+// a merged gate_up product's two halves as the GLU reads them: views of `gu` at 0 (gate) and n_ff floats (up)
+static bool basalt_merged_halves(const ggml_tensor * gu, const ggml_tensor * glu) {
+    const ggml_tensor * g = glu->src[0], * u = glu->src[1];
+    const int64_t n_ff = gu->ne[0]/2;
+    if (u == nullptr || g->op != GGML_OP_VIEW || u->op != GGML_OP_VIEW || g->src[0] != gu || u->src[0] != gu ||
+            gu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || gu->ne[0] != 2*n_ff) {
+        return false;
+    }
+    for (const ggml_tensor * v : { g, u }) {
+        if (v->ne[0] != n_ff || v->ne[1] != gu->ne[1] || v->ne[2] != gu->ne[2] || v->ne[3] != 1 ||
+                v->nb[1] != gu->nb[1] || v->nb[2] != gu->nb[2]) {
+            return false;
+        }
+    }
+    return g->view_offs == 0 && u->view_offs == (size_t) n_ff*sizeof(float);
+}
+
+// nothing outside the nodes [i, last] reads a result inside them, and none of them is a graph output: the views between
+// the products are in the range, so this is counted here rather than with ggml_can_fuse_subgraph_ext
+static bool basalt_range_private(const ggml_cgraph * cgraph, int i, int last) {
+    for (int k = i; k < last; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return false;
+        }
+        int uses = 0;
+        for (int j = k + 1; j <= last; ++j) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                uses += cgraph->nodes[j]->src[s] == t;
+            }
+        }
+        if (uses != ggml_node_get_use_count(cgraph, k)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basalt_experts_match & m) {
-    // the next three computing nodes after i, with only views between them
+    // the next computing nodes after i, with only views between them: gate, up, GLU, down; or, for a merged gate_up
+    // tensor (fork addition: the gate rows then the up rows of each expert, Basalt's blob order), gate-up, GLU, down
     int idx[4] = { i, -1, -1, -1 };
     int n = 1;
     for (int j = i + 1; j < cgraph->n_nodes && n < 4; ++j) {
@@ -100,13 +140,18 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
         }
         idx[n++] = j;
     }
-    if (n < 4) {
+    if (n < 3) {
+        return false;
+    }
+    const bool merged = cgraph->nodes[idx[1]]->op == GGML_OP_GLU;
+    const int  nn     = merged ? 3 : 4;
+    if (n < nn) {
         return false;
     }
     const ggml_tensor * a    = cgraph->nodes[idx[0]];
-    const ggml_tensor * b    = cgraph->nodes[idx[1]];
-    const ggml_tensor * glu  = cgraph->nodes[idx[2]];
-    ggml_tensor       * down = cgraph->nodes[idx[3]];
+    const ggml_tensor * b    = merged ? a : cgraph->nodes[idx[1]];
+    const ggml_tensor * glu  = cgraph->nodes[idx[nn - 2]];
+    ggml_tensor       * down = cgraph->nodes[idx[nn - 1]];
     if (a->op != GGML_OP_MUL_MAT_ID || b->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
@@ -115,9 +160,21 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
     if ((gop != GGML_GLU_OP_SWIGLU && gop != GGML_GLU_OP_GEGLU) || glu->src[1] == nullptr || ggml_get_op_params_i32(glu, 1) != 0) {
         return false;
     }
-    const ggml_tensor * gate = glu->src[0] == a ? a : glu->src[0] == b ? b : nullptr;
-    const ggml_tensor * up   = glu->src[1] == a ? a : glu->src[1] == b ? b : nullptr;
-    if (gate == nullptr || up == nullptr || gate == up || down->src[1] != glu) {
+    const ggml_tensor * gate = nullptr;
+    const ggml_tensor * up   = nullptr;
+    if (merged) {
+        if (!basalt_merged_halves(a, glu)) {
+            return false;
+        }
+        gate = up = a;
+    } else {
+        gate = glu->src[0] == a ? a : glu->src[0] == b ? b : nullptr;
+        up   = glu->src[1] == a ? a : glu->src[1] == b ? b : nullptr;
+        if (gate == nullptr || up == nullptr || gate == up) {
+            return false;
+        }
+    }
+    if (down->src[1] != glu) {
         return false;
     }
     const ggml_tensor * ids = gate->src[2];
@@ -132,10 +189,14 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
     if (!basalt_expert_type(G->type) || !basalt_expert_type(U->type) || !basalt_expert_type(D->type)) {
         return false;
     }
-    const int64_t n_embd = G->ne[0], n_ff = G->ne[1], n_e = G->ne[2];
+    // a merged NVFP4 gate_up has one weight scale an expert for both halves; Basalt's tail has one each
+    if (merged && G->type == GGML_TYPE_NVFP4) {
+        return false;
+    }
+    const int64_t n_embd = G->ne[0], n_ff = merged ? G->ne[1]/2 : G->ne[1], n_e = G->ne[2];
     const int64_t n_used = ids->ne[0], T = ids->ne[1];
-    if (!ggml_are_same_shape(G, U) || D->ne[0] != n_ff || D->ne[1] != n_embd || D->ne[2] != n_e ||
-            G->ne[3] != 1 || U->ne[3] != 1 || D->ne[3] != 1) {
+    if ((merged ? G->ne[1] != 2*n_ff : !ggml_are_same_shape(G, U)) || D->ne[0] != n_ff || D->ne[1] != n_embd ||
+            D->ne[2] != n_e || G->ne[3] != 1 || U->ne[3] != 1 || D->ne[3] != 1) {
         return false;
     }
     // x: one F32 row of n_embd per token, read by every slot (broadcast); ids: I32 [n_used, T]; the output F32 rows
@@ -173,10 +234,12 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
             !(L.n_embd == 2560 && L.n_ff % 2 == 0 && L.gu_row % 4 == 0 && L.up_row % 4 == 0 && L.up_off % 4 == 0)) {
         return false;
     }
+    // the up rows: a tensor of their own, or the second half of each expert's merged gate_up rows
     const char * g0 = (const char *) G->data;
+    const ptrdiff_t up_off = merged ? (ptrdiff_t) (n_ff*G->nb[1]) : (const char *) U->data - g0;
     if (G->nb[1] != L.gu_row || U->nb[1] != L.up_row || D->nb[1] != L.d_row ||
             G->nb[2] != U->nb[2] || G->nb[2] != D->nb[2] || G->nb[2] < L.bytes ||
-            (const char *) U->data - g0 != (ptrdiff_t) L.up_off || (const char *) D->data - g0 != (ptrdiff_t) L.down_off) {
+            up_off != (ptrdiff_t) L.up_off || (const char *) D->data - g0 != (ptrdiff_t) L.down_off) {
         return false;
     }
     if (((uintptr_t) g0 & 15) != 0 || (G->nb[2] & 15) != 0) {
@@ -184,19 +247,26 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
     }
 
     // nothing outside the pattern reads the gate, up or GLU results
-    const ggml_op ops[] = { a->op, b->op, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
-    const int outputs[] = { idx[3] };
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 4, ops, outputs, 1)) {
-        return false;
+    if (merged) {
+        if (!basalt_range_private(cgraph, idx[0], idx[2])) {
+            return false;
+        }
+    } else {
+        const ggml_op ops[] = { a->op, b->op, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
+        const int outputs[] = { idx[3] };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 4, ops, outputs, 1)) {
+            return false;
+        }
     }
     GGML_UNUSED(cc);
 
-    m.gate = gate;
-    m.up   = up;
-    m.glu  = glu;
-    m.down = down;
-    m.last = idx[3];
-    m.L    = L;
+    m.gate   = gate;
+    m.up     = up;
+    m.glu    = glu;
+    m.down   = down;
+    m.last   = idx[nn - 1];
+    m.merged = merged;
+    m.L      = L;
     return true;
 }
 
@@ -209,10 +279,11 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context & ctx, ggml_cgraph * 
     if (!basalt_experts_find(cgraph, i, cc, m)) {
         return 0;
     }
-    ggml_cuda_basalt_log_once("experts", "native_expert_grouped runs gate %s, up %s, down %s, %lld x %lld, %lld slots, %lld tokens",
+    ggml_cuda_basalt_log_once(m.merged ? "experts-merged" : "experts",
+        "native_expert_grouped runs gate %s, up %s, down %s%s, %lld x %lld, %lld slots, %lld tokens",
         ggml_type_name(m.gate->src[0]->type), ggml_type_name(m.up->src[0]->type), ggml_type_name(m.down->src[0]->type),
-        (long long) m.gate->src[0]->ne[0], (long long) m.gate->src[0]->ne[1], (long long) m.gate->src[0]->ne[2],
-        (long long) m.gate->src[2]->ne[1]);
+        m.merged ? " (merged gate_up)" : "", (long long) m.gate->src[0]->ne[0], (long long) m.down->src[0]->ne[0],
+        (long long) m.gate->src[0]->ne[2], (long long) m.gate->src[2]->ne[1]);
 
     const ggml_tensor * G   = m.gate->src[0];
     const ggml_tensor * x   = m.gate->src[1];

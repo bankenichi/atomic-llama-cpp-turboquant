@@ -197,14 +197,17 @@ template<> struct Fmt<142> { static constexpr int qk = 128, ipb = 4, step = 1;  
 template<> struct Fmt<143> { static constexpr int qk = 128, ipb = 4, step = 1;    // PTQ1_0
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return fk_vec_dot_ptq1_0_q8_1(v, y, kbx, iqs); } };
 
-// the fork's formats in each role (appended to iq_kernels.cu's GU_FMTS and D_FMTS)
-#define FORK_GU_FMTS(X) X(2) X(3) X(41) X(144) X(142) X(143)
-#define FORK_D_FMTS(X)  X(2) X(3) X(41) X(144) X(142) X(143)
+// the fork's formats in each role (appended to iq_kernels.cu's GU_FMTS and D_FMTS). The gate/up list also takes two of
+// Basalt's own formats that Basalt compiles only for the down matrix, IQ4_NL (20) and Q5_1 (7): their Fmt is Basalt's,
+// unchanged; only the gate/up kernels are instantiated for them here.
+#define FORK_TYPES(X)   X(2) X(3) X(41) X(144) X(142) X(143)
+#define FORK_GU_FMTS(X) FORK_TYPES(X) X(20) X(7)
+#define FORK_D_FMTS(X)  FORK_TYPES(X)
 
 inline bool fork_fmt(int t) {
     switch (t) {
 #define FK_CASE(T) case T:
-        FORK_GU_FMTS(FK_CASE)
+        FORK_TYPES(FK_CASE)
 #undef FK_CASE
             return true;
         default:

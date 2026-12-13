@@ -463,14 +463,19 @@ static bool llama_moe_cache_basalt_type(ggml_type t) {
     }
 }
 
-// blobs for separate gate, up and down tensors of types Basalt's kernel takes (merged gate_up tensors keep their banks)
+// blobs for gate, up and down tensors of types Basalt's kernel takes: separate gate and up tensors, or a merged gate_up
+// tensor (fork addition: its gate rows then its up rows per expert, the same bytes as separate gate and up; not NVFP4,
+// whose blob tail needs a scale for each half)
 static llama_moe_cache_blob llama_moe_cache_blob_layout(const llama_layer & layer, const std::vector<ggml_tensor *> & experts) {
     llama_moe_cache_blob res;
     if (const char * e = getenv("LLAMA_MOE_CACHE_BLOBS"); e != nullptr && strcmp(e, "0") == 0) {
         return res;
     }
-    if (experts.size() != 3 || experts[0] != layer.ffn_gate_exps || experts[1] != layer.ffn_up_exps ||
-            experts[2] != layer.ffn_down_exps) {
+    const bool separate = experts.size() == 3 && experts[0] == layer.ffn_gate_exps && experts[1] == layer.ffn_up_exps &&
+        experts[2] == layer.ffn_down_exps;
+    const bool merged = experts.size() == 2 && experts[0] == layer.ffn_gate_up_exps && experts[1] == layer.ffn_down_exps &&
+        experts[0]->type != GGML_TYPE_NVFP4;
+    if (!separate && !merged) {
         return res;
     }
     for (const ggml_tensor * t : experts) {
