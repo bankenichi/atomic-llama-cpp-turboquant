@@ -454,6 +454,9 @@ static bool llama_moe_cache_basalt_type(ggml_type t) {
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ1_M:
         case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4: case GGML_TYPE_Q2_0:
+        // the fork's own block types, formats beside Basalt's (ggml-cuda/basalt/glue/fork_fmts.cuh)
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q1_0: case GGML_TYPE_PQ1_0: case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
             return true;
         default:
             return false;

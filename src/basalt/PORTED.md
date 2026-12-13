@@ -132,7 +132,8 @@ files above.
 Round K0, Basalt's shared CUDA kernel layer: the sources of its targets `kernels`, `kernels_tile`, `mmq`,
 `prefill_fp8`, `fp8_tma`, `window_gemm`, `prefill_fp4`, `prefill_mxfp8`, `prefill_i8` and `prefill_q8`, with every
 header they include. They are under `ggml/src/ggml-cuda/basalt/` at Basalt's paths, next to the K1 files above.
-Every file compiled unchanged. Basalt's third-party notices for these files (ggml and llama.cpp, Infernix, ninfer,
+Every file compiled unchanged; one has since changed (`src/kernels/cuda/iq_kernels.cu`, for the fork's own weight
+types, below). Basalt's third-party notices for these files (ggml and llama.cpp, Infernix, ninfer,
 ingine-batch, ExLlamaV3, sushi) are in `licenses/THIRD_PARTY_LICENSES-basalt`, Basalt's own file; each file's header
 names the projects it credits.
 
@@ -247,7 +248,7 @@ files; the fork reads its models its own way.
 | `src/kernels/cuda/gqa_attn.cu` | `src/kernels/cuda/gqa_attn.cu` | none |
 | `src/kernels/cuda/gu2.cuh` | `src/kernels/cuda/gu2.cuh` | none |
 | `src/kernels/cuda/head_topk.cu` | `src/kernels/cuda/head_topk.cu` | none |
-| `src/kernels/cuda/iq_kernels.cu` | `src/kernels/cuda/iq_kernels.cu` | none |
+| `src/kernels/cuda/iq_kernels.cu` | `src/kernels/cuda/iq_kernels.cu` | changed: one fork hook, so the routed-expert kernels take the fork's own block types (see "Fork additions on Basalt's frame" below). After Basalt's `Fmt` specialisations it includes `glue/fork_fmts.cuh` when the build defines `BASALT_FORK_FMTS` (otherwise empty lists and two stubs); `GU_FMTS` and `D_FMTS` end with that file's `FORK_GU_FMTS(X)` and `FORK_D_FMTS(X)`; `iq_row_bytes` asks `fork_fmt_row_bytes` for a type it does not know; `native_expert_supported` takes a type that `is_iq` or `fork_fmt` names. Basalt's own types take the same paths as before |
 | `src/kernels/cuda/logprobs.cu` | `src/kernels/cuda/logprobs.cu` | none |
 | `src/kernels/cuda/mhc.cu` | `src/kernels/cuda/mhc.cu` | none |
 | `src/kernels/cuda/mhc_plain.cu` | `src/kernels/cuda/mhc_plain.cu` | none |
@@ -315,6 +316,15 @@ files; the fork reads its models its own way.
 | `src/prefill/moe_mmq.cu` | `src/prefill/moe_mmq.cu` | none |
 | `src/prefill/moe_mxfp8.cu` | `src/prefill/moe_mxfp8.cu` | none |
 | `src/prefill/q8_gemm.cu` | `src/prefill/q8_gemm.cu` | none |
+
+Fork additions on Basalt's frame (the fork's own weight types, round K). These are not Basalt's code: they extend
+Basalt's routed-expert kernels to weight types Basalt does not have, on Basalt's plan, grouping, q8_1 activations and
+blob layout. `docs/development/basalt-port.md` says for each what is Basalt's and what is new.
+
+| Fork file | What it is |
+|---|---|
+| `ggml/src/ggml-cuda/basalt/glue/fork_fmts.cuh` | `Fmt` specialisations for Q4_0, Q4_1, Q1_0, PQ1_0, PQ2_0 and PTQ1_0, beside Basalt's in `iq_kernels.cu` (through its fork hook). The dots of the first five are the CUDA branches of the fork's `ggml-cuda/vecdotq.cuh`, renamed; the PTQ1_0 dot is new (the fork's CUDA dot reads a q8_1 variant with exact integer sums, which Basalt's activations do not carry). `basalt/CMakeLists.txt` defines `BASALT_FORK_FMTS` and adds `glue/` to the include path of `ggml-basalt-kernels` |
+| `ggml/src/ggml-cuda/basalt-factor.cu`, `basalt-factor.cuh` | the binary-factor (S1_32) routed experts of the fork's factored models: the gate-up bank, SwiGLU and the down bank as one launch sequence on Basalt's plan (`basalt-plan.cuh`) and q8_1 rows. New code; the sign unpack is the fork's `vec_dot_s1_32` |
 
 The target `llama-basalt-port` builds the reader and the platform files, and `llama-basalt-cpu` the expert pool and its
 kernels, as C++20 as Basalt does. libllama stays C++17, so the headers it includes keep to C++17. `llama-basalt-cpu` is

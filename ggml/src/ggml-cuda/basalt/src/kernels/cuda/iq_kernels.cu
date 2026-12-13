@@ -748,6 +748,16 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 4, step = 1;
 template<> struct Fmt<46> { static constexpr int qk = 128, ipb = 16, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp8_q8_1(v, y, kbx, iqs); } };
 
+// fork hook (src/basalt/PORTED.md): the fork's own block types as further formats (glue/fork_fmts.cuh)
+#if defined(BASALT_FORK_FMTS)
+#include "fork_fmts.cuh"
+#else
+#define FORK_GU_FMTS(X)
+#define FORK_D_FMTS(X)
+inline bool fork_fmt(int) { return false; }
+inline size_t fork_fmt_row_bytes(int, int64_t) { return 0; }
+#endif
+
 // NVFP4 experts end in a 16-byte tail {s_gate, s_up, s_down, 0}: the FP32 scale of each matrix, on its output.
 constexpr size_t kNvfp4Tail = 16;
 
@@ -774,8 +784,8 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46)
-#define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46)
+#define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46) FORK_GU_FMTS(X)
+#define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46) FORK_D_FMTS(X)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(39) X(40) X(46)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -3518,7 +3528,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 46: return (size_t) (n / 128) * sizeof(block_mxfp8);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
-        default: return 0;
+        default: return fork_fmt_row_bytes(t, n);   // fork hook
     }
 }
 
@@ -3620,7 +3630,8 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
 #undef MIX_OK
         default: break;
     }
-    return mix && qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
+    return mix && qg > 0 && qd > 0 && (is_iq(gu_type) || fork_fmt(gu_type)) && (is_iq(d_type) || fork_fmt(d_type)) &&
+           n_embd % qg == 0 && n_ff % qd == 0 &&
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
 }
 

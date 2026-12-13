@@ -16431,6 +16431,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_moe_blob(type, type, type, false, 32, 8, 2048, 512, n));
         }
     }
+    // the fork's own block types on Basalt's grouped expert kernel (fork addition, basalt/glue/fork_fmts.cuh): gate, up
+    // and down of one type at 1 and 16 tokens, and at 17 (ggml-cuda's path on the same blobs)
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q1_0, GGML_TYPE_PQ1_0, GGML_TYPE_PQ2_0,
+                            GGML_TYPE_PTQ1_0 }) {
+        for (int n : { 1, 16, 17 }) {
+            test_cases.emplace_back(new test_moe_blob(type, type, type, false, 16, 4, 512, 256, n));
+        }
+    }
     // binary-factor routed experts (test_factor_experts): a small shape with short rank rows (2 and 3 sign words), F16
     // and F32 scale tables; the Flash-Next student's trunk shape with 32 experts (many entries per expert) and with its
     // 512 (one entry each); its MTP layer's ranks. 1 and 16 tokens on the Basalt-frame chain, 17 on ggml-cuda's ops.

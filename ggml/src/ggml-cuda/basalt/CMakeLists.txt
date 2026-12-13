@@ -80,6 +80,10 @@ ggml_basalt_target(ggml-basalt-kernels "${_basalt_arch}"
     ${_k}/iq_kernels.cu ${_k}/gdn_window.cu ${_k}/gdn_commit.cu ${_k}/gdn_prompt.cu ${_k}/dense_ops.cu
     ${_k}/moe_ffn.cu ${_k}/gqa_attn.cu ${_k}/nvfp4_planes.cu ${_k}/mhc.cu ${_k}/mhc_plain.cu ${_k}/router.cu
     ${_k}/route_tail_skip.cu ${_k}/row_norm.cu ${_k}/exl3_kernels.cu)
+# the fork's own block types as formats of the routed-expert kernels (glue/fork_fmts.cuh, included by iq_kernels.cu's
+# one fork hook; src/basalt/PORTED.md)
+target_compile_definitions(ggml-basalt-kernels PRIVATE BASALT_FORK_FMTS)
+target_include_directories(ggml-basalt-kernels PRIVATE ${_b}/glue)
 # "Match the pinned llama.cpp CUDA arithmetic contract" (Basalt): these files only, with fast math
 set_source_files_properties(${_k}/native_mmvq.cu ${_k}/native_mmvq_wide_q80.cu ${_k}/native_mmvq_wide_kquant.cu
     ${_k}/native_bf16.cu ${_k}/q6k_vhead.cu ${_k}/q80_screen.cu

@@ -30,6 +30,10 @@ static_assert(GGML_TYPE_IQ2_XXS == 16 && GGML_TYPE_IQ2_XS == 17 && GGML_TYPE_IQ3
               GGML_TYPE_IQ4_NL == 20 && GGML_TYPE_IQ3_S == 21 && GGML_TYPE_IQ2_S == 22 && GGML_TYPE_IQ4_XS == 23 &&
               GGML_TYPE_IQ1_M == 29, "Basalt type ids");
 static_assert(GGML_TYPE_MXFP4 == 39 && GGML_TYPE_NVFP4 == 40 && GGML_TYPE_Q2_0 == 42, "Basalt type ids");
+// the fork's types in basalt/glue/fork_fmts.cuh, by the same ids
+static_assert(GGML_TYPE_Q4_0 == 2 && GGML_TYPE_Q4_1 == 3 && GGML_TYPE_Q1_0 == 41 && GGML_TYPE_PQ2_0 == 142 &&
+              GGML_TYPE_PTQ1_0 == 143 && GGML_TYPE_PQ1_0 == 144,
+              "fork_fmts.cuh type ids");
 
 static bool basalt_expert_type(ggml_type t) {
     switch (t) {
@@ -38,6 +42,9 @@ static bool basalt_expert_type(ggml_type t) {
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ1_M:
         case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4: case GGML_TYPE_Q2_0:
+        // the fork's own block types, formats beside Basalt's (basalt/glue/fork_fmts.cuh)
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q1_0: case GGML_TYPE_PQ1_0: case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
             return true;
         default:
             return false;
