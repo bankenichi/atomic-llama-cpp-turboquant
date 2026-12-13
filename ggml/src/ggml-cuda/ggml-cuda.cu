@@ -2993,7 +2993,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     break;
                 }
                 if (ggml_cuda_basalt_fp8_prompt_supported(dst, ggml_cuda_info().devices[ctx.device].cc)) {
-                    ggml_cuda_basalt_fp8_prompt(ctx, dst);
+                    if (!ggml_cuda_basalt_fp8_prompt(ctx, dst)) {
+                        ggml_cuda_op_mul_mat_scale(ctx, dst); // a scale per row
+                    }
                     break;
                 }
                 const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);

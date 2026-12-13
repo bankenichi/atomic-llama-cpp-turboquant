@@ -72,7 +72,7 @@ bool ggml_cuda_basalt_opt_in(int cc, const char * name) {
 bool ggml_cuda_basalt_wgemm_supported(const ggml_tensor *, int) { return false; }
 void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("window_gemm: not built"); }
 bool ggml_cuda_basalt_fp8_prompt_supported(const ggml_tensor *, int) { return false; }
-void ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("fp8 prompt GEMM: not built"); }
+bool ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("fp8 prompt GEMM: not built"); }
 
 #else
 
@@ -186,15 +186,17 @@ bool ggml_cuda_basalt_fp8_prompt_supported(const ggml_tensor * op, int cc) {
     if ((p != GGML_PREC_UNDEFINED && p != GGML_PREC_Q8) || ggml_prec_get_acc(op) == GGML_PREC_F32) {
         return false;
     }
-    // the weight scale: none or one for the matrix (fp8::gemm's w_scale); no activation scale
+    // the weight scale: none, one for the matrix (fp8::gemm's w_scale), or one a row (applied after the product, as
+    // ggml-cuda applies a scale its kernel does not fold); no activation scale
     const ggml_tensor * s = ggml_get_src_scale(op, 0);
-    if (s != nullptr && (s->type != GGML_TYPE_F32 || ggml_nelements(s) != 1)) {
+    if (s != nullptr && (s->type != GGML_TYPE_F32 ||
+            (ggml_nelements(s) != 1 && !(ggml_nelements(s) == rows && s->ne[0] == rows && ggml_is_contiguous(s))))) {
         return false;
     }
     return ggml_get_src_scale(op, 1) == nullptr;
 }
 
-void ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+bool ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * a = dst->src[0];
     const ggml_tensor * b = dst->src[1];
     const ggml_tensor * s = ggml_get_src_scale(dst, 0);
@@ -203,15 +205,17 @@ void ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t K    = a->ne[0];
     const int64_t rows = a->ne[1];
     const int64_t T    = b->ne[1]*b->ne[2]*b->ne[3];
-    ggml_cuda_basalt_log_once("fp8prompt", "fp8 gemm runs FP8 E4M3 %s, K %lld into %lld rows, %lld columns", a->name,
-        (long long) K, (long long) rows, (long long) T);
+    const bool folded  = s == nullptr || ggml_nelements(s) == 1;
+    ggml_cuda_basalt_log_once("fp8prompt", "fp8 gemm runs FP8 E4M3 %s, K %lld into %lld rows, %lld columns%s", a->name,
+        (long long) K, (long long) rows, (long long) T, folded ? "" : ", its row scales applied after");
 
     // the activations as E4M3 rows with one FP32 scale each (rows of src1 nb[1] apart; contiguous when flattened)
     const int64_t ld = b->ne[2] == 1 && b->ne[3] == 1 ? (int64_t) (b->nb[1]/sizeof(float)) : K;
     ggml_cuda_pool_alloc<char> act(ctx.pool(), f8p::act_bytes(T, K));
     f8p::quantize((const float *) b->data, T, K, ld, act.get(), stream);
-    f8p::gemm((const uint8_t *) a->data, rows, K, s != nullptr ? (const float *) s->data : nullptr, act.get(), T,
+    f8p::gemm((const uint8_t *) a->data, rows, K, s != nullptr && folded ? (const float *) s->data : nullptr, act.get(), T,
         dst->data, rows, f8p::Epilogue::Store, stream);
+    return folded;
 }
 
 #endif // GGML_CUDA_BASALT

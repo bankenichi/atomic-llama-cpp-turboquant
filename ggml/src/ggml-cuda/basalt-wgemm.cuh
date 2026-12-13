@@ -29,8 +29,9 @@ void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // Round K2: MUL_MAT of FP8 E4M3 weights at prompt widths (more than window_gemm's 16 columns) on Basalt's prompt GEMM
 // (basalt/src/prefill/fp8_gemm.cu, W8A8 on the FP8 tensor cores): src1 rounded to E4M3 with one scale a row (amax / 448),
-// one weight scale for the matrix (or none) folded in; rows a multiple of 128, K of 64. GGML_CUDA_BASALT_OFF=fp8prompt
-// keeps ggml-cuda's path.
+// one weight scale for the matrix (or none) folded in; rows a multiple of 128, K of 64. A weight scale per row (a pack's
+// FP8 projections) is not folded: returns false, and the caller applies it to the output as for ggml-cuda's kernels.
+// GGML_CUDA_BASALT_OFF=fp8prompt keeps ggml-cuda's path.
 bool ggml_cuda_basalt_fp8_prompt_supported(const ggml_tensor * op, int cc);
 
-void ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

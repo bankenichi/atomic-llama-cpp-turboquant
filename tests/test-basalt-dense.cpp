@@ -3,7 +3,8 @@
 // row scale applied after the product) on the same GPU backend, and both against a double-precision reference over the
 // q8_1 activations both forms quantize to, with their scale as half (as mmvq and dense_sk keep it) and as float (as
 // MMQ does), and against a third over Basalt's int8 rows (one scale a token, amax / 127: the I8 form's activations on
-// Basalt's int8 prompt GEMM, which ggml-cuda takes from 17 columns for rows a multiple of 128). The shapes are
+// Basalt's int8 prompt GEMM, which ggml-cuda takes from 17 columns for rows a multiple of 128 with
+// GGML_CUDA_BASALT_ON=i8prompt). The shapes are
 // Swift-Qwen4-35B-A3B's int8 projections; 1 to 8 columns take dense_sk's dp4a tiles, wider windows its tensor-core
 // form or the prompt GEMM. Prints each form's relative RMS error against the references and the largest relative
 // difference between the forms. Exits 0 (skipped) without a GPU that takes the op.
@@ -196,8 +197,8 @@ int main() {
         return 0;
     }
     std::printf("backend %s\n", ggml_backend_name(backend));
-    // each form quantizes the activations to the codes of one reference (q8_1 for Q8_0 and for I8 below 17 columns or
-    // with GGML_CUDA_BASALT_OFF=i8prompt, Basalt's int8 rows for I8 on its prompt GEMM) and takes exact int32 dots; only
+    // each form quantizes the activations to the codes of one reference (q8_1 for Q8_0, and for I8 on dense_sk; Basalt's
+    // int8 rows for I8 on its prompt GEMM, GGML_CUDA_BASALT_ON=i8prompt from 17 columns) and takes exact int32 dots; only
     // the float sums' order and the precision of the activation scale (half or float, see q8_1_ref) differ, so each form
     // is within float rounding of one reference (the bound allows the rare code that a fast-math division rounds the
     // other way). The I8 form's line names the reference it matches; GGML_CUDA_BASALT_LOG=1 names the kernels

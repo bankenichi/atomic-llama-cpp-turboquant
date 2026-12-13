@@ -16402,8 +16402,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // int8 rows with their scales right after the codes (the pack's layout): up to 8 columns on Basalt's shared
     // native_i8row_mmvq with GGML_CUDA_BASALT_ON=i8row where its targets are built, dense_sk otherwise and at 9
-    // and at prompt widths (17 columns or more): CUDA runs Basalt's int8 prompt GEMM (gemm_segmented, the activations
-    // rounded to int8 per row) where its targets are built and the rows are a multiple of 128 (512), dense_sk else (136)
+    // and at prompt widths (17 columns or more): dense_sk, or with GGML_CUDA_BASALT_ON=i8prompt Basalt's int8 prompt
+    // GEMM (gemm_segmented, the activations rounded to int8 per row) where its targets are built and the rows are a
+    // multiple of 128 (512; 136 stays on dense_sk)
     for (int64_t k : {2048, 4096}) {
         for (int64_t m : {512, 136}) {
             for (int64_t n : {1, 3, 8, 9, 17, 128, 512}) {

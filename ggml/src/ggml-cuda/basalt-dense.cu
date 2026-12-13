@@ -25,13 +25,15 @@ namespace i8p = basalt::prefill::i8;
 // ggml-basalt-prefill-i8, W8A8 on the int8 tensor cores), as Basalt's prompt path runs its int8 projections: above the
 // 16 columns of a verify window (Basalt's decode and verify steps read dense_sk), weights of whole 128-row tiles and
 // 128-value k-tiles. The activations are Basalt's int8 plane, one FP32 scale a row (amax / 127), where dense_sk reads
-// q8_1 rows (one scale per 32 values).
+// q8_1 rows (one scale per 32 values): coarser, measured at a mean KLD of 0.025 on the Swift pack's prompt (one scale
+// over a token's 2,048 values against one per 32), so it is opt-in (GGML_CUDA_BASALT_ON=i8prompt), as Basalt's FP4
+// activations for the experts are.
 static constexpr int64_t k_basalt_i8_prompt_min_cols = 17;
 // The split-K workspace the GEMM may use where its output tiles alone leave SMs idle (the bits are the same without)
 static constexpr size_t k_basalt_i8_ws_max = 32u << 20;
 
 static bool basalt_i8_prompt_ok(const ggml_tensor * a, const ggml_tensor * b, int64_t ncols, int cc) {
-    if (ncols < k_basalt_i8_prompt_min_cols || !ggml_cuda_basalt_on(cc, "i8prompt")) {
+    if (ncols < k_basalt_i8_prompt_min_cols || !ggml_cuda_basalt_opt_in(cc, "i8prompt")) {
         return false;
     }
     if (a->ne[0] % 128 != 0 || a->ne[1] % 128 != 0 || ((uintptr_t) a->data & 15) != 0) {
