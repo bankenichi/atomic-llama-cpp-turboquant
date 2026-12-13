@@ -1,0 +1,28 @@
+feature_id	files	regex	status	note
+tq-weights	ggml/src/ggml-cuda/mmvq-tq.cu,ggml/src/ggml-cuda/mmvq-tq.cuh	mmvq-tq	known-loss	the include and the calls were lost at dce2c2b08; both files are dead code
+tq-weights	ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq4_1s.comp,ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq4_1s.comp	dequant_tq4_1s|mul_mat_vec_tq4_1s	known-loss	not in the shader generator's type list and no pipeline uses them
+turbo-kv-types	ggml/src/ggml-vulkan/vulkan-shaders/dequant_turbo3_0.comp	dequant_turbo3_0	known-loss	not in the shader generator's type list and no pipeline uses it
+turbo-kv-types	ggml/src/ggml-metal/turbo-matrices.h	turbo-matrices	known-loss	no includer, before or after the August merge: an abandoned experiment
+turbo-kv-types	src/turbo-rotation-data-32.h	turbo-rotation-data-32	known-loss	no includer: leftover of the group-32 rotation experiment
+gdn-l8-kernels	ggml/src/ggml-cuda/gated_delta_net_l8.cuh	gated_delta_net_l8\.cuh	required	the L8V verify kernel is documented as unreachable since the 2026-12 merge, but the file is still included
+turbo-kv-types	ggml/src/ggml-cuda/turbo-quant.cuh	turbo-quant\.cuh	required	
+turbo-wht-op	ggml/src/ggml-cuda/turbo-wht.cu,ggml/src/ggml-cuda/turbo-wht.cuh	turbo-wht\.cuh	required	
+turbo-innerq	ggml/src/ggml-cuda/turbo-innerq.cu,ggml/src/ggml-cuda/turbo-innerq.cuh	turbo-innerq\.cuh	required	
+pq2-0	ggml/src/ggml-cuda/mmvq-pq2_0.cuh	mmvq-pq2_0\.cuh	required	
+pq2-0	ggml/src/ggml-cuda/mmq-pq2-j128.cuh	mmq-pq2-j128\.cuh	required	
+ptq1-0-pq1-0	ggml/src/ggml-cuda/mmvq-ptq1_0.cuh	mmvq-ptq1_0\.cuh	required	
+hopper-q1	ggml/src/ggml-cuda/mmq-hopper-q1.cu	ggml_cuda_mul_mat_q1_hopper	required	
+moe-host-op	ggml/src/ggml-cuda/moe-host.cu,ggml/src/ggml-cuda/moe-host.cuh	moe-host\.cuh	required	
+moe-weighted-reduce	ggml/src/ggml-cuda/moe-reduce.cu,ggml/src/ggml-cuda/moe-reduce.cuh	moe-reduce\.cuh	required	
+mul-gathered	ggml/src/ggml-cuda/mul-gathered.cu,ggml/src/ggml-cuda/mul-gathered.cuh	mul-gathered\.cuh	required	
+cuda-l2-hint	ggml/src/ggml-cuda/l2-hint.cuh	l2-hint\.cuh	required	
+cuda-topk-select	ggml/src/ggml-cuda/top-k-select.cuh	top-k-select\.cuh	required	
+gdn-l8-kernels	ggml/src/ggml-cuda/gated_delta_net_l8p.cuh	gated_delta_net_l8p\.cuh	required	
+lazy-stream	src/llama-tensor-stream.h,src/llama-tensor-stream.cpp	llama-tensor-stream\.h	required	
+moe-host-op	src/llama-moe-host.h,src/llama-moe-host.cpp	llama-moe-host\.h	required	
+moe-profile	src/llama-moe-profile.h,src/llama-moe-profile.cpp	llama-moe-profile\.h	required	
+moe-profile	common/expert-profile.h,common/expert-profile.cpp	expert-profile\.h	required	
+kv-mean-center	common/kv-mean-center.h,common/kv-mean-center.cpp	kv-mean-center\.h	required	
+spec-auto	common/speculative-auto.h,common/speculative-auto.cpp	speculative-auto\.h	required	
+basalt-loader	src/llama-basalt.h,src/llama-basalt.cpp	llama-basalt\.h	required	
+factored-experts	src/llama-factored.h	llama-factored\.h	required	
