@@ -416,7 +416,7 @@ def main():
     ap.add_argument("--files", default="", help="regular expression; only rows whose file path matches are checked")
     ap.add_argument("--known-loss-as-required", action="store_true",
                     help="treat known-loss rows as required (shows what a restored or old tree would do)")
-    ap.add_argument("-q", "--quiet", action="store_true", help="print only failures and the summary")
+    ap.add_argument("-v", "--verbose", action="store_true", help="also print one line per row that holds")
     args = ap.parse_args()
 
     wanted = {f.strip() for f in args.features.split(",") if f.strip()}
@@ -477,7 +477,7 @@ def main():
             elif o["status"] == "known-loss":
                 print("RESTORED-ORPHAN %s %s: referenced again by %s -- flip to required" % (o["fid"], files, o["refs"][0]))
 
-    if not args.quiet:
+    if args.verbose:
         for r in passed:
             where = r["file"] if r["scope"] == "(file)" else "%s [%s]" % (r["file"], r["scope"])
             print("ok   %s %s /%s/ found %d" % (r["fid"], where, r["regex"], r["found"]))
