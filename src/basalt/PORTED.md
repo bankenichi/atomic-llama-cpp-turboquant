@@ -19,7 +19,94 @@ Upstream: Basalt v0.7.2, commit `c696074aa19b348df8efcdf2ce5da31f3a61293e`.
 | `include/basalt/platform/memory.hpp` | `include/basalt/platform/memory.hpp` | only `alloc_aligned` and `free_aligned` |
 | `src/platform/memory.cpp` | `src/platform/memory.cpp` | only `alloc_aligned` and `free_aligned` |
 
-The target `llama-basalt-port` builds these files as C++20, as Basalt does. libllama stays C++17, so the headers it
-includes keep to C++17.
+Round A step 3, the CPU expert pool and its kernels (Basalt's `kernels_cpu` and `ggml_quants` targets), with the
+platform and instrumentation headers they include:
+
+| Fork file | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/core/progress.hpp` | `include/basalt/core/progress.hpp` | none |
+| `include/basalt/core/trace.hpp` | `include/basalt/core/trace.hpp` | none |
+| `include/basalt/core/trace_ring.hpp` | `include/basalt/core/trace_ring.hpp` | none |
+| `include/basalt/core/window_clock.hpp` | `include/basalt/core/window_clock.hpp` | none |
+| `include/basalt/core/window_parts.hpp` | `include/basalt/core/window_parts.hpp` | none |
+| `include/basalt/ggml/ggml.h` | `include/basalt/ggml/ggml.h` | every function this extracted ggml defines with external linkage is renamed with a basalt_ prefix (a block of macros after the include guard), so that it links beside the fork's own ggml, whose functions have the same names |
+| `include/basalt/ggml/ggml_common.h` | `include/basalt/ggml/ggml_common.h` | none |
+| `include/basalt/kernels/cpu/cpu_quota.hpp` | `include/basalt/kernels/cpu/cpu_quota.hpp` | none |
+| `include/basalt/kernels/cpu/exl3_cpu.hpp` | `include/basalt/kernels/cpu/exl3_cpu.hpp` | none |
+| `include/basalt/kernels/cpu/expert.hpp` | `include/basalt/kernels/cpu/expert.hpp` | none |
+| `include/basalt/kernels/cpu/expert_layout.hpp` | `include/basalt/kernels/cpu/expert_layout.hpp` | none |
+| `include/basalt/kernels/cpu/iq1_avx2.hpp` | `include/basalt/kernels/cpu/iq1_avx2.hpp` | none |
+| `include/basalt/kernels/cpu/iq_avx2.hpp` | `include/basalt/kernels/cpu/iq_avx2.hpp` | none |
+| `include/basalt/kernels/cpu/iq_avx512.hpp` | `include/basalt/kernels/cpu/iq_avx512.hpp` | none |
+| `include/basalt/kernels/cpu/kq_avx1.hpp` | `include/basalt/kernels/cpu/kq_avx1.hpp` | none |
+| `include/basalt/kernels/cpu/kq_avx2.hpp` | `include/basalt/kernels/cpu/kq_avx2.hpp` | none |
+| `include/basalt/kernels/cpu/mxfp4_avx2.hpp` | `include/basalt/kernels/cpu/mxfp4_avx2.hpp` | none |
+| `include/basalt/kernels/cpu/mxfp4_avx512.hpp` | `include/basalt/kernels/cpu/mxfp4_avx512.hpp` | none |
+| `include/basalt/kernels/cpu/native_expert.hpp` | `include/basalt/kernels/cpu/native_expert.hpp` | none |
+| `include/basalt/kernels/cpu/neon.hpp` | `include/basalt/kernels/cpu/neon.hpp` | none |
+| `include/basalt/kernels/cpu/nvfp4_avx2.hpp` | `include/basalt/kernels/cpu/nvfp4_avx2.hpp` | none |
+| `include/basalt/kernels/cpu/nvfp4_avx512.hpp` | `include/basalt/kernels/cpu/nvfp4_avx512.hpp` | none |
+| `include/basalt/kernels/cpu/pool.hpp` | `include/basalt/kernels/cpu/pool.hpp` | none |
+| `include/basalt/kernels/cpu/swiglu.hpp` | `include/basalt/kernels/cpu/swiglu.hpp` | none |
+| `include/basalt/kernels/f16_bits.hpp` | `include/basalt/kernels/f16_bits.hpp` | none |
+| `include/basalt/log.hpp` | `include/basalt/log.hpp` | none |
+| `include/basalt/platform/compiler.hpp` | `include/basalt/platform/compiler.hpp` | none |
+| `include/basalt/platform/cpu.hpp` | `include/basalt/platform/cpu.hpp` | none |
+| `include/basalt/platform/format_check.hpp` | `include/basalt/platform/format_check.hpp` | none |
+| `include/basalt/platform/process.hpp` | `include/basalt/platform/process.hpp` | none |
+| `include/basalt/platform/system.hpp` | `include/basalt/platform/system.hpp` | none |
+| `src/kernels/cpu/cpu_quota.cpp` | `src/kernels/cpu/cpu_quota.cpp` | none |
+| `src/kernels/cpu/exl3_avx2.cpp` | `src/kernels/cpu/exl3_avx2.cpp` | none |
+| `src/kernels/cpu/exl3_avx2_tables.hpp` | `src/kernels/cpu/exl3_avx2_tables.hpp` | none |
+| `src/kernels/cpu/exl3_avx512.cpp` | `src/kernels/cpu/exl3_avx512.cpp` | none |
+| `src/kernels/cpu/exl3_avx512_tables.hpp` | `src/kernels/cpu/exl3_avx512_tables.hpp` | none |
+| `src/kernels/cpu/exl3_cpu.cpp` | `src/kernels/cpu/exl3_cpu.cpp` | none |
+| `src/kernels/cpu/expert.cpp` | `src/kernels/cpu/expert.cpp` | none |
+| `src/kernels/cpu/expert_layout.cpp` | `src/kernels/cpu/expert_layout.cpp` | none |
+| `src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp` | `src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp` | none |
+| `src/kernels/cpu/ggml/ggml_cpu_dots.c` | `src/kernels/cpu/ggml/ggml_cpu_dots.c` | none |
+| `src/kernels/cpu/ggml/ggml_impl.h` | `src/kernels/cpu/ggml/ggml_impl.h` | none |
+| `src/kernels/cpu/ggml/ggml_quants.c` | `src/kernels/cpu/ggml/ggml_quants.c` | none |
+| `src/kernels/cpu/iq1_avx2.cpp` | `src/kernels/cpu/iq1_avx2.cpp` | none |
+| `src/kernels/cpu/iq1_avx2_rows.inc` | `src/kernels/cpu/iq1_avx2_rows.inc` | none |
+| `src/kernels/cpu/iq1_avx2_vnni.cpp` | `src/kernels/cpu/iq1_avx2_vnni.cpp` | none |
+| `src/kernels/cpu/iq_avx2.cpp` | `src/kernels/cpu/iq_avx2.cpp` | none |
+| `src/kernels/cpu/iq_avx2_rows.inc` | `src/kernels/cpu/iq_avx2_rows.inc` | none |
+| `src/kernels/cpu/iq_avx2_vnni.cpp` | `src/kernels/cpu/iq_avx2_vnni.cpp` | none |
+| `src/kernels/cpu/iq_avx512.cpp` | `src/kernels/cpu/iq_avx512.cpp` | none |
+| `src/kernels/cpu/kq_avx1.cpp` | `src/kernels/cpu/kq_avx1.cpp` | none |
+| `src/kernels/cpu/kq_avx2.cpp` | `src/kernels/cpu/kq_avx2.cpp` | none |
+| `src/kernels/cpu/mxfp4_avx2.cpp` | `src/kernels/cpu/mxfp4_avx2.cpp` | none |
+| `src/kernels/cpu/mxfp4_avx2_rows.inc` | `src/kernels/cpu/mxfp4_avx2_rows.inc` | none |
+| `src/kernels/cpu/mxfp4_avx2_vnni.cpp` | `src/kernels/cpu/mxfp4_avx2_vnni.cpp` | none |
+| `src/kernels/cpu/mxfp4_avx512.cpp` | `src/kernels/cpu/mxfp4_avx512.cpp` | none |
+| `src/kernels/cpu/native_expert.cpp` | `src/kernels/cpu/native_expert.cpp` | none |
+| `src/kernels/cpu/nvfp4_avx2.cpp` | `src/kernels/cpu/nvfp4_avx2.cpp` | none |
+| `src/kernels/cpu/nvfp4_avx2_dpbusd.cpp` | `src/kernels/cpu/nvfp4_avx2_dpbusd.cpp` | none |
+| `src/kernels/cpu/nvfp4_avx2_rows.inc` | `src/kernels/cpu/nvfp4_avx2_rows.inc` | none |
+| `src/kernels/cpu/nvfp4_avx2_vnni.cpp` | `src/kernels/cpu/nvfp4_avx2_vnni.cpp` | none |
+| `src/kernels/cpu/nvfp4_avx512.cpp` | `src/kernels/cpu/nvfp4_avx512.cpp` | none |
+| `src/kernels/cpu/pool.cpp` | `src/kernels/cpu/pool.cpp` | none |
+| `src/kernels/cpu/q2_avx2.cpp` | `src/kernels/cpu/q2_avx2.cpp` | none |
+| `src/kernels/cpu/q2_avx2_rows.inc` | `src/kernels/cpu/q2_avx2_rows.inc` | none |
+| `src/kernels/cpu/q2_avx2_vnni.cpp` | `src/kernels/cpu/q2_avx2_vnni.cpp` | none |
+| `src/kernels/cpu/stq_pair_avx2.cpp` | `src/kernels/cpu/stq_pair_avx2.cpp` | none |
+| `src/kernels/cpu/stq_pair_avx2_vnni.cpp` | `src/kernels/cpu/stq_pair_avx2_vnni.cpp` | none |
+| `src/kernels/cpu/stq_pair_avx512.cpp` | `src/kernels/cpu/stq_pair_avx512.cpp` | none |
+| `src/kernels/cpu/stq_pair_cpu.cpp` | `src/kernels/cpu/stq_pair_cpu.cpp` | none |
+| `src/platform/affinity_linux.hpp` | `src/platform/affinity_linux.hpp` | none |
+| `src/platform/cpu.cpp` | `src/platform/cpu.cpp` | none |
+| `src/platform/process.cpp` | `src/platform/process.cpp` | none |
+| `src/platform/system.cpp` | `src/platform/system.cpp` | none |
+
+The target `llama-basalt-port` builds the reader and the platform files, and `llama-basalt-cpu` the expert pool and its
+kernels, as C++20 as Basalt does. libllama stays C++17, so the headers it includes keep to C++17. `llama-basalt-cpu` is
+built on x86-64 only, with Basalt's per-file vector-extension flags, and only when the compiler takes them; elsewhere
+the fork keeps its own path for host experts.
+
+The files under `include/basalt/ggml/` and `src/kernels/cpu/ggml/` are ggml code that Basalt extracted from llama.cpp
+(commit `3cf03257f219afbe7334045ff7c6a06ac68c627d`). They keep their own notice (the ggml authors, MIT, the licence of
+this repository); the `THIRD_PARTY_LICENSES` they mention is Basalt's file. Their functions carry a `basalt_` prefix in
+this port, so they link beside the fork's own ggml.
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.
