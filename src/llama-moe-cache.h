@@ -60,6 +60,9 @@ public:
     // residency and start serving the layers of gf; nothing for a graph without hosted layers
     void hosted_begin(ggml_cgraph * gf);
 
+    // stops the hosted MoE (its server thread and mailbox); the context calls it before it frees its backends
+    void hosted_end();
+
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
@@ -756,6 +757,149 @@ struct moe_cache_reader {
     }
 };
 
+// the admissions of the hosted MoE: a thread uploads the experts that the last hosted graph missed on a second stream of
+// the device, so the next graph neither waits on the host for the uploads (from pageable memory they block the caller)
+// nor runs behind them on the device. The cache hands the device a filled slot only once its batch is done (until then
+// the CPU pool computes that expert), and a batch first waits for the graphs submitted before it, which may still read
+// the previous experts of its slots. Basalt fetches the experts it promotes on a side stream in the same way.
+struct moe_cache_admitter {
+    struct job {
+        ggml_tensor * dst;
+        size_t        offs;
+        const void  * src;
+        size_t        size;
+    };
+
+    static constexpr int n_events = 8; // events of the graphs before a batch, reused round robin (a late batch then
+                                       // waits for a later graph, which is only more conservative)
+
+    ggml_backend_t   compute; // not owned
+    ggml_backend_ptr copy;    // a second backend of the same device: its own stream
+    std::array<ggml_backend_event_t, n_events> ev_graph{};
+    ggml_backend_event_t ev_done = nullptr;
+
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::pair<uint64_t, std::vector<job>>> queue; // batches not yet taken by the worker
+    uint64_t n_submitted = 0;            // batches handed to the worker (calling thread)
+    std::atomic<uint64_t> n_done{0};     // batches whose uploads are complete, in order
+    bool stop = false;
+
+    // statistics, read at exit
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<uint64_t> us_busy{0}; // time the worker spent issuing and waiting for its batches
+    uint64_t n_drains = 0;            // calls that waited for the worker (a graph outside the hosted MoE read the slots)
+
+    // nullptr if the device has no events or no second backend
+    static std::unique_ptr<moe_cache_admitter> create(ggml_backend_t compute) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(compute);
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.events) {
+            return nullptr;
+        }
+        auto a = std::make_unique<moe_cache_admitter>();
+        a->compute = compute;
+        a->copy.reset(ggml_backend_dev_init(dev, nullptr));
+        if (!a->copy) {
+            return nullptr;
+        }
+        for (auto & ev : a->ev_graph) {
+            ev = ggml_backend_event_new(dev);
+        }
+        a->ev_done = ggml_backend_event_new(dev);
+        for (auto ev : a->ev_graph) {
+            if (ev == nullptr) {
+                return nullptr; // the destructor frees the others
+            }
+        }
+        if (a->ev_done == nullptr) {
+            return nullptr;
+        }
+        a->worker = std::thread([p = a.get()] { p->work(); });
+        return a;
+    }
+
+    ~moe_cache_admitter() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv_work.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+        if (copy) {
+            ggml_backend_synchronize(copy.get());
+        }
+        for (auto ev : ev_graph) {
+            if (ev) {
+                ggml_backend_event_free(ev);
+            }
+        }
+        if (ev_done) {
+            ggml_backend_event_free(ev_done);
+        }
+    }
+
+    // the uploads of one batch, after the graphs submitted to the compute stream so far; returns the batch's number
+    uint64_t submit(std::vector<job> && jobs) {
+        const uint64_t k = ++n_submitted;
+        ggml_backend_event_record(ev_graph[k % n_events], compute);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            queue.emplace_back(k, std::move(jobs));
+        }
+        cv_work.notify_one();
+        return k;
+    }
+
+    // waits until batch k is complete
+    void wait(uint64_t k) {
+        if (n_done.load(std::memory_order_acquire) >= k) {
+            return;
+        }
+        n_drains++;
+        std::unique_lock<std::mutex> lock(mutex);
+        cv_done.wait(lock, [&] { return n_done.load(std::memory_order_acquire) >= k; });
+    }
+
+    void work() {
+        std::vector<job> jobs;
+        for (;;) {
+            uint64_t k = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv_work.wait(lock, [&] { return stop || !queue.empty(); });
+                if (queue.empty()) {
+                    return; // stop, with nothing left: the batches submitted before it are uploaded
+                }
+                k = queue.front().first;
+                jobs = std::move(queue.front().second);
+                queue.erase(queue.begin());
+            }
+            const int64_t t0 = ggml_time_us();
+            ggml_backend_event_wait(copy.get(), ev_graph[k % n_events]);
+            size_t n = 0;
+            for (const job & j : jobs) {
+                ggml_backend_tensor_set_async(copy.get(), j.dst, j.src, j.offs, j.size);
+                n += j.size;
+            }
+            ggml_backend_event_record(ev_done, copy.get());
+            ggml_backend_event_synchronize(ev_done);
+            bytes   += n;
+            us_busy += (uint64_t) (ggml_time_us() - t0);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                n_done.store(k, std::memory_order_release);
+            }
+            cv_done.notify_all();
+        }
+    }
+};
+
 }
 
 struct llama_moe_cache::impl {
@@ -784,6 +928,9 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
+        // hosted MoE admissions: the batch that last filled each slot (0: none), and the last batch of the group
+        std::vector<uint64_t> slot_batch;
+        uint64_t pending = 0;
     };
 
     struct layer {
@@ -867,6 +1014,10 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> host_list;           // the publishes of the graph being started, in order
     std::vector<int32_t> host_res;            // [n_layer][n_expert] residency for the device table
     std::vector<llama_moe_host_served> host_served;
+    std::unique_ptr<moe_cache_admitter> admit; // nullptr: the admissions upload on the compute stream before the graph
+    std::vector<moe_cache_admitter::job> admit_jobs;
+    size_t n_res_held = 0;      // residency entries of filled slots held back while their batch uploads (stats)
+    size_t n_hosted_graphs = 0; // graphs started with hosted layers (stats)
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
             const char * profile_path, const char * profile_save_path, bool host_op) :
@@ -1308,9 +1459,22 @@ struct llama_moe_cache::impl {
             hl[il].scaled = weight_scales;
         }
         host = llama_moe_host::create(devices[id].backend, devices[id].buft, hl, n_expert_model, n_expert_used);
-        if (host) {
-            host_device = id;
-            host_res.assign(layers.size()*(size_t) n_expert_model, -1);
+        if (!host) {
+            return;
+        }
+        host_device = id;
+        host_res.assign(layers.size()*(size_t) n_expert_model, -1);
+        // the direct I/O reader stages its reads for the compute stream, so with it the admissions stay there
+        admit = reader ? nullptr : moe_cache_admitter::create(devices[id].backend);
+        if (admit) {
+            for (group & g : groups) {
+                if (g.id == id) {
+                    g.slot_batch.assign(g.n_slots, 0);
+                }
+            }
+        } else {
+            LLAMA_LOG_WARN("%s: hosted MoE: the admissions upload on the compute stream (%s)\n", __func__,
+                reader ? "direct I/O reads the experts" : "no events or second stream on the device");
         }
     }
 
@@ -1495,12 +1659,33 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
     }
 
-    ~impl() {
-        log_stats();
+    // a path outside the hosted MoE reads or refills the slots of g: the admitter's batches into them must be done
+    void admit_wait(const group & g) {
+        if (admit && g.pending > 0) {
+            admit->wait(g.pending);
+        }
+    }
+
+    // stops the hosted MoE's server thread and frees its mailbox; it synchronizes the backend, so the context calls this
+    // while its backends are alive (the cache itself outlives them)
+    void hosted_end() {
         if (host) {
             host->log_stats();
-            host.reset(); // stops the thread before the cache it reads goes
+            host.reset();
         }
+        if (admit) {
+            const uint64_t n = admit->n_submitted;
+            LLAMA_LOG_INFO("llama_moe_cache: hosted MoE admissions: %llu batches, %.2f MiB on a second stream, %.1f ms "
+                "per batch busy, %llu waits by other paths, %.1f cached experts per graph not yet readable (uploading)\n",
+                (unsigned long long) n, admit->bytes.load()/1024.0/1024.0, n ? admit->us_busy.load()/1e3/n : 0.0,
+                (unsigned long long) admit->n_drains, n_hosted_graphs ? (double) n_res_held/n_hosted_graphs : 0.0);
+            admit.reset(); // finishes the batches before the banks go
+        }
+    }
+
+    ~impl() {
+        log_stats();
+        hosted_end(); // a no-op after the context's call; stops the thread before the cache it reads goes
         if (!profile_save.empty()) {
             try {
                 save_profile();
@@ -1571,6 +1756,7 @@ struct llama_moe_cache::impl {
         if (backend != devices[g.id].backend) {
             return 0;
         }
+        admit_wait(g);
 
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
@@ -1597,8 +1783,8 @@ struct llama_moe_cache::impl {
     }
 
     // upload the experts of the fills planned for layer l, consecutive experts going to consecutive slots together
-    // returns the bytes uploaded
-    size_t upload_fills(ggml_backend_t backend, const layer & l, const group & g) {
+    // out: the uploads are appended there instead (the hosted MoE's admitter runs them); returns the bytes
+    size_t upload_fills(ggml_backend_t backend, const layer & l, const group & g, std::vector<moe_cache_admitter::job> * out = nullptr) {
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
@@ -1612,7 +1798,9 @@ struct llama_moe_cache::impl {
                     n++;
                 }
                 const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*w->nb[2];
-                if (reader) {
+                if (out) {
+                    out->push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
+                } else if (reader) {
                     uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
                 } else {
                     ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
@@ -1622,7 +1810,12 @@ struct llama_moe_cache::impl {
                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                         const int64_t rows = g.scale_rows[ip][k];
                         const size_t scale_size = rows*sizeof(float);
-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                        const float * scale_src = l.scales[ip][k].data() + fills[i].expert*rows;
+                        if (out) {
+                            out->push_back({ scale_bank, fills[i].slot*scale_size, scale_src, n*scale_size });
+                        } else {
+                            ggml_backend_tensor_set_async(backend, scale_bank, scale_src, fills[i].slot*scale_size, n*scale_size);
+                        }
                         bytes += n*scale_size;
                     }
                 }
@@ -1661,6 +1854,10 @@ struct llama_moe_cache::impl {
         if (!host->wait_idle(host_served)) {
             LLAMA_LOG_WARN("%s: hosted MoE: the last graph failed, its experts are not admitted\n", __func__);
         }
+        n_hosted_graphs++;
+        // with the admitter, the fills below form its next batch
+        const uint64_t batch = admit ? admit->n_submitted + 1 : 0;
+        admit_jobs.clear();
         for (const llama_moe_host_served & sv : host_served) {
             layer & l = layers[sv.il];
             group & g = groups[l.ig];
@@ -1675,7 +1872,13 @@ struct llama_moe_cache::impl {
             if (!g.lru.plan(sv.il, sv.ids.data(), sv.ids.size(), sv.n_tokens, sv.n_used, 64, n_cpu, fills, cpu, n_hit)) {
                 continue;
             }
-            const size_t bytes = upload_fills(backend, l, g);
+            const size_t bytes = upload_fills(backend, l, g, admit ? &admit_jobs : nullptr);
+            if (admit && !fills.empty()) {
+                for (const auto & f : fills) {
+                    g.slot_batch[f.slot] = batch;
+                }
+                g.pending = batch;
+            }
             const bool warm = n_small_lookups++ < warm_lookups*n_cached_layers;
             for (stats * st : { &stats_small, warm ? &stats_warm : nullptr }) {
                 if (st != nullptr) {
@@ -1687,7 +1890,15 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // the residency of every hosted layer: the admissions above can evict the experts of any layer of the group
+        if (!admit_jobs.empty()) {
+            const uint64_t k = admit->submit(std::move(admit_jobs));
+            GGML_ASSERT(k == batch);
+            admit_jobs.clear();
+        }
+
+        // the residency of every hosted layer: the admissions above can evict the experts of any layer of the group, and
+        // a slot whose batch is still uploading is not read by the device yet
+        const uint64_t done = admit ? admit->n_done.load(std::memory_order_acquire) : 0;
         for (size_t il = 0; il < layers.size(); ++il) {
             int32_t * res = host_res.data() + il*(size_t) n_expert_model;
             if (!host->layer_ok((int32_t) il)) {
@@ -1697,7 +1908,11 @@ struct llama_moe_cache::impl {
             const group & g = groups[l.ig];
             const int32_t * slots = g.lru.slot_map[il];
             for (int32_t e = 0; e < n_expert_model; ++e) {
-                res[e] = slots[e] < g.n_slots ? slots[e] : -1;
+                const int32_t s = slots[e];
+                const bool cached = s < g.n_slots;
+                const bool ready  = cached && (!admit || g.slot_batch[s] <= done);
+                res[e] = ready ? s : -1;
+                n_res_held += cached && !ready;
             }
         }
         host->set_residency(host_res);
@@ -1713,6 +1928,7 @@ struct llama_moe_cache::impl {
         const bool    has_cpu = it->second.second;
         layer & l = layers[il];
         group & g = groups[l.ig];
+        admit_wait(g); // its plan may refill slots that the admitter still uploads into
 
         GGML_ASSERT(backend == devices[g.id].backend);
 
@@ -1956,6 +2172,10 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
 
 void llama_moe_cache::hosted_begin(ggml_cgraph * gf) {
     pimpl->hosted_begin(gf);
+}
+
+void llama_moe_cache::hosted_end() {
+    pimpl->hosted_end();
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
