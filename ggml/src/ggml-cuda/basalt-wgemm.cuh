@@ -31,7 +31,7 @@ void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // (basalt/src/prefill/fp8_gemm.cu, W8A8 on the FP8 tensor cores): src1 rounded to E4M3 with one scale a row (amax / 448),
 // one weight scale for the matrix (or none) folded in; rows a multiple of 128, K of 64. A weight scale per row (a pack's
 // FP8 projections) is not folded: returns false, and the caller applies it to the output as for ggml-cuda's kernels.
-// Opt-in (GGML_CUDA_BASALT_ON=fp8prompt): ggml-cuda's FP8 path rounds src1 to E4M3 under one scale for the tensor.
+// GGML_CUDA_BASALT_OFF=fp8prompt keeps ggml-cuda's path (src1 rounded to E4M3 under one scale for the tensor).
 bool ggml_cuda_basalt_fp8_prompt_supported(const ggml_tensor * op, int cc);
 
 bool ggml_cuda_basalt_fp8_prompt(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
