@@ -138,8 +138,8 @@ Basis: `main` compared with the upstream merge base (`4f96610ea`): 824 files cha
 do not exist upstream). Derived from that diff, the fork-owned file list, the docs under `docs/` and commit subjects. Hook
 sites were collected with a regex scan of upstream-owned files and then read by hand. Statements marked *(inferred)* come
 from reading code or identifier counts, not from a doc or a run. Statements marked *(not determined)* could not be
-established from the repository alone. Features that exist only on the `feat/basalt-port` branch are in section J; they
-have no rows because they are not on `main`.
+established from the repository alone. Features that exist only on the `feat/basalt-port` branch are in section J; their rows
+are in that branch's table and reach `main` with it.
 
 Areas: A. Quantization types and KV types · B. MoE, memory and streaming · C. KV extras and recurrent (GDN) kernels ·
 D. Speculative decoding, draft heads, models · E. Server and CLI features · F. CUDA-only knobs · G. CPU · H. Other
@@ -282,7 +282,7 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Doc: `docs/moe-cache.md`.
 
 ### moe-host-op — `GGML_OP_MOE_HOST` (hosted MoE op: publish / gather experts)
-- Hook table rows: 15 required.
+- Hook table rows: 18 required (3 of them added with `feat/basalt-port`: `moe_host_op` in `include/llama.h` and `common/common.h`, the CPU pool's `basalt::platform::lock_resident`).
 - Surface: `--moe-host-op`, env `LLAMA_ARG_MOE_HOST_OP`; API `ggml_moe_host_publish`, `ggml_moe_host_gather`, `struct ggml_moe_host`.
 - Fork-owned files: `ggml/src/ggml-cuda/moe-host.cu` / `.cuh`, `src/llama-moe-host.cpp` / `.h`.
 - Hook sites: `ggml/include/ggml.h` (`ggml_moe_host_*`) · `ggml/src/ggml.c` (`ggml_moe_host_stream_impl`) · `ggml/src/ggml-impl.h` (`ggml_get_moe_host_params`) · `ggml/src/ggml-cpu/ggml-cpu.c` (`GGML_OP_MOE_HOST` in `ggml_compute_forward` and `ggml_get_n_tasks`) · `ggml/src/ggml-cpu/ggml-cpu.cpp` `ggml_backend_cpu_device_supports_op` (`GGML_OP_MOE_HOST`: CPU refuses it) · `ggml/src/ggml-cuda/ggml-cuda.cu` (`ggml_cuda_compute_forward`, `ggml_backend_cuda_device_supports_op`, `ggml_cuda_graph_check_compability`) · `src/llama-moe-cache.cpp` (`build_lookup`, `build_experts`) · `common/arg.cpp`, `common/common.cpp`, `include/llama.h`, `src/llama-context.cpp`, `src/llama-cparams.h`.
@@ -292,7 +292,7 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Doc: `docs/moe-cache.md`, `docs/development/basalt-port.md`.
 
 ### moe-stream — prefill streaming of experts on a second stream
-- Hook table rows: 10 required.
+- Hook table rows: 14 required (4 added with `feat/basalt-port`: `get_stream_scales` in `llm_graph_context::build_lora_mm_id` and `src/llama-moe-cache.h`, `kStreamAllMinDefault` in `src/llama-moe-cache.cpp`, `moe_stream` in `include/llama.h`).
 - Surface: `--moe-stream`, env `LLAMA_ARG_MOE_STREAM`; `GGML_MOE_HOST_STREAM_RECORD/WAIT/RECORDED`; ggml API `ggml_moe_host_stream_wait`, `ggml_moe_host_stream_done`.
 - Hook sites: `ggml/include/ggml.h` (`GGML_MOE_HOST_STREAM_*`) · `ggml/src/ggml.c` · `ggml/src/ggml-impl.h` · `ggml/src/ggml-cuda/ggml-cuda.cu` (`ggml_cuda_graph_check_compability`: `GGML_MOE_HOST_STREAM_WAIT_OP`, `..._DONE_OP`) · `src/llama-moe-cache.cpp` (`llama_moe_cache::stream_begin`) · `src/llama-context.cpp` (`llama_context::llama_context` sets `cparams.moe_stream`) · `common/arg.cpp`, `include/llama.h`, `src/llama-cparams.h`.
 - Backends: CUDA. Tests: `tests/test-moe-host.cpp` (skips with "prefill streaming needs device events" when absent). Notices GPU fallback? Only on a GPU.
@@ -327,7 +327,7 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Backends: any backend scheduled through `ggml_backend_sched`. Tests: `tests/test-backend-sched.cpp` exists for the scheduler in general; none names this env *(not determined)*. Doc: `AGENTS.md`, `README.md`, `docs/development/launcher-config-ui.md`.
 
 ### host-register — pinned registration of host model memory
-- Hook table rows: 5 required.
+- Hook table rows: 6 required (the sixth, added with `feat/basalt-port`, is the load log line `pinned %.2f MiB of mapped model memory`, now a warning so that it shows by default; Windows' Task Manager counts this page-locked host memory as "Shared GPU memory", and a benchmark harness reads the size from that line).
 - Surface: env `GGML_CUDA_REGISTER_HOST`.
 - Hook sites: `ggml/src/ggml-cuda/ggml-cuda.cu` (`ggml_cuda_register_host_enabled`, `ggml_backend_cuda_register_host_buffer`, `..._unregister_host_buffer`, proc addresses in `ggml_backend_cuda_reg_get_proc_address`) · `src/llama-model-loader.cpp` (`llama_model_loader::load_all_data`, calls `ggml_backend_register_host_buffer`).
 - Backends: CUDA (the SYCL source only lists the two names in a comment). Tests: none found. Doc: `AGENTS.md`, `README.md`.
@@ -435,7 +435,7 @@ listed. The exact boundary is *(inferred)* from identifier counts at the merge b
 - Tests: `tools/server/tests/unit/test_ctx_shift_vision.py`. Doc: `docs/development/context-shift-with-vision.md`.
 
 ### qwen4exp — Qwen4 expert architecture (upstream arch, fork extensions)
-- Hook table rows: 3 required.
+- Hook table rows: 4 required (the fourth: `LLM_TENSOR_NEXTN_DRAFT_HEAD_IDS`, the MTP head's draft vocabulary).
 - Base arch is upstream (`LLM_ARCH_QWEN4EXP`, 22 mentions at the merge base). Fork adds: `src/models/qwen4exp.cpp` extensions (`prefetch_streamed`, MTP graph), `conversion/qwen4exp.py`, `docs/development/qwen4-35b-a3b.md`, MoE-cache hooks for the arch (`src/llama-moe-cache.cpp`).
 - Tests: `tests/test-qwen35-merged-qkv-gate.cpp` (Qwen35 family). Doc: `docs/development/qwen4-35b-a3b.md`.
 
@@ -533,45 +533,65 @@ listed. The exact boundary is *(inferred)* from identifier counts at the merge b
 ## I. Loader
 
 ### basalt-loader — `.basalt` model file as a second load format (loader only, on `main`)
-- Hook table rows: 3 required.
+- Hook table rows: 9 required.
 - Fork-owned files: `src/llama-basalt.cpp` / `.h`, `src/basalt/` (MIT-licensed code taken from the Basalt engine, headers carry provenance; list in `src/basalt/PORTED.md`), `licenses/` entries.
-- Hook sites: `src/llama-model-loader.cpp` (`llama_basalt_view`, `llama_model_loader::llama_model_loader`, `init_mappings`) · `src/llama-model-loader.h` (`BASALT_IDX_PACK`, `BASALT_IDX_DERIVED`) · `src/llama-moe-cache.cpp` (`basalt::` calls).
+- Hook sites: `src/llama-model-loader.cpp` (`llama_basalt_view`, `llama_model_loader::llama_model_loader`, `init_mappings`) · `src/llama-model-loader.h` (`BASALT_IDX_PACK`, `BASALT_IDX_DERIVED`) · `src/llama-moe-cache.cpp` (`basalt::` calls) · `src/llama-mmap.h` / `.cpp` (`llama_file::in_memory_t`, the region of the tensors derived at load) · `src/llama-context.cpp` (`llama_context::sched_copy_experts` copies experts from strided blobs: `src_stride`).
 - Tests: `tests/test-basalt-view.cpp`. Doc: `docs/development/basalt-port.md`, `src/basalt/PORTED.md`, `NOTICE.md`.
 
 ---
 
-## J. Branch-only features (`feat/basalt-port`, 31 commits ahead of `main`; read from that branch)
+## J. Branch-only features (`feat/basalt-port`; read from that branch)
 
 The branch adds Basalt CUDA kernels behind the existing ggml ops (`MUL_MAT`, `MUL_MAT_ID`, `GET_ROWS`) and fusion entry points
-in the CUDA graph loop. They are model-agnostic and engage on the type, not on the model name.
+in the CUDA graph loop. They are model-agnostic and engage on the type and the op pattern, not on the model name. Each
+hook in an upstream-owned file has a row in the hook table (feature ids `basalt-*`, plus the branch's rows of
+`moe-stream`, `moe-host-op`, `host-register` and `qwen4exp` noted in those entries); `src/basalt/PORTED.md` lists the same
+hooks for the port. A new hook and its row go in the same commit.
 
-### basalt-dense — row-scaled int8 dense mat-mul
-- Hook table rows: none (see "What the check does not catch").
+### basalt-dense — row-scaled int8 dense mat-mul (round K1)
+- Hook table rows: 8 required.
 - Fork-owned files: `ggml/src/ggml-cuda/basalt-dense.cu` / `.cuh`; vendored Basalt code under `ggml/src/ggml-cuda/basalt/`.
-- Hook sites: `ggml/src/ggml-cuda/ggml-cuda.cu` — `ggml_cuda_mul_mat` (`dst->src[0]->type == GGML_TYPE_I8` → `ggml_cuda_basalt_dense`), `ggml_backend_cuda_device_supports_op` (`case GGML_TYPE_I8` → `ggml_cuda_basalt_dense_supported`); `ggml/src/ggml-cuda/CMakeLists.txt`.
+- Hook sites: `ggml/src/ggml-cuda/ggml-cuda.cu` — include of `basalt-dense.cuh`; `ggml_cuda_compute_forward`, `case GGML_OP_MUL_MAT` (`dst->src[0]->type == GGML_TYPE_I8` → `ggml_cuda_basalt_dense`); `ggml_backend_cuda_device_supports_op` (`case GGML_TYPE_I8` → `ggml_cuda_basalt_dense_supported`) · `ggml/src/ggml-cpu/ggml-cpu.c` (`[GGML_TYPE_I8]` in `type_traits_cpu`) · `ggml/src/ggml-cpu/quants.c` / `.h` (`ggml_vec_dot_i8_f32`) · `tests/CMakeLists.txt` (`test-basalt-dense`) · `tests/test-backend-ops.cpp` (`test_mul_mat_i8_rows`).
 - Env: `LLAMA_BASALT_INT8_AS_Q8_0`, `BASALT_I8_RASTER`, `GGML_CUDA_BASALT_OFF`, `GGML_CUDA_BASALT_ON`, `GGML_CUDA_BASALT_LOG`.
-- Tests: `tests/test-basalt-dense.cpp`; `tests/test-backend-ops.cpp` has additions on the branch. Notices GPU fallback? Only on a GPU.
+- Tests: `tests/test-basalt-dense.cpp`; `test-backend-ops` `test_mul_mat_i8_rows`. Notices GPU fallback? Only on a GPU.
 - Doc: `docs/development/basalt-port.md`, `src/basalt/PORTED.md`.
 
 ### basalt-wgemm — FP8 E4M3 weight mat-mul (decode and prompt)
-- Hook table rows: none (see "What the check does not catch").
+- Hook table rows: 3 required.
 - Fork-owned files: `ggml/src/ggml-cuda/basalt-wgemm.cu` / `.cuh`.
-- Hook sites: `ggml_cuda_mul_mat` in `ggml-cuda.cu`: `ggml_cuda_basalt_wgemm_supported` / `ggml_cuda_basalt_wgemm`, `ggml_cuda_basalt_fp8_prompt_supported` / `ggml_cuda_basalt_fp8_prompt`, with the per-row scale `ggml_cuda_op_mul_mat_scale` after it.
+- Hook sites: include of `basalt-wgemm.cuh`; `ggml_cuda_compute_forward`, `case GGML_OP_MUL_MAT` in `ggml-cuda.cu`: `ggml_cuda_basalt_wgemm_supported` / `ggml_cuda_basalt_wgemm`, `ggml_cuda_basalt_fp8_prompt_supported` / `ggml_cuda_basalt_fp8_prompt`, with the per-row scale `ggml_cuda_op_mul_mat_scale` after it.
 
 ### basalt-experts — grouped routed-expert FFN kernels
-- Hook table rows: none (see "What the check does not catch").
+- Hook table rows: 3 required.
 - Fork-owned files: `ggml/src/ggml-cuda/basalt-experts.cu` / `.cuh`, `basalt-plan.cuh`.
-- Hook site: `ggml_cuda_graph_evaluate_and_capture` in `ggml-cuda.cu`: at a `GGML_OP_MUL_MAT_ID` node, `ggml_cuda_basalt_try_experts(*cuda_ctx, cgraph, i)` consumes the gate, up, GLU, down chain.
+- Hook sites: include of `basalt-experts.cuh`; `ggml_cuda_graph_evaluate_and_capture` in `ggml-cuda.cu`: at a `GGML_OP_MUL_MAT_ID` node, `ggml_cuda_basalt_try_experts(*cuda_ctx, cgraph, i)` consumes the gate, up, GLU, down chain · `test-backend-ops` `test_moe_blob`.
 
 ### basalt-factor — binary-factor (S1_32) routed experts of a decode window
-- Hook table rows: none (see "What the check does not catch").
+- Hook table rows: 3 required.
 - Fork-owned files: `ggml/src/ggml-cuda/basalt-factor.cu` / `.cuh`.
-- Hook site: `ggml_cuda_graph_evaluate_and_capture`: at a `GGML_OP_GET_ROWS` node, `ggml_cuda_basalt_try_factor(*cuda_ctx, cgraph, i)` (from the gate-up bank's pre-scale gather to the down bank's post-scale multiply).
+- Hook sites: include of `basalt-factor.cuh`; `ggml_cuda_graph_evaluate_and_capture`: at a `GGML_OP_GET_ROWS` node, `ggml_cuda_basalt_try_factor(*cuda_ctx, cgraph, i)` (from the gate-up bank's pre-scale gather to the down bank's post-scale multiply) · `test-backend-ops` `test_factor_experts`.
+
+### basalt-gdn — the gated DeltaNet prompt chain on Basalt's prompt kernels (round K2 step 4)
+- Hook table rows: 7 required.
+- Fork-owned files: `ggml/src/ggml-cuda/basalt-gdn.cu` / `.cuh`.
+- Hook sites: include of `basalt-gdn.cuh`; `ggml_cuda_graph_evaluate_and_capture` (`ggml_cuda_basalt_gdn_reset` before each graph; `ggml_cuda_basalt_gdn_take` and `ggml_cuda_basalt_gdn_begin`: the chain is recorded at its CONCAT, run at its last node, its other nodes skipped) · `ggml_backend_cuda_graph_optimize` (`ggml_cuda_basalt_gdn_add_alloc_deps` keeps the chain's inputs allocated to its last node) · `ggml/src/ggml-cuda/common.cuh` (`basalt_gdn` in `struct ggml_backend_cuda_context`) · `test-backend-ops` `test_gdn_prompt`.
+- Engages on the ops and the geometry Basalt's kernels take (state 128, 16 key heads, 32 or 48 value heads, 4 conv taps, one sequence), above 32 tokens; at 32 and below ggml-cuda's own ops run. Only where the Basalt targets are built.
+- Engagement: `GGML_CUDA_BASALT_LOG=1` prints a line when the chain runs; `GGML_CUDA_BASALT_OFF=gdnprompt` keeps ggml-cuda's ops.
+
+### basalt-build — the Basalt targets in the build
+- Hook table rows: 9 required.
+- Hook sites: `ggml/src/ggml-cuda/CMakeLists.txt` (`dense_sk.cu` compiled with ggml-cuda; `add_subdirectory(basalt)`; `GGML_CUDA_BASALT_TARGETS` linked and `GGML_CUDA_BASALT` defined where the toolkit and the architectures allow them) · `src/CMakeLists.txt` (`llama-basalt.cpp`, `add_subdirectory(basalt)`, `llama-basalt-port`, `LLAMA_BASALT_CPU_POOL` for the hosted MoE's CPU expert pool) · `tests/CMakeLists.txt` (`test-basalt-view`).
+- CI builds the fork with the Basalt targets off; the local CUDA 13 build compiles them (see `docs/development/basalt-port.md`).
+
+### Round K mechanisms in other features
+- Prefill streaming (`moe-stream`): the ring's weight and input scales on the cache device in expert order (`get_stream_scales`), the stream-all size from Basalt's prefill (`kStreamAllMinDefault`, 2,048 tokens).
+- Pinned model memory (`host-register`): the load log line is a warning and states that Windows counts the pinned host memory as shared GPU memory.
+- Planned in round K, each with its rows when it lands: staging only the routed experts for prompt pieces below the stream-all size, a page-locked staging buffer for the server's context checkpoints, page-locked input uploads without a blocking wait, and a multi-stream prompt schedule (designs in `docs/development/basalt-port.md`).
 
 ### Other branch changes
-- `src/llama-basalt.cpp`, `src/llama-moe-cache.cpp` / `.h`, `src/llama-graph.cpp`, `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml-cpu/quants.c` / `.h` (CPU kernels for the Basalt types; 26 lines in `quants.c`), `GGML_CUDA_OP_TIMING` (a value above 1 sets the report interval), `LLAMA_MOE_CACHE_BLOBS` (env, branch only).
+- `src/llama-basalt.cpp`, `src/llama-moe-cache.cpp` / `.h`, `src/llama-graph.cpp`, `GGML_CUDA_OP_TIMING` (a value above 1 sets the report interval), `LLAMA_MOE_CACHE_BLOBS` (env, branch only).
 - Engagement: `GGML_CUDA_BASALT_LOG`, the "Basalt mechanism log" (printed through `basalt::log`), `GGML_SCHED_DEBUG=2`.
-- Tests on the branch: `tests/test-basalt-dense.cpp`, `tests/test-basalt-view.cpp`; none would fail if a Basalt kernel fell back to the generic path, because the generic path is also correct (`GGML_CUDA_BASALT_OFF` selects it) *(inferred)*.
+- Tests on the branch: `tests/test-basalt-dense.cpp`, `tests/test-basalt-view.cpp`, the `test-backend-ops` cases above; none would fail if a Basalt kernel fell back to the generic path, because the generic path is also correct (`GGML_CUDA_BASALT_OFF` selects it) *(inferred)*.
 - Doc: `docs/development/basalt-port.md`.
 
 ---

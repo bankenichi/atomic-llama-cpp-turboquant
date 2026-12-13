@@ -343,11 +343,32 @@ this port, so they link beside the fork's own ggml.
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
 without any test failing (the kernel then never runs and the fork falls back to its own path). Each row names the file,
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
-identifier in its file. This list starts with round K step 4; the hooks of earlier rounds are added with the fork's
-functionality inventory.
+identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
+hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register` and `qwen4exp`
+(`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
 | File | Function or place | Identifier | What it does |
 |---|---|---|---|
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | includes | `basalt-dense.cuh`, `basalt-wgemm.cuh`, `basalt-experts.cuh`, `basalt-factor.cuh` | the glue of rounds K0 and K1 |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward`, `case GGML_OP_MUL_MAT` | `ggml_cuda_basalt_dense` | I8 weights on Basalt's dense_sk |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward`, `case GGML_OP_MUL_MAT` | `ggml_cuda_basalt_wgemm`, `ggml_cuda_basalt_fp8_prompt` | FP8 E4M3 weights on window_gemm and the FP8 prompt GEMM |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_device_supports_op`, `case GGML_OP_MUL_MAT` | `ggml_cuda_basalt_dense_supported` | CUDA takes I8 weights |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_evaluate_and_capture` | `ggml_cuda_basalt_try_experts` | matcher: gate, up, GLU, down on the grouped expert kernel |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_evaluate_and_capture` | `ggml_cuda_basalt_try_factor` | matcher: the S1_32 factor chain |
+| `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml-cpu/quants.c` / `.h` | `type_traits_cpu` | `[GGML_TYPE_I8]`, `ggml_vec_dot_i8_f32` | the CPU dot of row-scaled int8 rows |
+| `ggml/src/ggml-cuda/CMakeLists.txt` | file | `add_subdirectory(basalt)`, `GGML_CUDA_BASALT_TARGETS`, `GGML_CUDA_BASALT`, `dense_sk.cu` | the Basalt CUDA targets |
+| `src/CMakeLists.txt` | file | `add_subdirectory(basalt)`, `llama-basalt-port`, `llama-basalt.cpp`, `LLAMA_BASALT_CPU_POOL` | the host-side port and the CPU expert pool |
+| `tests/CMakeLists.txt` | file | `test-basalt-view`, `test-basalt-dense` | the port's tests |
+| `src/llama-model-loader.cpp` / `.h` | constructor, `load_all_data` | `llama_basalt_is_pack`, `llama_basalt_view`, `basalt_filled`, `BASALT_IDX_PACK`, `BASALT_IDX_DERIVED` | the `.basalt` load format |
+| `src/llama-model-loader.cpp` | `load_all_data` | `pinned %.2f MiB of mapped model memory` | the pinned size, as a warning |
+| `src/llama-mmap.h` / `.cpp` | `llama_file` | `in_memory_t` | the region of the tensors derived at load |
+| `src/llama-context.cpp` | `llama_context::sched_copy_experts` | `src_stride` | expert copies from strided blobs |
+| `src/llama-moe-cache.cpp` / `.h` | file | `basalt::`, `kStreamAllMinDefault`, `basalt::platform::lock_resident`, `get_stream_scales` | stream-all size, the CPU pool's resident pages, the ring's scales |
+| `src/llama-graph.cpp` | `llm_graph_context::build_lora_mm_id` | `get_stream_scales` | the ring's scales in expert order |
+| `include/llama.h`, `common/common.h`, `common/arg.cpp` | params, flags | `moe_host_op`, `moe_stream`, `--moe-host-op`, `--moe-stream` | the hosted MoE and prefill streaming switches |
+| `src/models/qwen4exp.cpp` | MTP tensors | `LLM_TENSOR_NEXTN_DRAFT_HEAD_IDS` | the draft vocabulary |
+| `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `test_mul_mat_i8_rows`, `test_moe_blob`, `test_factor_experts` | the kernels against the CPU |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | includes | `#include "ggml-cuda/basalt-gdn.cuh"` | the GDN prompt chain glue |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_evaluate_and_capture` | `ggml_cuda_basalt_gdn_reset` | clears a pending chain before each graph |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_evaluate_and_capture` | `ggml_cuda_basalt_gdn_take`, `ggml_cuda_basalt_gdn_begin` | records a chain at its CONCAT, runs it at its last node, skips its other nodes |

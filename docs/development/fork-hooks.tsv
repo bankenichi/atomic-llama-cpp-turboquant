@@ -414,3 +414,51 @@ basalt-loader	src/llama-model-loader.h	(file)	BASALT_IDX_PACK	1	required
 basalt-loader	src/llama-moe-cache.cpp	(file)	basalt::	1	required	
 windows-build	ggml/CMakeLists.txt	(file)	ASM_MASM	1	known-loss	MSVC project() guard (ASM_MASM) and the CMP0194 policy block are gone; AGENTS.md item 12 still says they are kept. Lost at dce2c2b08
 windows-build	ggml/CMakeLists.txt	(file)	CMP0194	1	known-loss	see the ASM_MASM row
+basalt-dense	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	basalt-dense\.cuh	1	required	include of the I8 dense glue
+basalt-dense	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward > case GGML_OP_MUL_MAT	\bggml_cuda_basalt_dense\b	1	required	I8 weights on Basalt's dense_sk
+basalt-dense	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_MUL_MAT	\bggml_cuda_basalt_dense_supported\b	1	required	supports_op case GGML_TYPE_I8
+basalt-dense	ggml/src/ggml-cpu/ggml-cpu.c	type_traits_cpu	\[GGML_TYPE_I8\]	1	required	CPU dot of row-scaled int8 rows
+basalt-dense	ggml/src/ggml-cpu/quants.c	(file)	\bggml_vec_dot_i8_f32\b	1	required	
+basalt-dense	ggml/src/ggml-cpu/quants.h	(file)	\bggml_vec_dot_i8_f32\b	1	required	
+basalt-dense	tests/CMakeLists.txt	(file)	test-basalt-dense	1	required	
+basalt-dense	tests/test-backend-ops.cpp	make_test_cases_eval	\btest_mul_mat_i8_rows\b	1	required	
+basalt-wgemm	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	basalt-wgemm\.cuh	1	required	include of the FP8 weight GEMM glue
+basalt-wgemm	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward > case GGML_OP_MUL_MAT	\bggml_cuda_basalt_wgemm\b	1	required	FP8 weights at decode widths on Basalt's window_gemm
+basalt-wgemm	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward > case GGML_OP_MUL_MAT	\bggml_cuda_basalt_fp8_prompt\b	1	required	FP8 weights at prompt widths on Basalt's FP8 prompt GEMM
+basalt-experts	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	basalt-experts\.cuh	1	required	include of the grouped expert glue
+basalt-experts	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bggml_cuda_basalt_try_experts\b	1	required	matcher: MUL_MAT_ID gate, up, GLU, down on Basalt's grouped kernel
+basalt-experts	tests/test-backend-ops.cpp	make_test_cases_eval	\btest_moe_blob\b	1	required	
+basalt-factor	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	basalt-factor\.cuh	1	required	include of the factor chain glue
+basalt-factor	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bggml_cuda_basalt_try_factor\b	1	required	matcher: the S1_32 factor chain from its GET_ROWS
+basalt-factor	tests/test-backend-ops.cpp	make_test_cases_eval	\btest_factor_experts\b	1	required	
+basalt-gdn	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	basalt-gdn\.cuh	1	required	include of the GDN prompt chain glue
+basalt-gdn	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bggml_cuda_basalt_gdn_reset\b	1	required	clears a pending chain before each graph
+basalt-gdn	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bggml_cuda_basalt_gdn_take\b	1	required	skips the chain's other nodes
+basalt-gdn	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bggml_cuda_basalt_gdn_begin\b	1	required	records a chain at its CONCAT and runs it at its last node
+basalt-gdn	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_graph_optimize	\bggml_cuda_basalt_gdn_add_alloc_deps\b	1	required	keeps the chain's inputs allocated to its last node
+basalt-gdn	ggml/src/ggml-cuda/common.cuh	ggml_backend_cuda_context	\bbasalt_gdn\b	1	required	the chain recorded for the graph
+basalt-gdn	tests/test-backend-ops.cpp	make_test_cases_eval	\btest_gdn_prompt\b	1	required	
+basalt-build	ggml/src/ggml-cuda/CMakeLists.txt	(file)	add_subdirectory\(basalt\)	1	required	Basalt's shared CUDA targets
+basalt-build	ggml/src/ggml-cuda/CMakeLists.txt	(file)	GGML_CUDA_BASALT_TARGETS	1	required	linked into ggml-cuda
+basalt-build	ggml/src/ggml-cuda/CMakeLists.txt	(file)	PRIVATE GGML_CUDA_BASALT\b	1	required	tells ggml-cuda's sources the targets are there
+basalt-build	ggml/src/ggml-cuda/CMakeLists.txt	(file)	basalt/src/models/qwen4exp/kernels/dense_sk\.cu	1	required	dense_sk compiled with ggml-cuda
+basalt-build	src/CMakeLists.txt	(file)	add_subdirectory\(basalt\)	1	required	the host-side port
+basalt-build	src/CMakeLists.txt	(file)	\bllama-basalt-port\b	1	required	
+basalt-build	src/CMakeLists.txt	(file)	llama-basalt\.cpp	1	required	the .basalt loader
+basalt-build	src/CMakeLists.txt	(file)	\bLLAMA_BASALT_CPU_POOL\b	1	required	the hosted MoE on Basalt's CPU expert pool
+basalt-build	tests/CMakeLists.txt	(file)	test-basalt-view	1	required	
+basalt-loader	src/llama-model-loader.cpp	(file)	\bllama_basalt_is_pack\b	1	required	a .basalt file opens as a pack
+basalt-loader	src/llama-model-loader.cpp	(file)	\bbasalt_filled\b	1	required	tensors derived from the pack at load
+basalt-loader	src/llama-model-loader.h	(file)	\bBASALT_IDX_DERIVED\b	1	required	
+basalt-loader	src/llama-mmap.h	(file)	\bin_memory_t\b	1	required	the in-memory region of derived tensors
+basalt-loader	src/llama-mmap.cpp	(file)	\bin_memory_t\b	1	required	
+basalt-loader	src/llama-context.cpp	llama_context::sched_copy_experts	\bsrc_stride\b	1	required	expert copies from strided expert blobs
+moe-stream	src/llama-graph.cpp	llm_graph_context::build_lora_mm_id	\bget_stream_scales\b	1	required	the ring's scales on the cache device, in expert order
+moe-stream	src/llama-moe-cache.h	(file)	\bget_stream_scales\b	1	required	
+moe-stream	src/llama-moe-cache.cpp	(file)	\bkStreamAllMinDefault\b	1	required	the stream-all size from Basalt's prefill
+moe-stream	include/llama.h	(file)	\bmoe_stream\b	1	required	
+moe-host-op	src/llama-moe-cache.cpp	(file)	\bbasalt::platform::lock_resident\b	1	required	the pool's pages kept resident
+moe-host-op	include/llama.h	(file)	\bmoe_host_op\b	1	required	
+moe-host-op	common/common.h	(file)	\bmoe_host_op\b	1	required	
+host-register	src/llama-model-loader.cpp	llama_model_loader::load_all_data	pinned %\.2f MiB of mapped model memory	1	required	a warning, so that the pinned size shows by default; Task Manager counts it as shared GPU memory
+qwen4exp	src/models/qwen4exp.cpp	(file)	\bLLM_TENSOR_NEXTN_DRAFT_HEAD_IDS\b	1	required	the MTP head's draft vocabulary
