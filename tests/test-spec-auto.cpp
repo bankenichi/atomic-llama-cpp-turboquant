@@ -954,7 +954,9 @@ void test_gate() {
         printf("controller cost with the gate at n_max %2d: %.3f us per window (%lld of %d windows gated)\n", n_max, us,
                (long long) gated, n);
         CHECK(gated > n / 2, "the gate set in %lld of %d windows with an informative confidence", (long long) gated, n);
-        CHECK(us < 50.0, "controller cost with the gate %.3f us per window at n_max %d", us, n_max);
+        // ~9 us here at n_max 16; a shared CI runner under a parallel ctest measured 58: the bound catches an order of
+        // magnitude (200 us is 3 % of the shortest ~6 ms window), not the machine's load
+        CHECK(us < 200.0, "controller cost with the gate %.3f us per window at n_max %d", us, n_max);
     }
 }
 
