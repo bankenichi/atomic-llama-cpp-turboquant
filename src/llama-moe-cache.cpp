@@ -2,7 +2,9 @@
 #include "llama-moe-host.h"
 #include "llama-moe-profile.h"
 
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/src/models/qwen4exp/load/helpers.hpp"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -952,9 +954,9 @@ struct moe_cache_admitter {
     }
 };
 
-// prefill streaming (--moe-stream): for the ubatches the slot maps do not take, the experts of each cached layer are
-// copied to a ring of cache slots on a second stream, ahead of the layer's matmuls, which read them there: the cached
-// experts from their slots (device to device), the others from the host experts.
+// prefill streaming (--moe-stream): for the ubatches of Basalt's stream-all size or more (2,048 tokens), the experts
+// of each cached layer are copied to a ring of cache slots on a second stream, ahead of the layer's matmuls, which read
+// them there: the cached experts from their slots (device to device), the others from the host experts.
 // The issuer follows Basalt's threaded prefill issue (https://github.com/jesdga95/basalt, v0.7.2, commit
 // c696074aa19b348df8efcdf2ce5da31f3a61293e, MIT, (c) 2026 Jesús Gulfo; licence in licenses/LICENSE-basalt;
 // src/models/qwen4exp/prefill/stream.cpp): a ring entry is reused once the compute has consumed it (a host counter,
@@ -1341,9 +1343,10 @@ struct llama_moe_cache::impl {
     std::vector<std::pair<void *, size_t>> host_locked; // host expert ranges locked resident for the hosted MoE
 
     // prefill streaming (--moe-stream), nullptr if off: each group of the device lends its last n_buf*n_expert slots
-    // as a ring of n_buf layers while the graphs that the slot maps do not take run
+    // as a ring of n_buf layers while the graphs of stream_min tokens or more run
     std::unique_ptr<moe_cache_streamer> stream;
     int32_t stream_device = -1;
+    int64_t stream_min    = 0;        // the ubatch size from which a graph streams (Basalt's stream-all size)
     ggml_moe_host stream_desc = {};       // the hook of the stream ops
     std::vector<uint64_t> stream_ticket;  // [n_layer] the ticket of each streamed layer of the running graph, 0 if none
     std::vector<int32_t>  stream_buf;     // [n_layer] its ring entry
@@ -2366,6 +2369,9 @@ struct llama_moe_cache::impl {
                 "cache plus one; it is off\n", __func__, moe_cache_streamer::n_buf);
             return;
         }
+        // Basalt's size for one card; the link is not probed here, which Basalt treats as a fast link (the base size)
+        stream_min = basalt::models::qwen4exp::generate::stream_all_min_for_gbps(0.0,
+            basalt::prefill::Prefill::kStreamAllMinDefault, basalt::prefill::Prefill::kStreamAllMinCap);
         stream_desc.stream      = stream_hook;
         stream_desc.stream_user = this;
         stream_ticket.assign(layers.size(), 0);
@@ -2374,8 +2380,8 @@ struct llama_moe_cache::impl {
         for (const group & g : groups) {
             if (stream_group_ok(g, stream_device)) {
                 LLAMA_LOG_INFO("%s: prefill streaming: %d of the %d slots of a group of %zu layers form a ring of %d layers "
-                    "for the ubatches of more than %lld tokens\n", __func__, moe_cache_streamer::n_buf*stream_n_expert(g),
-                    g.n_slots, g.layers.size(), moe_cache_streamer::n_buf, (long long) max_batch);
+                    "for the ubatches of %lld tokens or more\n", __func__, moe_cache_streamer::n_buf*stream_n_expert(g),
+                    g.n_slots, g.layers.size(), moe_cache_streamer::n_buf, (long long) stream_min);
             }
         }
     }
@@ -2408,11 +2414,15 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // the views of layer il's experts in its ring entry, behind their waits, for a ubatch the slot maps do not take
+    // the views of layer il's experts in its ring entry, behind their waits, for a ubatch of stream_min tokens or more
     // returns false if the layer keeps the copy of its host experts by the scheduler
     bool build_stream(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) {
         const int32_t il = layer.il;
         if (!stream || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return false;
+        }
+        // below Basalt's stream-all size the routed experts take today's path and the cache keeps its slots
+        if (selected_experts->ne[1] < stream_min) {
             return false;
         }
         const group & gr = groups[layers[il].ig];

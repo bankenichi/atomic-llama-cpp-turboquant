@@ -53,8 +53,8 @@ public:
     // host_op: graphs of up to llama_moe_host::max_tokens tokens compute the misses on a host thread with Basalt's CPU
     //          expert pool while the device computes the hits, in one split (llama-moe-host.h); the experts missed by a
     //          graph are admitted to the cache before the next one
-    // stream: prefill streaming; for the ubatches the slot maps do not take (more than 32 tokens), each group lends two
-    //         layers' worth of its slots as a ring, a second stream copies each layer's experts there ahead of its
+    // stream: prefill streaming; for the ubatches of Basalt's stream-all size or more (2,048 tokens), each group lends
+    //         two layers' worth of its slots as a ring, a second stream copies each layer's experts there ahead of its
     //         matmuls (the cached ones from their slots, the others from the host experts), and the slots come back at
     //         the next smaller ubatch (Basalt's prefill streaming)
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,

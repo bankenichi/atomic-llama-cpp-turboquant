@@ -2881,7 +2881,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_HOST_OP"));
     add_opt(common_arg(
         {"--moe-stream"},
-        "with --moe-cache-mib: prompt ubatches of more than 32 tokens read each layer's experts from a ring of two "
+        "with --moe-cache-mib: prompt ubatches of 2,048 tokens or more read each layer's experts from a ring of two "
         "layers' worth of cache slots, filled on a second stream ahead of the layer (the cached experts from their "
         "slots, the others from host memory) instead of copying the host experts per ubatch; the slots return to "
         "the cache at the next smaller batch (default: off) [EXPERIMENTAL]",
