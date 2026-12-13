@@ -148,6 +148,7 @@ __global__ void __launch_bounds__(256) factor_quant_kernel(
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const int64_t ex = (int64_t) grp[g];
         const float s = MODE == 1 ? 1.0f : factor_scale(sc, sc_f32, ex*sc_e + j);
+        GGML_UNUSED(s); // MODE 1 has no scale
         for (int e = start[g]; e < start[g + 1]; ++e) {
             float v;
             if constexpr (MODE == 0) {
