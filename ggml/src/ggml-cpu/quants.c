@@ -610,6 +610,32 @@ void ggml_vec_dot_nvfp4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     *s = sumf;
 }
 
+// int8 rows against F32 (row-scaled int8 weights such as a Basalt pack's dense_i8 / head_i8; ggml_mul_mat_ext applies
+// the row scale afterwards): eight running sums, which the compiler vectorises
+void ggml_vec_dot_i8_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const int8_t * GGML_RESTRICT x = vx;
+    const float  * GGML_RESTRICT y = vy;
+
+    float acc[8] = { 0.0f };
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        for (int j = 0; j < 8; ++j) {
+            acc[j] += (float) x[i + j] * y[i + j];
+        }
+    }
+    float sumf = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (; i < n; ++i) {
+        sumf += (float) x[i] * y[i];
+    }
+    *s = sumf;
+}
+
 void ggml_vec_dot_f8_e4m3_f32_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -324,10 +325,27 @@ struct builder {
             fail(format("%s: int8 rows of %lld values are not whole Q8_0 blocks", name.c_str(), (long long) n));
         }
         const size_t codes_abs = at(sec, off, tensor_bytes(GGML_TYPE_I8, {n, rows}, name)); // checks rows and n
-        add_derived(name, GGML_TYPE_Q8_0, {n, rows}, [codes_abs, rows, n](const uint8_t * pack, uint8_t * dst) {
-            int8_rows_to_q8_0((const int8_t *) (pack + codes_abs), (size_t) rows, (size_t) n, dst);
-        });
+        if (int8_rows_in_place(rows, n)) {
+            // the rows as they are: ggml-cuda runs them on Basalt's dense_sk with the row scale folded in, the CPU
+            // through its I8 dot (ggml_mul_mat_ext applies the scale)
+            add_in_place(name, GGML_TYPE_I8, {n, rows}, sec, off);
+        } else {
+            add_derived(name, GGML_TYPE_Q8_0, {n, rows}, [codes_abs, rows, n](const uint8_t * pack, uint8_t * dst) {
+                int8_rows_to_q8_0((const int8_t *) (pack + codes_abs), (size_t) rows, (size_t) n, dst);
+            });
+        }
         add_in_place(scale_name(name), GGML_TYPE_F32, {rows}, sec, scales_off);
+    }
+
+    // int8 rows stay I8 where ggml-cuda's int8-row path (Basalt's dense_sk) takes the shape: K = 2048 or 4096, a
+    // multiple of 8 rows. Other shapes, or LLAMA_BASALT_INT8_AS_Q8_0=1 (the earlier form, for comparisons), become
+    // Q8_0 with block scale 1.0, as the converter writes them.
+    static bool int8_rows_in_place(int64_t rows, int64_t n) {
+        static const bool as_q8_0 = [] {
+            const char * e = std::getenv("LLAMA_BASALT_INT8_AS_Q8_0");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return !as_q8_0 && (n == 2048 || n == 4096) && rows % 8 == 0;
     }
 
     // E4M3 [rows][cols] codes and BF16 [rows] scales of an hc_fp8 entry

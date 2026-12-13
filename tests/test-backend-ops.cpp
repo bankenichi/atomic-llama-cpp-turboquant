@@ -16027,6 +16027,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 0, offset_a));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 4));
+    // row-scaled int8 rows (a Basalt pack's dense_i8 / head_i8) as weights: CUDA runs Basalt's dense_sk (dp4a tiles up to
+    // 8 columns, the tensor-core form past 8 on sm_80 and newer when the rows are a multiple of 64), the CPU its I8 dot
+    for (int64_t k : {2048, 4096}) {
+        for (int64_t n : {1, 3, 8, 9, 40, 129}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_I8, GGML_TYPE_F32, 128, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, 2));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_I8, GGML_TYPE_F32, 136, 33, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, 2));
+    }
     // scaled weights sliced out of a larger tensor
     for (ggml_type type : {GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {
         for (int scale_gran : {1, 2}) {

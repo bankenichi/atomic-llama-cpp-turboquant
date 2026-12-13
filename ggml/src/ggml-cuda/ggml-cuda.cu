@@ -7,6 +7,7 @@
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
+#include "ggml-cuda/basalt-dense.cuh"
 #include "ggml-cuda/mul-gathered.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -2978,6 +2979,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_rms_norm_back(ctx, dst);
             break;
         case GGML_OP_MUL_MAT: {
+                if (dst->src[0]->type == GGML_TYPE_I8) { // row-scaled int8 rows, the scale folded in (basalt-dense.cu)
+                    ggml_cuda_basalt_dense(ctx, dst);
+                    break;
+                }
                 const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
@@ -4844,6 +4849,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_BF16:
                         return true;
+                    case GGML_TYPE_I8: // row-scaled int8 rows: Basalt's dense_sk (basalt-dense.cu)
+                        return ggml_cuda_basalt_dense_supported(op, cc_dev);
                     default:
                         return false;
                 }

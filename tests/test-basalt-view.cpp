@@ -153,6 +153,25 @@ int main(int argc, char ** argv) {
         const llama_basalt_tensor & t = *it->second;
         by_name.erase(it);
         const ggml_tensor * tr = ggml_get_tensor(ctx_ref, name);
+        // int8 rows the view keeps as I8 (llama-basalt.cpp int8_rows_in_place): the converter wrote them as Q8_0 with
+        // every block scale 1.0, so each block is fp16 1.0 followed by the same 32 codes
+        if (t.type == GGML_TYPE_I8 && tr->type == GGML_TYPE_Q8_0 && !t.derived && t.nb2 == 0 && tr->ne[0] == t.ne[0] &&
+                tr->ne[1] == t.ne[1] && tr->ne[2] == 1 && tr->ne[3] == 1 && t.ne[0] % 32 == 0) {
+            const uint8_t * r = base_ref + gguf_get_tensor_offset(ref, i);
+            const size_t n_blocks = (size_t) (t.ne[0]/32) * (size_t) t.ne[1];
+            bool equal = true;
+            for (size_t b = 0; b < n_blocks && equal; ++b) {
+                equal = r[b*34] == 0x00 && r[b*34 + 1] == 0x3c && memcmp(r + b*34 + 2, pack + t.offs + b*32, 32) == 0;
+            }
+            if (!equal) {
+                printf("T   int8 rows differ from the GGUF's Q8_0: %s\n", name);
+                n_fail++;
+            } else {
+                n_equal++;
+            }
+            bytes += ggml_nbytes(tr);
+            continue;
+        }
         bool same_shape = tr->type == t.type;
         for (int d = 0; d < GGML_MAX_DIMS; ++d) {
             same_shape = same_shape && tr->ne[d] == t.ne[d];
