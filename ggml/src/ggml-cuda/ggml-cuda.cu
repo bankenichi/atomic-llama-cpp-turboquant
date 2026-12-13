@@ -3529,9 +3529,19 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 
 // GGML_CUDA_OP_TIMING=1 (with CUDA graphs off): an event on the main stream before every node that launches work
 // (views and no-ops get none); the time to the next event is charged to that node (a fused group to its first
-// node). Events come from a pool and are read back only for the report, every 100 graphs, so the stream does not
-// stop after each graph. The key of a node is kept as numbers: the graph's tensors can be gone at report time.
+// node). Events come from a pool and are read back only for the report, every 100 graphs (a value above 1 sets the
+// number: a prompt runs few graphs), so the stream does not stop after each graph. The key of a node is kept as
+// numbers: the graph's tensors can be gone at report time.
 struct ggml_cuda_op_timing {
+    static int64_t report_every() {
+        static const int64_t n = [] {
+            const char * env = getenv("GGML_CUDA_OP_TIMING");
+            const long long v = env != nullptr ? atoll(env) : 0;
+            return v > 1 ? (int64_t) v : (int64_t) 100;
+        }();
+        return n;
+    }
+
     struct rec {
         cudaEvent_t  ev;
         const char * desc;   // nullptr: the end of a graph
@@ -3567,7 +3577,7 @@ struct ggml_cuda_op_timing {
         rec r = { next_event(), nullptr, GGML_TYPE_COUNT, 0, 0, 0, false };
         CUDA_CHECK(cudaEventRecord(r.ev, stream));
         recs.push_back(r);
-        if (++n_graphs < 100) {
+        if (++n_graphs < report_every()) {
             return;
         }
         CUDA_CHECK(cudaEventSynchronize(r.ev));
