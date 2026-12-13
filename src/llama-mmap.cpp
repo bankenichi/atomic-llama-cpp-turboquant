@@ -644,17 +644,26 @@ llama_file::llama_file(const char * fname, const char * mode, const bool use_dir
 
 llama_file::llama_file(FILE * file) : pimpl(std::make_unique<impl>(file)) {}
 
+llama_file::llama_file(in_memory_t, size_t size) : mem_size(size) {}
+
 llama_file::~llama_file() = default;
 
-size_t llama_file::tell() const { return pimpl->tell(); }
-size_t llama_file::size() const { return pimpl->size; }
+[[noreturn]] static void llama_file_in_memory_io() {
+    throw std::runtime_error("a region built in memory is read through its mapping, not as a file");
+}
 
-size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
-bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+size_t llama_file::tell() const { if (!pimpl) { llama_file_in_memory_io(); } return pimpl->tell(); }
+size_t llama_file::size() const { return pimpl ? pimpl->size : mem_size; }
 
-const char * llama_file::path() const { return pimpl->fname.c_str(); }
+size_t llama_file::read_alignment() const { return pimpl ? pimpl->read_alignment() : 1; }
+bool llama_file::has_direct_io() const { return pimpl ? pimpl->has_direct_io() : false; }
+
+const char * llama_file::path() const { return pimpl ? pimpl->fname.c_str() : ""; }
 
 int llama_file::file_id() const {
+    if (!pimpl) {
+        return -1;
+    }
 #ifdef _WIN32
     return _fileno(pimpl->fp);
 #else
@@ -669,14 +678,14 @@ int llama_file::file_id() const {
 #endif
 }
 
-void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
-void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
-void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
+void llama_file::seek(size_t offset, int whence) const { if (!pimpl) { llama_file_in_memory_io(); } pimpl->seek(offset, whence); }
+void llama_file::read_raw(void * ptr, size_t len) { if (!pimpl) { llama_file_in_memory_io(); } pimpl->read_raw(ptr, len); }
+void llama_file::read_raw_unsafe(void * ptr, size_t len) { if (!pimpl) { llama_file_in_memory_io(); } pimpl->read_raw_unsafe(ptr, len); }
 
-uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
+uint32_t llama_file::read_u32() { if (!pimpl) { llama_file_in_memory_io(); } return pimpl->read_u32(); }
 
-void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
-void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+void llama_file::write_raw(const void * ptr, size_t len) const { if (!pimpl) { llama_file_in_memory_io(); } pimpl->write_raw(ptr, len); }
+void llama_file::write_u32(uint32_t val) const { if (!pimpl) { llama_file_in_memory_io(); } pimpl->write_u32(val); }
 
 // llama_mmap
 
@@ -756,6 +765,18 @@ struct llama_mmap::impl {
         mapped_fragments.emplace_back(0, file->size());
     }
 
+    bool anon = false;
+
+    impl(size_t n) {
+        size = n;
+        anon = true;
+        addr = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (addr == MAP_FAILED) {
+            throw std::runtime_error(format("mmap of %zu bytes of anonymous memory failed: %s", n, strerror(errno)));
+        }
+        mapped_fragments.emplace_back(0, n);
+    }
+
     static void align_range(size_t * first, size_t * last, size_t page_size) {
         size_t offset_in_page = *first & (page_size - 1);
         size_t offset_to_page = offset_in_page == 0 ? 0 : page_size - offset_in_page;
@@ -782,6 +803,16 @@ struct llama_mmap::impl {
         GGML_ASSERT(last > first);
 
         void * next_page_start = (uint8_t *) addr + first;
+
+        if (anon) {
+            // keep the pages mapped: a discarded region may be written again
+#ifdef MADV_DONTNEED
+            if (madvise(next_page_start, len, MADV_DONTNEED)) {
+                LLAMA_LOG_WARN("warning: madvise(.., MADV_DONTNEED) failed: %s\n", strerror(errno));
+            }
+#endif
+            return;
+        }
 
         if (munmap(next_page_start, len)) {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
@@ -863,12 +894,45 @@ struct llama_mmap::impl {
         }
     }
 
+    bool anon = false;
+
+    impl(size_t n) {
+        size = n;
+        anon = true;
+        addr = VirtualAlloc(NULL, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (addr == NULL) {
+            throw std::runtime_error(format("VirtualAlloc of %zu bytes failed: %s", n,
+                llama_format_win_err(GetLastError()).c_str()));
+        }
+    }
+
     void unmap_fragment(size_t first, size_t last) {
-        GGML_UNUSED(first);
-        GGML_UNUSED(last);
+        if (!anon) {
+            return;
+        }
+        // keep the pages committed: a discarded region may be written again
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const size_t page_size = (size_t) si.dwPageSize;
+        first = (first + page_size - 1) & ~(page_size - 1);
+        last  = std::min(last, size) & ~(page_size - 1);
+        if (last <= first) {
+            return;
+        }
+        if (VirtualAlloc((char *) addr + first, last - first, MEM_RESET, PAGE_READWRITE) == NULL) {
+            LLAMA_LOG_WARN("warning: VirtualAlloc(.., MEM_RESET) failed: %s\n",
+                    llama_format_win_err(GetLastError()).c_str());
+        }
     }
 
     ~impl() {
+        if (anon) {
+            if (addr && !VirtualFree(addr, 0, MEM_RELEASE)) {
+                LLAMA_LOG_WARN("warning: VirtualFree failed: %s\n",
+                        llama_format_win_err(GetLastError()).c_str());
+            }
+            return;
+        }
         if (hMapping) {
             if (addr) {
                 if (!UnmapViewOfFile(addr)) {
@@ -892,6 +956,14 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
+    bool anon = false;
+
+    impl(size_t n) {
+        GGML_UNUSED(n);
+
+        throw std::runtime_error("mmap not supported");
+    }
+
     void unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -907,6 +979,8 @@ struct llama_mmap::impl {
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
         const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
 
+llama_mmap::llama_mmap(anonymous_t, size_t size) : pimpl(std::make_unique<impl>(size)) {}
+
 llama_mmap::~llama_mmap() {
     // unpin before the pages are unmapped by the impl destructor
     if (host_reg_addr && host_unreg_fn) {
@@ -916,6 +990,7 @@ llama_mmap::~llama_mmap() {
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
+bool llama_mmap::anonymous() const { return pimpl->anon; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 

@@ -576,7 +576,38 @@ llama_model_loader::llama_model_loader(
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
 
-    if (!fname.empty()) {
+    if (!fname.empty() && llama_basalt_is_pack(fname)) {
+        // a .basalt pack: its view (llama-basalt.h) gives the metadata and where each tensor's bytes are
+        if (!splits.empty()) {
+            throw std::runtime_error(format("%s: a .basalt pack is one file, it takes no splits", __func__));
+        }
+        basalt = std::make_unique<llama_basalt_view>(llama_basalt_open(fname));
+        metadata_ptr = std::move(basalt->meta);
+        metadata = metadata_ptr.get();
+
+        get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
+        llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+
+        files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));                   // BASALT_IDX_PACK
+        files.emplace_back(new llama_file(llama_file::in_memory_t{}, basalt->derived_size));    // BASALT_IDX_DERIVED
+        ggml_context * ctx = basalt->ctx_meta.get();
+        contexts.emplace_back(std::move(basalt->ctx_meta));
+
+        ggml_tensor * cur = ggml_get_first_tensor(ctx);
+        for (size_t i = 0; i < basalt->tensors.size(); ++i, cur = ggml_get_next_tensor(ctx, cur)) {
+            const llama_basalt_tensor & bt = basalt->tensors[i];
+            GGML_ASSERT(cur != nullptr && bt.name == ggml_get_name(cur));
+            n_elements += ggml_nelements(cur);
+            n_bytes    += ggml_nbytes(cur);
+            const uint16_t idx = bt.derived ? BASALT_IDX_DERIVED : BASALT_IDX_PACK;
+            weights_map.emplace(bt.name, llama_tensor_weight(files.at(idx).get(), idx, cur, bt.offs, bt.nb2,
+                bt.derived ? (int32_t) i : -1));
+        }
+        basalt_filled.assign(basalt->tensors.size(), 0);
+        if (!basalt->has_chat_template) {
+            LLAMA_LOG_WARN("%s: the .basalt pack has no chat template: give one with --chat-template-file\n", __func__);
+        }
+    } else if (!fname.empty()) {
         // Load the main GGUF
         struct ggml_context * ctx = NULL;
         struct gguf_init_params params = {
@@ -1622,6 +1653,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
 
+    // a strided weight (the experts of a .basalt pack) keeps the layout of its file where its bytes are used in place:
+    // in the CPU buffers that wrap the mapping (llama_model::load_tensors); elsewhere it loads contiguous
+    if (const auto * w = get_weight(ggml_get_name(&t_meta)); w != nullptr && w->nb2 != 0 && use_mmap && !no_alloc &&
+            !is_lazy && buft == ggml_backend_cpu_buffer_type() && ggml_are_same_shape(tensor, w->tensor)) {
+        tensor->nb[2] = w->nb2;
+        tensor->nb[3] = w->nb2*tensor->ne[2];
+    }
+
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
     } else {
@@ -1674,7 +1713,8 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
-    if (use_mmap || lazy.any()) {
+    // a .basalt pack is read through its mapping in every load mode (but the memory-fit pass reads no data)
+    if (use_mmap || lazy.any() || (basalt && !no_alloc)) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
@@ -1693,8 +1733,18 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
-            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+            std::unique_ptr<llama_mmap> mapping;
+            if (basalt && idx == BASALT_IDX_DERIVED) {
+                mapping = std::make_unique<llama_mmap>(llama_mmap::anonymous_t{}, file->size());
+            } else {
+                // the sections of a .basalt pack no tensor reads (the vision tower, the block drafter, ...) are not
+                // prefetched
+                llama_mmap::ranges skip = lazy.for_file(idx);
+                if (basalt) {
+                    skip.insert(skip.end(), basalt->unused.begin(), basalt->unused.end());
+                }
+                mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa, skip);
+            }
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
@@ -1777,7 +1827,9 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 
         for (ggml_tensor * tensor = ggml_get_first_tensor(it.second.get()); tensor; tensor = ggml_get_next_tensor(it.second.get(), tensor)) {
             const auto * weight = get_weight(ggml_get_name(tensor));
-            if (!weight || weight->idx != idx || own.count(weight)) {
+            // the slices of a strided weight interleave with those of its siblings (the gate, up and down experts
+            // of a .basalt pack's expert blobs), so a sibling in this context spans them: they stay mapped
+            if (!weight || weight->idx != idx || own.count(weight) || weight->nb2 != 0) {
                 continue;
             }
             other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
@@ -1788,11 +1840,32 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 }
 
 void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
-    if (!use_mmap) { return; }
+    // the slices of a strided weight interleave with its siblings', and a derived weight is not in a file
+    if (!use_mmap || w.nb2 != 0 || w.derived >= 0) { return; }
     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
 }
 
+const uint8_t * llama_model_loader::mapped_data(const llama_tensor_weight & w) {
+    uint8_t * data = (uint8_t *) mappings.at(w.idx)->addr() + w.offs;
+    if (w.derived >= 0 && !basalt_filled.at(w.derived)) {
+        basalt->tensors.at(w.derived).fill((const uint8_t *) mappings.at(BASALT_IDX_PACK)->addr(), data);
+        basalt_filled[w.derived] = 1;
+    }
+    return data;
+}
+
+void llama_model_loader::release_derived(const llama_tensor_weight & w) {
+    if (w.derived < 0 || basalt_filled.at(w.derived) == 2) {
+        return;
+    }
+    mappings.at(BASALT_IDX_DERIVED)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
+    basalt_filled.at(w.derived) = 0;
+}
+
 const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const {
+    if (w.nb2 != 0 || w.derived >= 0) {
+        throw std::runtime_error(format("tensor '%s' of a .basalt pack cannot be read by byte range", ggml_get_name(w.tensor)));
+    }
     GGML_ASSERT(offs + size <= ggml_nbytes(w.tensor));
 
     const void * data = buf;
@@ -1961,13 +2034,14 @@ bool llama_model_loader::load_all_data(
             }
         }
 
+        // the bytes the tensor spans in its buffer (a strided tensor's gaps included), and its data
         size_t n_size = ggml_nbytes(cur);
+        const size_t n_logical = ggml_row_size(cur->type, cur->ne[0])*ggml_nrows(cur);
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
+        const bool from_mapping = use_mmap || lazy.has(cur) || basalt;
 
         if (from_mapping) {
-            const auto & mapping = mappings.at(weight->idx);
-            uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
+            uint8_t * data = (uint8_t *) mapped_data(*weight);
 
             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
             ggml_backend_buffer_t buf_mmap = nullptr;
@@ -1979,15 +2053,29 @@ bool llama_model_loader::load_all_data(
                 }
             }
 
+            // a strided weight's slices, each contiguous; one slice for the others
+            const size_t  slice_size = weight->nb2 != 0 ? ggml_row_size(cur->type, cur->ne[0])*cur->ne[1] : n_logical;
+            const size_t  src_nb2    = weight->nb2 != 0 ? weight->nb2 : n_logical;
+            const int64_t n_slices   = weight->nb2 != 0 ? cur->ne[2]*cur->ne[3] : 1;
+
             if (check_tensors) {
-                validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                validation_result.emplace_back(std::async(std::launch::async, [cur, data, slice_size, src_nb2, n_slices] {
+                    bool ok = true;
+                    for (int64_t i = 0; i < n_slices && ok; ++i) {
+                        ok = ggml_validate_row_data(cur->type, data + i*src_nb2, slice_size);
+                    }
+                    return std::make_pair(cur, ok);
                 }));
             }
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
+                // in place: the tensor has the layout of its bytes in the file (create_tensor)
+                GGML_ASSERT(weight->nb2 == 0 ? ggml_is_contiguous(cur) : cur->nb[2] == weight->nb2);
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
+                if (weight->derived >= 0) {
+                    basalt_filled.at(weight->derived) = 2; // used in place: never discarded
+                }
 
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
@@ -1998,8 +2086,17 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
-            } else {
+            } else if (n_slices == 1 && ggml_is_contiguous(cur)) {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+            } else {
+                // gather the slices of a strided weight; the tensor is contiguous or has the file's layout
+                for (int64_t i = 0; i < n_slices; ++i) {
+                    ggml_backend_tensor_set(cur, data + i*src_nb2, i*cur->nb[2], slice_size);
+                }
+            }
+            // a derived tensor copied to its own buffer no longer needs its bytes in the derived region
+            if (cur->data != (void *) data && !check_tensors) {
+                release_derived(*weight);
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2097,7 +2194,7 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        size_done += n_size;
+        size_done += n_logical;
     }
 
     // free temporary resources used for async uploads
@@ -2125,8 +2222,8 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
-        if (use_mmap) {
+        // unmap offloaded tensors and metadata (a .basalt pack is mapped in every load mode)
+        if (use_mmap || (basalt && !mappings.empty())) {
             // Pin the retained CPU-resident weights so expert streaming can use DMA.
             // The CUDA backend keeps this opt-in via GGML_CUDA_REGISTER_HOST; when the
             // gate is unset its registration callback simply returns false.
@@ -2148,7 +2245,8 @@ bool llama_model_loader::load_all_data(
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
-                if (mmap_used.second > mmap_used.first) {
+                // the derived region of a .basalt pack holds discarded pages, and none of its tensors are streamed
+                if (mmap_used.second > mmap_used.first && !mapping->anonymous()) {
                     const size_t n_registered = mapping->register_host(
                             mmap_used.first, mmap_used.second, reg_fn, unreg_fn);
                     if (n_registered > 0) {

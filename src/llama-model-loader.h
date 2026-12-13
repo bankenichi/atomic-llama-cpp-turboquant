@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-basalt.h"
 
 #include "ggml-cpp.h"
 
@@ -35,6 +36,27 @@ struct llama_model_loader {
         size_t   offs; // tensor data offset in the original file
 
         ggml_tensor * tensor;
+
+        // the bytes from one slice of ne[2] to the next in the file when the slices are not contiguous (the experts
+        // of a .basalt pack: strided views of the expert blobs), else 0; the rows of a slice are contiguous
+        size_t  nb2     = 0;
+        // a tensor a .basalt pack derives at load: its index in llama_basalt_view::tensors, else -1
+        int32_t derived = -1;
+
+        // the bytes of the tensor's data in the file, gaps between the slices included
+        size_t span() const {
+            const size_t slice = tensor->nb[2];
+            return nb2 == 0 ? ggml_nbytes(tensor) : (size_t) (tensor->ne[2]*tensor->ne[3] - 1)*nb2 + slice;
+        }
+
+        // a tensor at an explicit place of a file (.basalt packs)
+        llama_tensor_weight(const llama_file * file, uint16_t idx, ggml_tensor * tensor, size_t offs, size_t nb2, int32_t derived) :
+                idx(idx), offs(offs), tensor(tensor), nb2(nb2), derived(derived) {
+            GGML_ASSERT(nb2 == 0 || (ggml_is_contiguous(tensor) && nb2 >= tensor->nb[2]));
+            if (offs + span() < offs || offs + span() > file->size()) {
+                throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
+            }
+        }
 
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
@@ -157,6 +179,19 @@ struct llama_model_loader {
     llama_fver  fver;
 
     llama_mmaps mappings;
+
+    // a .basalt pack (llama-basalt.h): files[0] is the pack, files[1] the region of the tensors derived from it,
+    // in an anonymous mapping filled tensor by tensor as the tensors load; the pack is mapped in every load mode
+    static constexpr uint16_t BASALT_IDX_PACK    = 0;
+    static constexpr uint16_t BASALT_IDX_DERIVED = 1;
+    std::unique_ptr<llama_basalt_view> basalt;
+    std::vector<uint8_t>               basalt_filled; // per tensor of the view: 0 not computed, 1 computed,
+                                                      // 2 computed and used in place by a tensor
+
+    // the bytes of a weight, read through its mapping; a derived tensor is computed first if it is not in place
+    const uint8_t * mapped_data(const llama_tensor_weight & w);
+    // discard the derived bytes of a weight that was copied to its own buffer
+    void release_derived(const llama_tensor_weight & w);
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;

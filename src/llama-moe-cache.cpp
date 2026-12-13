@@ -355,6 +355,12 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_laye
     return res;
 }
 
+// the bytes of one expert of a host expert tensor; its experts are nb[2] apart, which is more than this when they are
+// strided views of expert blobs (the experts of a .basalt pack)
+static size_t llama_moe_cache_expert_bytes(const ggml_tensor * t) {
+    return ggml_row_size(t->type, t->ne[0])*t->ne[1];
+}
+
 static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, const std::vector<ggml_tensor *> & b) {
     if (a.size() != b.size()) {
         return false;
@@ -515,6 +521,9 @@ struct moe_cache_reader {
 #if defined(__linux__) || defined(_WIN32)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
+            if (m.path.empty()) {
+                continue; // a region built in memory (the derived tensors of a .basalt pack), not a file
+            }
             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
             const size_t align = f->read_alignment();
             if (!f->has_direct_io() || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
@@ -940,7 +949,8 @@ struct llama_moe_cache::impl {
             it->layers.push_back(il);
             it->n_scalar += n_scalar;
             for (size_t ip = 0; ip < experts.size(); ++ip) {
-                const size_t bytes = ggml_nbytes(experts[ip]) + (scale_rows[ip][0] + scale_rows[ip][1])*experts[ip]->ne[2]*sizeof(float);
+                const size_t bytes = llama_moe_cache_expert_bytes(experts[ip])*experts[ip]->ne[2] +
+                    (scale_rows[ip][0] + scale_rows[ip][1])*experts[ip]->ne[2]*sizeof(float);
                 it->host_bytes         += bytes;
                 devices[id].host_bytes += bytes;
             }
@@ -957,7 +967,7 @@ struct llama_moe_cache::impl {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
+                res += GGML_PAD(llama_moe_cache_expert_bytes(g.ref[ip])*(n_slots + n_zero + 1), alignment);
                 for (int64_t rows : g.scale_rows[ip]) {
                     if (rows > 0) {
                         res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
@@ -1068,7 +1078,7 @@ struct llama_moe_cache::impl {
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_tensor * t = g.ref[ip];
                 ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
-                GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                GGML_ASSERT(bank->nb[2] == llama_moe_cache_expert_bytes(t));
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
                 llama_moe_cache_scales scale_banks = {};
@@ -1192,7 +1202,7 @@ struct llama_moe_cache::impl {
                     const uint8_t * data = (const uint8_t *) t->data;
                     for (const auto & m : mappings) {
                         if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
-                            mapped += ggml_nbytes(t);
+                            mapped += llama_moe_cache_expert_bytes(t)*t->ne[2];
                             break;
                         }
                     }
@@ -1307,11 +1317,11 @@ struct llama_moe_cache::impl {
                 const layer & l = layers[il];
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w = l.experts[ip];
-                    const size_t expert_size = w->nb[2];
+                    const size_t expert_size = llama_moe_cache_expert_bytes(w);
                     for (size_t i = i0; i < i1; ++i) {
                         const int32_t e = ups[i][1];
                         const int32_t s = ups[i][2];
-                        ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + e*expert_size, s*expert_size, expert_size);
+                        ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + e*w->nb[2], s*expert_size, expert_size);
                         bytes += expert_size;
                         for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                             if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
@@ -1594,13 +1604,15 @@ struct llama_moe_cache::impl {
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
-            const size_t expert_size = w->nb[2];
+            const size_t expert_size = llama_moe_cache_expert_bytes(w);
+            // strided experts (expert blobs) are uploaded one by one
+            const bool contiguous = w->nb[2] == expert_size;
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                while (contiguous && i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
+                const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*w->nb[2];
                 if (reader) {
                     uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
                 } else {
@@ -1767,11 +1779,11 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
     return pimpl->copy_experts(backend, w, dst, e, last);
 }
 
-bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
+bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t src_offset, size_t dst_offset, size_t size) {
     if (!pimpl->reader) {
         return false;
     }
-    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+    pimpl->uploads.push_back({ dst, dst_offset, (const uint8_t *) w->data + src_offset, size });
     return true;
 }
 

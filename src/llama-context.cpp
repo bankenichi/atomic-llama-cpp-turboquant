@@ -3913,7 +3913,30 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     const int64_t n_expert    = src->ne[2];
-    const size_t  expert_size = src->nb[2];
+    // the bytes of one expert, and the distances between experts: more than its size in the host tensor when the
+    // experts are strided views of expert blobs (a .basalt pack); the scheduler's copy dst is then contiguous
+    const size_t  expert_size = ggml_row_size(src->type, src->ne[0])*src->ne[1];
+    const size_t  src_stride  = src->nb[2];
+    const size_t  dst_stride  = dst->nb[2];
+    const bool    contiguous  = src_stride == expert_size && dst_stride == expert_size;
+
+    // upload experts [e0, e1), then `padding` bytes of expert e1
+    const auto upload = [&](int64_t e0, int64_t e1, size_t padding) {
+        if (contiguous) {
+            const size_t offset = e0*expert_size;
+            const size_t size   = (e1 - e0)*expert_size + padding;
+            if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, offset, size))) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
+            return;
+        }
+        for (int64_t e = e0; e < e1 || (e == e1 && padding > 0); ++e) {
+            const size_t size = e < e1 ? expert_size : padding;
+            if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, e*src_stride, e*dst_stride, size))) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + e*src_stride, e*dst_stride, size);
+            }
+        }
+    };
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
@@ -3951,20 +3974,16 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            if (next < e) {
+                upload(next, e, 0);
             }
             e   += n;
             next = e;
         }
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
-        const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
-        const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
-        }
+        upload(next, last + 1, padding);
 
         first = last + 1;
     }

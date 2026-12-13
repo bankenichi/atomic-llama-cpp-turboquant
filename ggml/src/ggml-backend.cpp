@@ -1175,6 +1175,15 @@ static struct ggml_tensor * ggml_dup_tensor_layout(struct ggml_context * ctx, co
     return dup;
 }
 
+// a weight in host memory whose slices of ne[2] are not contiguous, while the rows of each slice are (e.g. the experts
+// of a layer as strided views of its expert blobs): its copies on other backends are contiguous, filled slice by slice
+static bool ggml_backend_sched_is_gapped_weight(const struct ggml_tensor * t) {
+    return t->view_src == NULL && t->buffer != NULL &&
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_backend_buffer_is_host(t->buffer) &&
+        t->nb[0] == ggml_type_size(t->type) && t->nb[1] == ggml_row_size(t->type, t->ne[0]) &&
+        t->nb[2] > t->nb[1]*t->ne[1] && t->nb[3] == t->nb[2]*t->ne[2];
+}
+
 static bool ggml_is_view_op(enum ggml_op op) {
     return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
 }
@@ -1842,7 +1851,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
                         for (int c = 0; c < sched->n_copies; c++) {
-                            struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                            struct ggml_tensor * tensor_copy = ggml_backend_sched_is_gapped_weight(src) ?
+                                ggml_dup_tensor(sched->ctx, src) : ggml_dup_tensor_layout(sched->ctx, src);
                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
                             if (sched->n_copies > 1) {
                                 ggml_set_input(tensor_copy);
@@ -2293,6 +2303,10 @@ static bool ggml_backend_sched_try_prefetch_input(
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         return false;
     }
+    // the prefetch copies a weight whole, in its layout
+    if (ggml_backend_sched_is_gapped_weight(input)) {
+        return false;
+    }
 
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2403,6 +2417,18 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        return false;
+    }
+
+    // a gapped weight to its contiguous copy, slice by slice (weights are not overwritten, so no wait is needed)
+    if (ggml_backend_sched_is_gapped_weight(input) && !ggml_are_same_layout(input, input_cpy)) {
+        const size_t slice = input->nb[1]*input->ne[1];
+        for (int64_t i3 = 0; i3 < input->ne[3]; i3++) {
+            for (int64_t i2 = 0; i2 < input->ne[2]; i2++) {
+                ggml_backend_tensor_set_async(split_backend, input_cpy, (const char *) input->data + i2*input->nb[2] + i3*input->nb[3],
+                    (i3*input->ne[2] + i2)*slice, slice);
+            }
+        }
         return false;
     }
 

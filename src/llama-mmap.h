@@ -20,6 +20,12 @@ using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 struct llama_file {
     llama_file(const char * fname, const char * mode, bool use_direct_io = false);
     llama_file(FILE * file);
+
+    // a region built in memory rather than a file on disk (the tensors a .basalt pack derives at load time,
+    // llama-basalt.h): it has a size and an empty path, and is read only through its anonymous mapping
+    struct in_memory_t {};
+    llama_file(in_memory_t, size_t size);
+
     ~llama_file();
 
     size_t tell() const;
@@ -40,9 +46,11 @@ struct llama_file {
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;
+    bool in_memory() const { return !pimpl; }
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
+    size_t mem_size = 0; // in_memory(): the size of the region
 };
 
 struct llama_mmap {
@@ -52,11 +60,20 @@ struct llama_mmap {
     llama_mmap(const llama_mmap &) = delete;
     llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
                const ranges & lazy_ranges = {});
+
+    // zero-filled, writable anonymous memory of `size` bytes, for a llama_file::in_memory_t region
+    struct anonymous_t {};
+    llama_mmap(anonymous_t, size_t size);
+
     ~llama_mmap();
 
     size_t size() const;
     void * addr() const;
+    bool anonymous() const;
 
+    // file mappings: release the pages of [first, last) (a no-op on Windows)
+    // anonymous memory: discard the contents of the whole pages of [first, last), which stay mapped and read as
+    // zeros or stale data until written again
     void unmap_fragment(size_t first, size_t last);
 
     // pin the pages backing [first, last) with a backend allocator for faster H2D copies,
