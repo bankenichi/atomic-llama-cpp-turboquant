@@ -79,6 +79,12 @@ arena with a bound on bus transfers per token, which the fork does not have yet.
 registration made the hosted decode path slower (admissions then run at full link rate). The server's greedy decode
 fixture did not show this. Making it the default belongs with the bus budget in round B.
 
+Windows' Task Manager shows the locked mapping as the process's "Shared GPU memory" (about 28 GB during the page-locked
+speed runs, with the card peak at 14.3-14.5 GB and normal speed). It is host memory the driver can read directly, not
+device memory spilled to the host. The loader reports the pinned size as a warning, so that it shows at the default
+verbosity, and the bench harness records it per row beside the card peak; the exact figure on the pack is in the list
+of deferred GPU runs below.
+
 ## Measurements
 
 Card: RTX 5080 (16 GB; page-locked host-to-device copies measured at about 44 GB/s), 64 GB RAM, Windows 11. Model: a Qwen4-35B-A3B NVFP4 `.basalt` pack, loaded natively,
@@ -918,6 +924,14 @@ trace at the start of K2 unless the row says otherwise:
 | P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step) |
 | P10 | Launches (after step 4) | 19,850 | 6,643 | tracked per step (fused chains remove launches) |
 | P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |
+| P12 | The server's checkpoint pieces: llama-server cuts a prompt so that context checkpoints land `4 + n_ubatch` and 4 tokens before its end (upstream PR 20288), so the 16k fixture runs as 4,096 x3, **29**, 4,092, **4** tokens. The 29-token piece is below the stream size and takes the per-layer path: 40 rounds of router, id copy, a wait, and its routed experts (2.7 GiB) copied on the compute stream with nothing beside them: 173 ms (85 ms of copies, 51 ms of kernels, 38 ms idle). The 4-token piece takes the hosted op, with the last checkpoint: 54 ms (13 ms of kernels) | ~225 ms | none (no checkpoints) | **not tried yet**. A GPU path for pieces below 2,048 tokens (Basalt stages only the routed experts below its stream-all size, on the same ring) serves every short prompt too; it goes with step 3. One deferred run with `--ctx-checkpoints 0` sizes the whole checkpoint cost |
+| P13 | The checkpoints' state copies: 3 per prompt, each registering the host span with the driver (`batch-copy.cu`, `cudaHostRegister` 7 ms) and waiting for its copies | ~30 ms | none | **not tried yet** (the scheduler step: a staging buffer registered once) |
+| P14 | Inputs at each ubatch start: two 32 MiB host-to-device copies from pageable memory (one is the token embeddings, gathered on the host), each followed by a blocking wait while the GPU has nothing queued | ~50 ms | | **not tried yet** (the scheduler step: page-locked input buffers, copies queued without the wait) |
+
+Where the trace's GPU idle goes, by call site (the same 16k trace after step 4, CPU-side analysis of the CUDA runtime
+records): the blocking waits after the input uploads (P14), the checkpoint copies (P13) and the waits on the ring's
+copies (75 ms) make up most of the time inside CUDA calls; the time outside them is graph build, the scheduler and the
+host's own work.
 
 Decode (conv fixture; Basalt 294.7 tok/s at about 2.6 tokens a verify step):
 
@@ -937,6 +951,27 @@ Owed comparisons:
   and the same pair with the exact tail. Basalt has no exact tail: say what its attention readers need to honour
   `--kv-tail` (the second pass over the exact slots, the per-query window), and so whether q4_0 with the tail stays on
   the fork's FlashAttention kernel or gets the tail as a fork addition on Basalt's chain.
+  The table decides one more thing (owner): if a 4-bit body (q4_0, with or without the tail) is slower than the int8
+  cache at prefill or decode on the ported attention, a native integer 4-bit read is in scope: the 4-bit codes
+  unpacked to int8 in registers or shared memory, multiplied on the int8 tensor cores with integer sums, the scales
+  applied per group afterwards (as Basalt's int8 prompt path does), never staged as FP16 tiles. Whether that needs a
+  new cache type (a scale per 64, Basalt's int8 rule at 4 bits) or only a new reader over q4_0 blocks is decided from
+  the kernels and written here with the reason. The exact tail stays a separate small pass.
+- **Page-locked host mapping**: how many MiB `GGML_CUDA_REGISTER_HOST=1` locks on the pack (the loader's warning, the
+  harness's per-row figure; the Task Manager note is in the page-locking section above).
+
+### Round K: GPU runs deferred while the card is in use
+
+The owner is using the card. These runs wait and go as one batch when it is free (expected minutes, queue time
+excluded):
+
+| Run | Why | Minutes |
+|---|---|---:|
+| `test-backend-ops` on CUDA: the restored TQ3_1S / TQ4_1S cases (MUL_MAT incl. the F16 and Gemma-4-size grid, MUL_MAT_ID, GET_ROWS, the SET_ROWS round trip) and a regression subset (MUL_MAT, MUL_MAT_ID, GET_ROWS for every type) | the merge-loss fix branch: its dispatch has only compiled | 8 |
+| `GGML_CUDA_GRAPH_OPT=1` on the pack's prompt and decode graphs: does it fire, launches, wall, KLD at 4,096 tokens | scheduler step (b) | 15 |
+| The scheduler step's code (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD | scheduler step (d) | 25 |
+| One load with `GGML_CUDA_REGISTER_HOST=1`: the pinned MiB on the pack | the page-locking note | 3 |
+| The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
 
 ## Not yet ported
 
