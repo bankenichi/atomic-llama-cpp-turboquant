@@ -168,6 +168,15 @@ static bool basalt_range_private(const ggml_cgraph * cgraph, int i, int last) {
 }
 
 static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basalt_experts_match & m) {
+    // GGML_CUDA_BASALT_LOG: why a product of a prompt chunk (FP4_MIN_TOKENS tokens or more) keeps ggml-cuda's path, once
+    // per reason (the matcher sees every MUL_MAT_ID: lines for the up and down products' own patterns are expected)
+    const ggml_tensor * ids0 = cgraph->nodes[i]->src[2];
+    const bool diag = ids0 != nullptr && ids0->ne[1] >= k_basalt_fp4_min_tokens;
+#define BASALT_SKIP(why, ...) do {                                                         \
+        if (diag) { ggml_cuda_basalt_log_once("fp4prompt-skip " why, __VA_ARGS__); }  \
+        return false;                                                                     \
+    } while (0)
+
     // the next computing nodes after i, with only views between them: gate, up, GLU, down; or, for a merged gate_up
     // tensor (fork addition: the gate rows then the up rows of each expert, Basalt's blob order), gate-up, GLU, down
     int idx[4] = { i, -1, -1, -1 };
@@ -180,45 +189,48 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
         idx[n++] = j;
     }
     if (n < 3) {
-        return false;
+        BASALT_SKIP("pattern-end", "%s: %d computing nodes after it", cgraph->nodes[i]->name, n - 1);
     }
     const bool merged = cgraph->nodes[idx[1]]->op == GGML_OP_GLU;
     const int  nn     = merged ? 3 : 4;
     if (n < nn) {
-        return false;
+        BASALT_SKIP("pattern-end", "%s: %d computing nodes after it", cgraph->nodes[i]->name, n - 1);
     }
     const ggml_tensor * a    = cgraph->nodes[idx[0]];
     const ggml_tensor * b    = merged ? a : cgraph->nodes[idx[1]];
     const ggml_tensor * glu  = cgraph->nodes[idx[nn - 2]];
     ggml_tensor       * down = cgraph->nodes[idx[nn - 1]];
     if (a->op != GGML_OP_MUL_MAT_ID || b->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT_ID) {
-        return false;
+        BASALT_SKIP("pattern-ops", "%s: then %s (%s), %s (%s), %s (%s)", a->name,
+            cgraph->nodes[idx[1]]->name, ggml_op_name(cgraph->nodes[idx[1]]->op),
+            cgraph->nodes[idx[2]]->name, ggml_op_name(cgraph->nodes[idx[2]]->op),
+            n > 3 ? cgraph->nodes[idx[3]]->name : "-", n > 3 ? ggml_op_name(cgraph->nodes[idx[3]]->op) : "-");
     }
     // GLU in its split form, not swapped: h = act(gate) * up
     const ggml_glu_op gop = ggml_get_glu_op(glu);
     if ((gop != GGML_GLU_OP_SWIGLU && gop != GGML_GLU_OP_GEGLU) || glu->src[1] == nullptr || ggml_get_op_params_i32(glu, 1) != 0) {
-        return false;
+        BASALT_SKIP("glu", "%s: op %d, split %d", glu->name, (int) gop, glu->src[1] != nullptr);
     }
     const ggml_tensor * gate = nullptr;
     const ggml_tensor * up   = nullptr;
     if (merged) {
         if (!basalt_merged_halves(a, glu)) {
-            return false;
+            BASALT_SKIP("glu", "%s: not the two halves of %s", glu->name, a->name);
         }
         gate = up = a;
     } else {
         gate = glu->src[0] == a ? a : glu->src[0] == b ? b : nullptr;
         up   = glu->src[1] == a ? a : glu->src[1] == b ? b : nullptr;
         if (gate == nullptr || up == nullptr || gate == up) {
-            return false;
+            BASALT_SKIP("glu", "%s: its inputs are not %s and %s", glu->name, a->name, b->name);
         }
     }
     if (down->src[1] != glu) {
-        return false;
+        BASALT_SKIP("pattern-down", "%s: reads %s, not %s", down->name, down->src[1]->name, glu->name);
     }
     const ggml_tensor * ids = gate->src[2];
     if (up->src[2] != ids || down->src[2] != ids || gate->src[1] != up->src[1]) {
-        return false;
+        BASALT_SKIP("ids", "%s: the products' ids or inputs differ", gate->name);
     }
 
     const ggml_tensor * G = gate->src[0];
@@ -226,27 +238,33 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
     const ggml_tensor * D = down->src[0];
     const ggml_tensor * x = gate->src[1];
     if (!basalt_expert_type(G->type) || !basalt_expert_type(U->type) || !basalt_expert_type(D->type)) {
-        return false;
+        BASALT_SKIP("types", "%s: %s, %s, %s", gate->name, ggml_type_name(G->type), ggml_type_name(U->type),
+            ggml_type_name(D->type));
     }
     // a merged NVFP4 gate_up has one weight scale an expert for both halves; Basalt's tail has one each
     if (merged && G->type == GGML_TYPE_NVFP4) {
-        return false;
+        BASALT_SKIP("types", "%s: a merged NVFP4 gate_up", gate->name);
     }
     const int64_t n_embd = G->ne[0], n_ff = merged ? G->ne[1]/2 : G->ne[1], n_e = G->ne[2];
     const int64_t n_used = ids->ne[0], T = ids->ne[1];
     if ((merged ? G->ne[1] != 2*n_ff : !ggml_are_same_shape(G, U)) || D->ne[0] != n_ff || D->ne[1] != n_embd ||
             D->ne[2] != n_e || G->ne[3] != 1 || U->ne[3] != 1 || D->ne[3] != 1) {
-        return false;
+        BASALT_SKIP("shapes", "%s: gate %lld x %lld x %lld, down %lld x %lld x %lld", gate->name, (long long) G->ne[0],
+            (long long) G->ne[1], (long long) G->ne[2], (long long) D->ne[0], (long long) D->ne[1], (long long) D->ne[2]);
     }
     // x: one F32 row of n_embd per token, read by every slot (broadcast); ids: I32 [n_used, T]; the output F32 rows
     if (x->type != GGML_TYPE_F32 || x->ne[0] != n_embd || x->ne[1] != 1 || x->ne[2] != T || x->ne[3] != 1 ||
             x->nb[0] != sizeof(float) || x->nb[2] != n_embd*sizeof(float)) {
-        return false;
+        BASALT_SKIP("x", "%s: %s %lld x %lld x %lld x %lld, nb %zu %zu %zu", gate->name, ggml_type_name(x->type),
+            (long long) x->ne[0], (long long) x->ne[1], (long long) x->ne[2], (long long) x->ne[3], x->nb[0], x->nb[1],
+            x->nb[2]);
     }
     if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->ne[2] != 1 || ids->ne[3] != 1 ||
             down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) || down->ne[0] != n_embd ||
             down->ne[1] != n_used || down->ne[2] != T || glu->ne[0] != n_ff) {
-        return false;
+        BASALT_SKIP("ids/down", "%s: ids %s nb0 %zu, down %s contiguous %d %lld x %lld x %lld", gate->name,
+            ggml_type_name(ids->type), ids->nb[0], ggml_type_name(down->type), (int) ggml_is_contiguous(down),
+            (long long) down->ne[0], (long long) down->ne[1], (long long) down->ne[2]);
     }
     // a decode window on the grouped kernel, or a prompt chunk of NVFP4 SwiGLU experts on the FP4 prompt kernels
     const bool prompt = T >= k_basalt_fp4_min_tokens;
@@ -254,14 +272,28 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
         return false;
     }
     if (!basalt_scale_ok(gate) || !basalt_scale_ok(up) || !basalt_scale_ok(down)) {
-        return false;
+        const ggml_tensor * sg = ggml_get_src_scale(gate, 0), * su = ggml_get_src_scale(up, 0), * sd = ggml_get_src_scale(down, 0);
+        BASALT_SKIP("scale", "%s: weight scales of %lld, %lld, %lld elements (-1: none), activation scales %d %d %d",
+            gate->name, sg ? (long long) ggml_nelements(sg) : -1LL, su ? (long long) ggml_nelements(su) : -1LL,
+            sd ? (long long) ggml_nelements(sd) : -1LL, ggml_get_src_scale(gate, 1) != nullptr,
+            ggml_get_src_scale(up, 1) != nullptr, ggml_get_src_scale(down, 1) != nullptr);
     }
     if (prompt) {
-        if (!ggml_cuda_basalt_on(cc, "fp4prompt") || G->type != GGML_TYPE_NVFP4 || U->type != GGML_TYPE_NVFP4 ||
-                D->type != GGML_TYPE_NVFP4 || gop != GGML_GLU_OP_SWIGLU || n_e > k_basalt_sort_max_experts ||
-                !basalt_prompt_widths(n_embd, n_ff) ||
-                !basalt_prompt_a4(gate, cc) || !basalt_prompt_a4(up, cc) || !basalt_prompt_a4(down, cc)) {
-            return false;
+        if (!ggml_cuda_basalt_on(cc, "fp4prompt")) {
+            BASALT_SKIP("off", "%s: GGML_CUDA_BASALT_OFF", gate->name);
+        }
+        if (G->type != GGML_TYPE_NVFP4 || U->type != GGML_TYPE_NVFP4 || D->type != GGML_TYPE_NVFP4 ||
+                gop != GGML_GLU_OP_SWIGLU || n_e > k_basalt_sort_max_experts) {
+            BASALT_SKIP("prompt-types", "%s: %s, %s, %s, glu %d, %lld experts", gate->name, ggml_type_name(G->type),
+                ggml_type_name(U->type), ggml_type_name(D->type), (int) gop, (long long) n_e);
+        }
+        if (!basalt_prompt_widths(n_embd, n_ff)) {
+            BASALT_SKIP("widths", "%s: %lld x %lld", gate->name, (long long) n_embd, (long long) n_ff);
+        }
+        if (!basalt_prompt_a4(gate, cc) || !basalt_prompt_a4(up, cc) || !basalt_prompt_a4(down, cc)) {
+            BASALT_SKIP("a8", "%s: activation precision asked %d %d %d (GGML_CUDA_BASALT_ON=a4prompt takes FP4 over 8 bits)",
+                gate->name, (int) ggml_prec_get_src(gate, 1), (int) ggml_prec_get_src(up, 1),
+                (int) ggml_prec_get_src(down, 1));
         }
     } else if (!ggml_cuda_basalt_on(cc, "experts") || !basalt_prec_q8(gate) || !basalt_prec_q8(up) || !basalt_prec_q8(down)) {
         return false;
@@ -271,7 +303,7 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
         return false;
     }
     if (!bk::native_expert_supported((int) G->type, (int) D->type, n_embd, n_ff, U->type == G->type ? -1 : (int) U->type)) {
-        return false;
+        BASALT_SKIP("native", "%s: native_expert_supported", gate->name);
     }
 
     // Basalt's native expert blob: gate rows, up rows, down rows at fixed offsets, every expert nb[2] apart
@@ -290,28 +322,33 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
     if (G->nb[1] != L.gu_row || U->nb[1] != L.up_row || D->nb[1] != L.d_row ||
             G->nb[2] != U->nb[2] || G->nb[2] != D->nb[2] || G->nb[2] < L.bytes ||
             up_off != (ptrdiff_t) L.up_off || (const char *) D->data - g0 != (ptrdiff_t) L.down_off) {
-        return false;
+        BASALT_SKIP("layout", "%s (%s of %s): rows %zu/%zu %zu/%zu %zu/%zu, experts %zu %zu %zu (blob %zu), up at %lld/%zu, "
+            "down at %lld/%zu", gate->name, ggml_op_name(G->op), G->view_src ? G->view_src->name : G->name,
+            G->nb[1], (size_t) L.gu_row, U->nb[1], (size_t) L.up_row, D->nb[1], (size_t) L.d_row, G->nb[2], U->nb[2],
+            D->nb[2], (size_t) L.bytes, (long long) up_off, (size_t) L.up_off, (long long) ((const char *) D->data - g0),
+            (size_t) L.down_off);
     }
     if (((uintptr_t) g0 & 15) != 0 || (G->nb[2] & 15) != 0) {
-        return false;
+        BASALT_SKIP("align", "%s: blob at %llu, %zu apart", gate->name, (unsigned long long) (uintptr_t) g0, G->nb[2]);
     }
     // the prompt kernels' tensor maps start each matrix on 16 bytes (tma::launch exits otherwise)
     if (prompt && (L.down_off % 16 != 0 || L.up_off % 16 != 0)) {
-        return false;
+        BASALT_SKIP("align", "%s: up at %zu, down at %zu", gate->name, (size_t) L.up_off, (size_t) L.down_off);
     }
 
     // nothing outside the pattern reads the gate, up or GLU results
     if (merged) {
         if (!basalt_range_private(cgraph, idx[0], idx[2])) {
-            return false;
+            BASALT_SKIP("private", "%s: a result read outside the pattern", gate->name);
         }
     } else {
         const ggml_op ops[] = { a->op, b->op, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
         const int outputs[] = { idx[3] };
         if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 4, ops, outputs, 1)) {
-            return false;
+            BASALT_SKIP("private", "%s: a result read outside the pattern", gate->name);
         }
     }
+#undef BASALT_SKIP
     m.gate   = gate;
     m.up     = up;
     m.glu    = glu;
