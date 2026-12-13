@@ -13,6 +13,11 @@ void ggml_cuda_basalt_dense(ggml_backend_cuda_context &, ggml_tensor *) { GGML_A
 
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 
+#if defined(GGML_CUDA_BASALT)
+#include "basalt-wgemm.cuh"
+#include "basalt/kernels/native_mmvq.hpp"
+#endif
+
 #include <algorithm>
 
 // dense_sk takes K = 2048 or 4096 and n_out a multiple of 8 (a warp a row, eight rows a block). src1 is read through
@@ -51,11 +56,29 @@ void ggml_cuda_basalt_dense(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     quantize_row_q8_1_cuda(b->data, b->type, nullptr, xq.get(), GGML_CUDA_Q8_1_AOS, K,
         b->nb[1]/sizeof(float), b->nb[2]/sizeof(float), b->nb[3]/sizeof(float), K, b->ne[1], b->ne[2], b->ne[3], stream);
 
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+
+#if defined(GGML_CUDA_BASALT)
+    // Up to 8 columns (where dense_sk takes its dp4a tiles) on Basalt's shared int8-row MMVQ, native_i8row_mmvq
+    // (basalt/src/kernels/cuda/native_mmvq.cu, target kernels). It reads the row scales right after the codes, as a
+    // pack stores them: the loader creates a weight's scale tensor right after the weight, so their device copies
+    // are adjacent too. Checked here; dense_sk otherwise. Wider windows keep dense_sk's tensor-core form (prefill).
+    if (ncols <= 8 && K % 256 == 0 && ((uintptr_t) a->data & 3) == 0 && ggml_cuda_basalt_on(cc, "i8row")) {
+        if ((const char *) s->data == (const char *) a->data + n_out*K) {
+            ggml_cuda_basalt_log_once("i8row", "native_i8row_mmvq runs %s, K %lld into %lld rows, %lld columns", a->name,
+                (long long) K, (long long) n_out, (long long) ncols);
+            basalt::kernels::native_i8row_mmvq(a->data, xq.get(), (float *) dst->data, (int) K, (int) n_out, (int) ncols,
+                stream);
+            return;
+        }
+        ggml_cuda_basalt_log_once("i8row-apart", "%s: the row scale is not right after the codes, dense_sk", a->name);
+    }
+#endif
+
     GGML_ASSERT(basalt::kernels::dense_sk_supported((int) K, (int) std::min<int64_t>(ncols, 8), (int) n_out, 0, a->data, nullptr,
         xq.get()) && "int8 rows: weights or q8_1 rows not aligned for dense_sk");
 
     // below sm_80 the tensor-core form does not exist: windows of eight columns at most per call
-    const int     cc   = ggml_cuda_info().devices[ctx.device].cc;
     const int64_t step = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE ? ncols : 8;
     for (int64_t c = 0; c < ncols; c += step) {
         const int64_t n = std::min(step, ncols - c);

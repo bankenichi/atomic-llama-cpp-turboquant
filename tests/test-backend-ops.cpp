@@ -8897,6 +8897,69 @@ struct test_moe_blob : public test_case {
     }
 };
 
+// Row-scaled int8 rows (I8) whose FP32 row scales follow the codes in one allocation, as a .basalt pack and the model
+// loader place them: CUDA runs up to 8 columns on Basalt's shared native_i8row_mmvq (it reads the scales after the
+// codes), wider windows on dense_sk; the CPU its I8 dot. GGML_CUDA_BASALT_LOG=1 prints a line when the shared kernel
+// runs. Written by an AI agent (Claude Opus 5.5).
+struct test_mul_mat_i8_rows : public test_case {
+    const int64_t k;
+    const int64_t m;
+    const int64_t n;
+
+    std::string vars() override { return VARS_TO_STR3(k, m, n); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_I8_ROWS"; }
+    bool use_weight_context() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_i8_rows(int64_t k, int64_t m, int64_t n) : k(k), m(m), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_w) override {
+        // codes [m][k], then m FP32 scales
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx_w, GGML_TYPE_I8, m*k + m*(int64_t) sizeof(float));
+        ggml_set_name(rows, "rows");
+        ggml_tensor * a = ggml_view_2d(ctx_w, rows, k, m, k, 0);
+        ggml_set_name(a, "a");
+        ggml_tensor * s = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, m);
+        s->view_src  = rows;
+        s->view_offs = (size_t) (m*k);
+        ggml_set_name(s, "s");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_mul_mat_ext(ctx, a, b, s, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue; // written with the rows
+            }
+            if (strcmp(t->name, "rows") == 0) {
+                std::vector<uint8_t> data(ggml_nbytes(t));
+                std::uniform_int_distribution<int> code(-127, 127);
+                std::uniform_real_distribution<float> scale(0.5f/127, 1.5f/127);
+                for (int64_t i = 0; i < m*k; ++i) {
+                    data[i] = (uint8_t) (int8_t) code(rng);
+                }
+                for (int64_t r = 0; r < m; ++r) {
+                    const float v = scale(rng);
+                    memcpy(data.data() + m*k + r*sizeof(float), &v, sizeof(float));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -16213,6 +16276,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_I8, GGML_TYPE_F32, 128, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, 2));
         }
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_I8, GGML_TYPE_F32, 136, 33, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, 2));
+    }
+    // int8 rows with their scales right after the codes (the pack's layout): up to 8 columns on Basalt's shared
+    // native_i8row_mmvq where its targets are built, 9 on dense_sk
+    for (int64_t k : {2048, 4096}) {
+        for (int64_t m : {512, 136}) {
+            for (int64_t n : {1, 3, 8, 9}) {
+                test_cases.emplace_back(new test_mul_mat_i8_rows(k, m, n));
+            }
+        }
     }
     // FP8 E4M3 weights at decode widths with a scale per tensor or per row: CUDA runs Basalt's window_gemm where its
     // targets are built (up to 16 columns, K a multiple of 128, at least one 16-row tile per SM), the scale folded in;
