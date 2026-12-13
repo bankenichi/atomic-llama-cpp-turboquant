@@ -52,6 +52,26 @@ static float array_rmse(const float * a1, const float * a2, size_t n) {
     return std::sqrt(sum) / n;
 }
 
+// Bound on the total quantization error of a type
+static float max_total_error(ggml_type type) {
+    return
+        type == GGML_TYPE_Q1_0    ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
+        type == GGML_TYPE_PQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
+        type == GGML_TYPE_TQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+        type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+        type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+        type == GGML_TYPE_PQ2_0 ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+        type == GGML_TYPE_PTQ1_0 ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+        type == GGML_TYPE_PQ2_0M  ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+        type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+        type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+        type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+        type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+        type == GGML_TYPE_IQ3_XXS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS :
+        type == GGML_TYPE_TQ3_1S  ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+        type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 : MAX_QUANTIZATION_TOTAL_ERROR;
+}
+
 // Total quantization error on test data
 static float total_quantization_error(const ggml_type_traits * qfns, const ggml_type_traits_cpu * qfns_cpu, size_t test_size, const float * test_data) {
     std::vector<uint8_t> tmp_q(2*test_size);
@@ -353,26 +373,28 @@ static int test_vec_dot_q(bool verbose) {
 
         if (qfns_cpu->from_float && qfns->to_float) {
             const float total_error = total_quantization_error(qfns, qfns_cpu, test_size, test_data.data());
-            const float max_quantization_error =
-                type == GGML_TYPE_Q1_0    ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
-                type == GGML_TYPE_PQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
-                type == GGML_TYPE_TQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
-                type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
-                type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
-                type == GGML_TYPE_PQ2_0 ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
-                type == GGML_TYPE_PTQ1_0 ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
-                type == GGML_TYPE_PQ2_0M  ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
-                type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
-                type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
-                type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
-                type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
-                type == GGML_TYPE_IQ3_XXS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS :
-                type == GGML_TYPE_TQ3_1S  ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
-                type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 : MAX_QUANTIZATION_TOTAL_ERROR;
+            const float max_quantization_error = max_total_error(type);
             bool failed = !(total_error < max_quantization_error);
             num_failed += failed;
             if (failed || verbose) {
                 printf("%5s absolute quantization error:    %s (%f)\n", ggml_type_name(type), RESULT_STR[failed], total_error);
+            }
+
+            // the quantizer's entry point (llama-quantize, the converters) must know every storage type: a type it
+            // does not handle aborts there, and nothing else exercises it (an upstream merge dropped TQ3_1S/TQ4_1S
+            // from it unnoticed). Q8_K is an activation-only type.
+            if (type != GGML_TYPE_Q8_K && !ggml_quantize_requires_imatrix(type)) {
+                std::vector<uint8_t> chunk_q(ggml_row_size(type, test_size));
+                std::vector<float> chunk_out(test_size);
+                const size_t chunk_size = ggml_quantize_chunk(type, test_data.data(), chunk_q.data(), 0, 1, test_size, nullptr);
+                qfns->to_float(chunk_q.data(), chunk_out.data(), test_size);
+                const float chunk_error = array_rmse(test_data.data(), chunk_out.data(), test_size);
+                failed = chunk_size != chunk_q.size() || !(chunk_error < max_quantization_error);
+                num_failed += failed;
+                if (failed || verbose) {
+                    printf("%5s ggml_quantize_chunk error:      %s (%f, %zu bytes)\n", ggml_type_name(type), RESULT_STR[failed],
+                           chunk_error, chunk_size);
+                }
             }
 
             const float reference_error = reference_quantization_error(qfns, qfns_cpu, test_size, test_data.data());

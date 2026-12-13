@@ -39,6 +39,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/mmvq-tq.cuh"
 #include "ggml-cuda/moe-reduce.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/l2-hint.cuh"
@@ -2427,6 +2428,22 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
+    // TQ3_1S / TQ4_1S weights (mmvq-tq.cu): up to MMVQ_MAX_BATCH_SIZE columns the fused kernel with the activations
+    // rotated in the warp, above that TQ4_1S dequantized to F16 into a scratch for a cuBLAS GEMM; the kernels take
+    // one contiguous 2D weight and contiguous F32 columns, everything else goes to the cuBLAS path below
+    if (ggml_cuda_is_tq_weight(src0->type)) {
+        const bool plain = src1->type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
+        if (plain && ne11 <= MMVQ_MAX_BATCH_SIZE) {
+            ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);
+        } else if (plain && src0->type == GGML_TYPE_TQ4_1S) {
+            ggml_cuda_mul_mat_tq4_1s_cublas(ctx, src0, src1, dst);
+        } else {
+            ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        }
+        return false;
+    }
+
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
@@ -2502,7 +2519,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
-    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+    // TQ3_1S / TQ4_1S: the per-expert path below (each expert's product through ggml_cuda_mul_mat)
+    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32 ||
+            ggml_cuda_is_tq_weight(src0->type)) {
         return true;
     }
 
@@ -2556,7 +2575,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
+    // TQ3_1S / TQ4_1S have no grouped kernel: each expert's product goes through ggml_cuda_mul_mat (the path below)
+    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32 &&
+            !ggml_cuda_is_tq_weight(src0->type)) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
@@ -4844,6 +4865,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_BF16:
                         return true;
+                    case GGML_TYPE_TQ3_1S: // the fork's WHT-rotated weights (mmvq-tq.cu, else dequantized for cuBLAS)
+                    case GGML_TYPE_TQ4_1S:
+                        return b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16;
                     default:
                         return false;
                 }
@@ -4884,6 +4908,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ1_S:
                     case GGML_TYPE_IQ1_M:
                     case GGML_TYPE_IQ4_XS:
+                    case GGML_TYPE_TQ3_1S:
+                    case GGML_TYPE_TQ4_1S:
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:

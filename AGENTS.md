@@ -56,8 +56,13 @@ while keeping the repository mergeable with future upstream releases.
     `GGML_SCHED_PREFETCH_EXPERTS`; it requires op offload/`--n-cpu-moe`.
 11. **mmap host registration** remains opt-in through
     `GGML_CUDA_REGISTER_HOST`; keep the Windows page-alignment path.
-12. **Windows build fixes**: MSVC uses `ASM_MASM`; the vendored HTTP library keeps
-    its OpenSSL const-correctness compatibility.
+12. **Windows build fixes**: the vendored HTTP library keeps its OpenSSL
+    const-correctness compatibility. The former MSVC `ASM_MASM` guard in
+    `ggml/CMakeLists.txt` is not carried (upstream's `project(... ASM)` configures
+    with a CMP0194 warning); see the convergence ledger before re-adding it.
+13. **TQ3_1S / TQ4_1S weights** run on CUDA through `mmvq-tq.cu` (dispatch in
+    `ggml_cuda_mul_mat`, `supports_op` cases); `test-backend-ops` has TQ cases so a
+    lost dispatch shows as a failure, not as "not supported".
 
 The authoritative convergence writeup is
 [`docs/development/upstream-prism-convergence.md`](docs/development/upstream-prism-convergence.md).

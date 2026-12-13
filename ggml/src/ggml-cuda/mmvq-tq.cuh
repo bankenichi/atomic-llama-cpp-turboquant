@@ -2,6 +2,11 @@
 
 #include "common.cuh"
 
+// TQ3_1S / TQ4_1S weights take the kernels below; mmvq and mmq have none for them
+static inline bool ggml_cuda_is_tq_weight(ggml_type type) {
+    return type == GGML_TYPE_TQ3_1S || type == GGML_TYPE_TQ4_1S;
+}
+
 // Fused TQ weight mul_mat: handles ne[1]=1 (decode) and ne[1]>1 (prefill/speculative)
 void ggml_cuda_mul_mat_tq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 

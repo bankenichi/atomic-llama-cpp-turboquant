@@ -7691,6 +7691,12 @@ class GGMLQuantizationType(IntEnum):
     PTQ1_0  = 143
     S1_32   = 245  # fork-private: binary-factor signs, 32 per uint32, bit 1 = +1, no scale
     PQ1_0   = 144
+    # fork-private TurboQuant types (ggml.h): the KV cache types and the WHT-rotated weights
+    TURBO2_0 = 240
+    TURBO3_0 = 241
+    TURBO4_0 = 242
+    TQ3_1S   = 243
+    TQ4_1S   = 244
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7757,6 +7763,9 @@ class LlamaFileType(IntEnum):
     # fork-private: binary-factor experts (S1_32 signs, F16 scales); other tensors keep their own types
     MOSTLY_S1_32_EXPS    = 245
     MOSTLY_PQ1_0         = 144  # except 1d tensors
+    # fork-private: WHT-rotated weights (TQ3_1S / TQ4_1S)
+    MOSTLY_TQ3_1S        = 240  # except 1d tensors
+    MOSTLY_TQ4_1S        = 241  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -7956,6 +7965,11 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
     GGMLQuantizationType.S1_32:   (32, 4),
     GGMLQuantizationType.PQ1_0:   (64, 2 + 8),
+    GGMLQuantizationType.TURBO2_0: (128, 2 + 32),
+    GGMLQuantizationType.TURBO3_0: (128, 2 + 32 + 16),
+    GGMLQuantizationType.TURBO4_0: (128, 68),
+    GGMLQuantizationType.TQ3_1S:   (32, 2 + 2 + 12),
+    GGMLQuantizationType.TQ4_1S:   (32, 2 + 2 + 16),
 }
 
 
