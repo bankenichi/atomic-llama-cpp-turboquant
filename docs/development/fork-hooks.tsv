@@ -78,7 +78,7 @@ tq-weights	ggml/src/ggml-cpu/ggml-cpu.c	type_traits_cpu	\[GGML_TYPE_TQ4_1S\]	1	r
 tq-weights	ggml/src/ggml-cpu/ggml-cpu.c	(file)	\bggml_vec_dot_tq3_1s_q8_0\b	2	required	
 tq-weights	ggml/src/ggml-cpu/ggml-cpu.c	(file)	\bggml_vec_dot_tq4_1s_q8_0\b	2	required	
 tq-weights	ggml/src/ggml-quants.c	(file)	case GGML_TYPE_TQ[34]_1S:	2	required	
-tq-weights	ggml/src/ggml-cuda/convert.cu	(file)	\bk_dequantize_tq4_1s_warp\b	2	required	dequantization only; the mat-mul dispatch is a known loss below
+tq-weights	ggml/src/ggml-cuda/convert.cu	(file)	\bk_dequantize_tq4_1s_warp\b	2	required	dequantization to F16 / F32; the BF16 converters have their own rows
 tq-weights	ggml/src/gguf.cpp	gguf_normalize_legacy_private_type	GGML_TYPE_TQ3_1S	1	required	
 tq-weights	ggml/src/gguf.cpp	gguf_normalize_legacy_private_type	GGML_TYPE_TQ4_1S	1	required	
 tq-weights	src/llama-model-loader.cpp	(file)	GGML_TYPE_TQ[34]_1S	2	required	
@@ -86,18 +86,37 @@ tq-weights	src/llama-quant.cpp	llama_ftype_get_default_type	GGML_TYPE_TQ[34]_1S	
 tq-weights	tools/quantize/quantize.cpp	(file)	\bTQ3_1S\b	1	required	
 tq-weights	tools/quantize/quantize.cpp	(file)	\bTQ4_1S\b	1	required	
 tq-weights	ggml/src/ggml-common.h	(file)	\bblock_tq3_1s\b	1	required	
-tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_MUL_MAT	case GGML_TYPE_TQ3_1S:	1	known-loss	CUDA supports_op (MUL_MAT, MUL_MAT_ID) has no TQ3_1S label: the op runs on the CPU. Lost at dce2c2b08
-tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_MUL_MAT	case GGML_TYPE_TQ4_1S:	1	known-loss	CUDA supports_op (MUL_MAT, MUL_MAT_ID) has no TQ4_1S label: the op runs on the CPU. Lost at dce2c2b08
-tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	case GGML_TYPE_TQ[34]_1S:	2	known-loss	CUDA supports_op GET_ROWS has no TQ label. Lost at dce2c2b08
-tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat	\bggml_cuda_mul_mat_tq\b	1	known-loss	no call of the TQ mat-vec kernel from ggml_cuda_mul_mat. Lost at dce2c2b08
-tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	mmvq-tq\.cuh	1	known-loss	the include of mmvq-tq.cuh is gone, so mmvq-tq.cu and mmvq-tq.cuh are dead code. Lost at dce2c2b08
-tq-weights	tests/test-backend-ops.cpp	(file)	GGML_TYPE_TQ[34]_1S	1	known-loss	no backend-op test case for TQ weights (test_set_rows_tq4_1s was dropped at dce2c2b08)
+tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_MUL_MAT	case GGML_TYPE_TQ3_1S:	1	required	CUDA supports_op (MUL_MAT, MUL_MAT_ID) takes TQ3_1S. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_MUL_MAT	case GGML_TYPE_TQ4_1S:	1	required	CUDA supports_op (MUL_MAT, MUL_MAT_ID) takes TQ4_1S. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	case GGML_TYPE_TQ[34]_1S:	2	required	CUDA supports_op GET_ROWS takes both TQ types. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat	\bggml_cuda_mul_mat_tq\b	1	required	ggml_cuda_mul_mat calls the TQ mat-vec kernel (up to 8 columns). Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	mmvq-tq\.cuh	1	required	the include of mmvq-tq.cuh (else mmvq-tq.cu is dead code). Lost at dce2c2b08, restored 2026-12-13
+tq-weights	tests/test-backend-ops.cpp	(file)	GGML_TYPE_TQ[34]_1S	1	required	backend-op cases for TQ weights. Lost at dce2c2b08, restored 2026-12-13
 tq-weights	ggml/src/ggml-metal/ggml-metal-device.m	(file)	GGML_TYPE_TQ[34]_1S	1	known-loss	Metal has no TQ weight path (N_R0_TQ*, kernel_tq3_rotate_act and the rest were lost at dce2c2b08)
 tq-weights	ggml/src/ggml-vulkan/ggml-vulkan.cpp	(file)	GGML_TYPE_TQ[34]_1S	1	known-loss	Vulkan has no TQ4_1S pipeline although the shader files remain. Lost at dce2c2b08
-tq-weights	gguf-py/gguf/constants.py	(file)	\bTQ3_1S\b	1	known-loss	the Python gguf tooling cannot name TQ3_1S / TQ4_1S. Lost at dce2c2b08
+tq-weights	gguf-py/gguf/constants.py	(file)	\bTQ3_1S\b	1	required	the Python gguf tooling names TQ3_1S / TQ4_1S. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml.c	ggml_quantize_chunk	case GGML_TYPE_TQ[34]_1S:	2	required	quantizing to TQ aborted without these cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_add	case GGML_TYPE_TQ[34]_1S:	2	required	CPU element-wise op aborts on a TQ source without these cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_add1	case GGML_TYPE_TQ[34]_1S:	2	required	CPU element-wise op aborts on a TQ source without these cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_acc	case GGML_TYPE_TQ[34]_1S:	2	required	CPU element-wise op aborts on a TQ source without these cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_out_prod	case GGML_TYPE_TQ[34]_1S:	2	required	CPU element-wise op aborts on a TQ source without these cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_set	case GGML_TYPE_TQ[34]_1S:	2	required	CPU element-wise op aborts on a TQ source without these cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_get_rows	case GGML_TYPE_TQ[34]_1S:	2	required	CPU element-wise op aborts on a TQ source without these cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_clamp	case GGML_TYPE_TQ[34]_1S:	2	required	CPU element-wise op aborts on a TQ source without these cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/convert.cu	ggml_get_to_bf16_cuda	case GGML_TYPE_TQ[34]_1S:	2	required	BF16 dequantize for the cuBLAS path of TQ weights (fork addition with the restore, 2026-12-13)
+tq-weights	ggml/src/ggml-cuda/convert.cu	ggml_get_to_bf16_nc_cuda	case GGML_TYPE_TQ[34]_1S:	2	required	BF16 dequantize, non-contiguous (fork addition with the restore, 2026-12-13)
+tq-weights	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	case GGML_TYPE_TQ[34]_1S:	2	required	CUDA GET_ROWS of a TQ table (token embedding). Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/mmvq.cu	ggml_cuda_should_use_mmvq	GGML_TYPE_TQ[34]_1S	2	required	mmvq has no TQ kernel: refusing it keeps TQ on mmvq-tq.cu. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat	\bggml_cuda_mul_mat_tq4_1s_cublas\b	1	required	TQ4_1S above 8 columns: dequantize to F16 for a cuBLAS GEMM. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat_id_needs_sync	\bggml_cuda_is_tq_weight\b	1	required	TQ MUL_MAT_ID runs expert by expert, so it needs the sync (keeps CUDA graphs off). Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat_id	\bggml_cuda_is_tq_weight\b	1	required	TQ is kept off the grouped MUL_MAT_ID kernels, which have no TQ case. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	tests/test-backend-ops.cpp	(file)	\btest_set_rows_tq4_1s\b	2	required	the TQ4_1S SET_ROWS test: struct and cases. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	tests/test-backend-ops.cpp	make_test_cases_eval	GGML_TYPE_TQ[34]_1S	4	required	the TQ MUL_MAT, MUL_MAT_ID, GET_ROWS cases and the Gemma-4 TQ4_1S grid (added with the restore, 2026-12-13)
+tq-weights	tests/test-quantize-fns.cpp	test_vec_dot_q	\bggml_quantize_chunk\b	1	required	every quantizable type through ggml_quantize_chunk (added with the restore, 2026-12-13)
+tq-weights	gguf-py/gguf/constants.py	(file)	\bMOSTLY_TQ[34]_1S\b	2	required	the file-type names of the TQ types. Lost at dce2c2b08, restored 2026-12-13
 turbo-kv-types	ggml/src/ggml-metal/ggml-metal-device.m	(file)	GGML_TYPE_TURBO[234]_0	1	known-loss	Metal has no TurboQuant KV type: only GGML_OP_TURBO_WHT survives there. Lost at dce2c2b08
 turbo-kv-types	ggml/src/ggml-vulkan/ggml-vulkan.cpp	(file)	GGML_TYPE_TURBO[234]_0	1	known-loss	Vulkan has no TurboQuant KV pipelines (dequant_turbo3_0.comp is not wired). Lost at dce2c2b08
-turbo-kv-types	gguf-py/gguf/constants.py	(file)	\bTURBO[234]_0\b	1	known-loss	the Python gguf tooling has no TURBO type constants
+turbo-kv-types	gguf-py/gguf/constants.py	(file)	\bTURBO[234]_0\b	1	required	the Python gguf tooling names the TURBO types. Lost at dce2c2b08, restored 2026-12-13
 pq2-0	gguf-py/gguf/constants.py	(file)	\bPQ2_0\s*=\s*142\b	1	required	
 ptq1-0-pq1-0	gguf-py/gguf/constants.py	(file)	\bPTQ1_0\s*=\s*143\b	1	required	
 s1-32	gguf-py/gguf/constants.py	(file)	\bS1_32\s*=\s*245\b	1	required	
@@ -412,5 +431,3 @@ sycl-fork	ggml/src/ggml-sycl/ggml-sycl.cpp	(file)	\bggml_sycl_pq2_xmx_use\b	1	re
 basalt-loader	src/llama-model-loader.cpp	(file)	\bllama_basalt_view\b	1	required	
 basalt-loader	src/llama-model-loader.h	(file)	BASALT_IDX_PACK	1	required	
 basalt-loader	src/llama-moe-cache.cpp	(file)	basalt::	1	required	
-windows-build	ggml/CMakeLists.txt	(file)	ASM_MASM	1	known-loss	MSVC project() guard (ASM_MASM) and the CMP0194 policy block are gone; AGENTS.md item 12 still says they are kept. Lost at dce2c2b08
-windows-build	ggml/CMakeLists.txt	(file)	CMP0194	1	known-loss	see the ASM_MASM row

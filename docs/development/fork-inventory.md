@@ -72,12 +72,28 @@ facility is simply not there. "Since" is the merge commit that dropped it.
 
 | What is lost | Since | What it means for a user |
 |---|---|---|
-| CUDA dispatch of TQ3_1S / TQ4_1S weights: the `case` labels in `ggml_backend_cuda_device_supports_op` for MUL_MAT, MUL_MAT_ID and GET_ROWS, the call of the TQ mat-vec kernel, the load-time conversion to q8_0. The include of `mmvq-tq.cuh` is gone as well, so `mmvq-tq.cu` and `mmvq-tq.cuh` are dead code. HIP shares the file and is affected the same way *(inferred)*. | `dce2c2b08` | A model quantized to TQ3_1S or TQ4_1S runs its weight matrix products on the CPU even with a GPU present: correct results, much lower speed. Dequantization kernels in `convert.cu` still exist. |
 | TQ3_1S / TQ4_1S weights on Metal (`N_R0_TQ*`, the rotation and matrix-multiply kernels) and on Vulkan (pipelines for dequantization, mat-vec, copy, set-rows; the shader files `dequant_tq4_1s.comp`, `mul_mat_vec_tq4_1s.comp` remain, unwired) | `dce2c2b08` | CPU only on those backends. |
 | TurboQuant KV types (TURBO2_0, TURBO3_0, TURBO4_0) on Metal (set-rows, flash attention dequantization, TurboFlash) and on Vulkan (pipelines; `dequant_turbo3_0.comp` remains, unwired). Only `GGML_OP_TURBO_WHT` survives on both. | `dce2c2b08` | A turbo KV cache needs CUDA or the CPU. The convergence ledger names four backends for TurboQuant KV but proves only CUDA. |
-| `test-backend-ops` cases for TQ weights (`test_set_rows_tq4_1s` was dropped; the type lists never had TQ3_1S / TQ4_1S for MUL_MAT, MUL_MAT_ID, GET_ROWS) | `dce2c2b08` | No test can notice the first row above. |
-| `gguf-py` constants for TQ3_1S, TQ4_1S, TURBO2_0 / 3_0 / 4_0 and PQ2_0M | `dce2c2b08` | The Python tools cannot name these types. (PQ2_0, PTQ1_0, PQ1_0 and S1_32 are present.) |
-| The `ASM_MASM` branch of `project("ggml" ...)` and the `CMP0194` policy block in `ggml/CMakeLists.txt` | `dce2c2b08` | `AGENTS.md` says they are kept; they are not. A Visual Studio generator build with MSVC may warn or fail (not verified; CI uses Ninja). |
+| `gguf-py` constant for PQ2_0M | never added (no commit puts it in `constants.py`) | The Python tools cannot name this KV-only type; no model file carries it. |
+
+**Restored** (2026-12-13, rows flipped to `required`): the CUDA dispatch of TQ3_1S / TQ4_1S weights (the `supports_op` labels
+for MUL_MAT, MUL_MAT_ID and GET_ROWS, the call of the TQ mat-vec kernel, the include of `mmvq-tq.cuh`), the TQ backend-op
+tests, and the `gguf-py` constants for TQ3_1S, TQ4_1S and TURBO2_0 / 3_0 / 4_0, all lost at `dce2c2b08`. The restore also
+added rows for hooks the table did not cover (`ggml_quantize_chunk`, the CPU element-wise ops, CUDA GET_ROWS, the BF16
+converters, the mmvq refusal, the MUL_MAT_ID guards, the new tests). Details: `docs/development/upstream-convergence-ledger.md`,
+section "Losses of the 2026-08-21 merge".
+
+**Deliberately not restored** (no rows):
+
+- The load-time TQ4_1S to Q8_0 conversion (`GGML_TQ_NATIVE`, `ggml_tq_convert_q8`). It changed a tensor's type at
+  allocation and converted in a whole-tensor `set_tensor`; the current loader also uploads per slice, asynchronously and
+  through `set_tensor_n`, which it did not cover, so it could leave Q8_0-typed tensors holding TQ4_1S bytes. The native
+  path runs without it.
+- The `ASM_MASM` branch of `project("ggml" ...)` and the `CMP0194` policy block in `ggml/CMakeLists.txt` (the two
+  `windows-build` rows were removed with this entry). Upstream never had either: the only commit that adds `ASM_MASM` is
+  the fork's `aa1ccc1ae` (2026-06-15). A configure with the Visual Studio 18 2026 generator, CMake 4.4.3 and MSVC
+  (CPU backend) succeeds on the current tree without them; CMake prints a `CMP0194` developer warning and nothing
+  else. CI builds with Ninja, which never needed them.
 
 Not losses, so not rows: the Metal GDN raw-gate and rows variants were dropped on purpose and `supports_op` refuses them
 (`docs/development/upstream-convergence-2026-12.md`); the L8V verify kernel is documented as unreachable; the group-32
@@ -90,6 +106,14 @@ On `origin/main` (`51e8c951b`): `python scripts/check-fork-hooks.py` exits 0 and
 ```
 fork-hooks summary: 415 rows checked on working tree: 400 required ok, 0 FAIL, 15 known-loss still lost, 0 known-loss restored; orphan files: 0 warnings, 5 known
 ```
+
+After the restore of 2026-12-13 (8 rows and one orphan flipped to `required`, 19 rows added, the two `windows-build` rows removed):
+
+```
+fork-hooks summary: 432 rows checked on working tree: 427 required ok, 0 FAIL, 5 known-loss still lost, 0 known-loss restored; orphan files: 0 warnings, 4 known
+```
+
+The 19 added rows and the 8 flipped ones all fail on `main` at `d63f9e85a` (the tree before the restore), so they prove the fork's code.
 
 Would the check have caught the August loss? With the TQ CUDA rows treated as required (`--known-loss-as-required`), restricted to
 the rows of `tq-weights` in `ggml-cuda.cu` (the rows of other files describe things that did not exist in the same form then):
@@ -157,7 +181,7 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 `gguf_normalize_legacy_q2_0_type42` in `ggml/src/gguf.cpp`).
 
 ### turbo-kv-types — TurboQuant KV cache types (TURBO2_0, TURBO3_0, TURBO4_0)
-- Hook table rows: 37 required, 3 known-loss.
+- Hook table rows: 38 required, 2 known-loss.
 - Surface: `--cache-type-k` / `--cache-type-v` with the turbo types (registered in the KV type list and `common_parse_kv_cache_type` in `common/arg.cpp`; the exact spellings were not checked for this draft); types above; env `TURBO_LAYER_ADAPTIVE`, `TURBO_WHT`.
 - Fork-owned files: `ggml/src/ggml-turbo-quant.c`, `ggml/src/ggml-cuda/turbo-quant.cuh`, `turbo-wht.cu/.cuh`, `src/turbo-rotation-data.h`; test `tests/test-turbo-quant.c`, `tests/test-turbo4-codebook.cpp`.
 - Hook sites: `ggml/src/ggml.c` type traits (`[GGML_TYPE_TURBO3_0]`) · `ggml/src/ggml-cpu/ggml-cpu.c` CPU traits (`[GGML_TYPE_TURBO3_0]`, `ggml_vec_dot_dequant_f32`) · `ggml/src/ggml-cuda/ggml-cuda.cu` `ggml_backend_cuda_device_supports_op` `case GGML_OP_SET_ROWS` (TURBO2/3/4) · `ggml/src/ggml-cuda/set-rows.cu` · `ggml/src/ggml-cuda/convert.cu` `ggml_get_to_fp16_cuda` · `ggml/src/ggml-cuda/fattn.cu` `ggml_cuda_fattn_kv_type_supported` and `FATTN_VEC_CASES_ALL_D_ALWAYS(TURBO3_0, TURBO3_0)` (and the TURBO2, Q8_0 and F16 pairs) · `ggml/src/ggml-cuda/fattn-vec*` instances · `src/llama-kv-cache.cpp` `llama_kv_type_is_turbo`, `TURBO_LAYER_ADAPTIVE` · `src/llama-graph.cpp` `llm_graph_context::build_attn_mha` · `common/arg.cpp` `GGML_TYPE_TURBO3_0` in the KV type list.
@@ -193,14 +217,14 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Doc: `docs/development/upstream-prism-convergence.md`.
 
 ### tq-weights — TQ3_1S / TQ4_1S weight types (WHT-rotated 4.0 / 5.0 bpw)
-- Hook table rows: 15 required, 9 known-loss.
-- Surface: `llama-quantize TQ3_1S|TQ4_1S` (`tools/quantize/quantize.cpp`), types 243/244, env (historical, now unused on `main`) `GGML_TQ_NATIVE`, `GGML_TQ_CONVERT_Q8`.
-- Fork-owned files: `ggml/src/ggml-cuda/mmvq-tq.cu`, `mmvq-tq.cuh` (**not referenced by anything on `main`**), `ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq4_1s.comp`, `mul_mat_vec_tq4_1s.comp` (**not wired**).
-- Hook sites present: `ggml/src/ggml.c` (`[GGML_TYPE_TQ3_1S]` traits) · `ggml/src/ggml-cpu/ggml-cpu.c` (`[GGML_TYPE_TQ3_1S]`, `ggml_vec_dot_tq3_1s_q8_0`, `ggml_vec_dot_tq4_1s_q8_0`) · `ggml/src/ggml-quants.c` (`ggml_validate_row_data`) · `ggml/src/ggml-cuda/convert.cu` (`k_dequantize_tq4_1s_warp`, dequant only) · `ggml/src/gguf.cpp` (`gguf_normalize_legacy_private_type`) · `src/llama-model-loader.cpp` · `src/llama-quant.cpp` (`llama_ftype_get_default_type`) · `tools/quantize/quantize.cpp`.
-- **Hook sites missing (known gap)**: `ggml/src/ggml-cuda/ggml-cuda.cu` has no `GGML_TYPE_TQ3_1S` / `TQ4_1S` in the `MUL_MAT`, `MUL_MAT_ID`, `GET_ROWS` branches of `ggml_backend_cuda_device_supports_op`, no `ggml_cuda_mul_mat_tq` call and no include of `mmvq-tq.cuh`. The CUDA dispatch was dropped by the August 2026 upstream merge. Also missing: Metal and Vulkan kernels, the `gguf-py` TQ constants and any `test-backend-ops` case.
-- Backends: **CPU only** (correct, slower). CUDA, Metal, Vulkan fall back to the CPU through `supports_op` returning false.
-- Tests: `test-gguf`, `test-quantize-fns` (CPU round trip). No `test-backend-ops` case. Notices GPU fallback? No.
-- Engagement: `GGML_SCHED_DEBUG=2`: `MUL_MAT` of a TQ weight shows on the CPU backend; `test-backend-ops support -b CUDA0` would show "no" once TQ cases are added to the type list.
+- Hook table rows: 41 required, 2 known-loss.
+- Surface: `llama-quantize TQ3_1S|TQ4_1S` (`tools/quantize/quantize.cpp`), types 243/244, env (historical, unused since the August 2026 merge) `GGML_TQ_NATIVE`, `GGML_TQ_CONVERT_Q8`.
+- Fork-owned files: `ggml/src/ggml-cuda/mmvq-tq.cu`, `mmvq-tq.cuh` (the fused mat-vec kernels, `ggml_cuda_mul_mat_tq4_1s_cublas`, `ggml_cuda_is_tq_weight`), `ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq4_1s.comp`, `mul_mat_vec_tq4_1s.comp` (**not wired**).
+- Hook sites: `ggml/src/ggml.c` (`[GGML_TYPE_TQ3_1S]` traits, `ggml_quantize_chunk`) · `ggml/src/ggml-cpu/ggml-cpu.c` (`[GGML_TYPE_TQ3_1S]`, `ggml_vec_dot_tq3_1s_q8_0`, `ggml_vec_dot_tq4_1s_q8_0`) · `ggml/src/ggml-cpu/ops.cpp` (the TQ cases of add, add1, acc, out_prod, set, get_rows, clamp) · `ggml/src/ggml-quants.c` (`ggml_validate_row_data`) · `ggml/src/ggml-cuda/ggml-cuda.cu` (include of `mmvq-tq.cuh`; `ggml_cuda_mul_mat` calls `ggml_cuda_mul_mat_tq` up to 8 columns, `ggml_cuda_mul_mat_tq4_1s_cublas` above, else the cuBLAS path; `ggml_cuda_mul_mat_id_needs_sync` and `ggml_cuda_mul_mat_id` keep TQ on the per-expert path; `supports_op` labels for MUL_MAT, MUL_MAT_ID with F32 or F16 activations, and GET_ROWS) · `ggml/src/ggml-cuda/mmvq.cu` (`ggml_cuda_should_use_mmvq` refuses TQ) · `ggml/src/ggml-cuda/getrows.cu` (`ggml_cuda_get_rows_switch_src0_type`) · `ggml/src/ggml-cuda/convert.cu` (`k_dequantize_tq4_1s_warp`; the BF16 converters `ggml_get_to_bf16_cuda`, `ggml_get_to_bf16_nc_cuda`) · `ggml/src/gguf.cpp` (`gguf_normalize_legacy_private_type`) · `src/llama-model-loader.cpp` · `src/llama-quant.cpp` (`llama_ftype_get_default_type`) · `tools/quantize/quantize.cpp` · `gguf-py/gguf/constants.py`.
+- History: the August 2026 upstream merge dropped the CUDA dispatch, the tests and the `gguf-py` names; they were restored on 2026-12-13 (see "Known losses"). Still missing: Metal and Vulkan kernels (known loss), the load-time Q8_0 conversion (deliberately not restored).
+- Backends: CPU, CUDA (and HIP through the shared CUDA sources *(inferred)*). Metal and Vulkan fall back to the CPU through `supports_op` returning false.
+- Tests: `test-backend-ops` (`test_set_rows_tq4_1s`; MUL_MAT at n 1 to 129, batched, F16 activations; MUL_MAT_ID; GET_ROWS; the TQ4_1S grid at Gemma-4 sizes), `test-quantize-fns` (round trip and `ggml_quantize_chunk`), `test-gguf`. Notices GPU fallback? Only `test-backend-ops -b CUDA0` or `support -b CUDA0` run by hand (a refused case counts as not supported, not failed); not in CI. The CUDA run of the restored cases is pending (no GPU run yet).
+- Engagement: `GGML_SCHED_DEBUG=2`: `MUL_MAT` of a TQ weight shows on the CUDA backend; `test-backend-ops support -b CUDA0` shows "yes" for the TQ cases.
 - Doc: `docs/development/upstream-convergence-ledger.md` (row "TQ3/TQ4 weights"), `docs/development/pre-convergence-baseline-2026-08-21.md`.
 
 ### pq2-0 — Prism PQ2_0 (2.13 bpw, group 128)
@@ -579,7 +603,7 @@ in the CUDA graph loop. They are model-agnostic and engage on the type, not on t
 ## K. Build
 
 ### windows-build — MSVC `ASM_MASM` project guard
-- Hook table rows: 0 required, 2 known-loss.
+- Hook table rows: none (the two former `known-loss` rows were removed on 2026-12-13; see "Known losses", "Deliberately not restored").
 - Surface: `ggml/CMakeLists.txt` `project("ggml" ...)`; policy `CMP0194`.
-- Hook sites: `ggml/CMakeLists.txt`. `AGENTS.md` (non-regression item 12) says MSVC uses `ASM_MASM`; `main` has `project("ggml" C CXX ASM)` and no `CMP0194` block (known loss).
+- Hook sites: none. `ggml/CMakeLists.txt` has `project("ggml" C CXX ASM)` and no `CMP0194` block, as upstream does. The guard was a fork addition of 2026-06 that the August 2026 merge dropped; a Visual Studio generator configure works without it, so it is not carried. `AGENTS.md` item 12 says so.
 - Backends: n/a. Tests: none. Notices GPU fallback? n/a.

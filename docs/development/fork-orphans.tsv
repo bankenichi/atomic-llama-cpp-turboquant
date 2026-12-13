@@ -1,5 +1,5 @@
 feature_id	files	regex	status	note
-tq-weights	ggml/src/ggml-cuda/mmvq-tq.cu,ggml/src/ggml-cuda/mmvq-tq.cuh	mmvq-tq	known-loss	the include and the calls were lost at dce2c2b08; both files are dead code
+tq-weights	ggml/src/ggml-cuda/mmvq-tq.cu,ggml/src/ggml-cuda/mmvq-tq.cuh	mmvq-tq	required	included by ggml-cuda.cu again (lost at dce2c2b08, restored 2026-12-13)
 tq-weights	ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq4_1s.comp,ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq4_1s.comp	dequant_tq4_1s|mul_mat_vec_tq4_1s	known-loss	not in the shader generator's type list and no pipeline uses them
 turbo-kv-types	ggml/src/ggml-vulkan/vulkan-shaders/dequant_turbo3_0.comp	dequant_turbo3_0	known-loss	not in the shader generator's type list and no pipeline uses it
 turbo-kv-types	ggml/src/ggml-metal/turbo-matrices.h	turbo-matrices	known-loss	no includer, before or after the August merge: an abandoned experiment
