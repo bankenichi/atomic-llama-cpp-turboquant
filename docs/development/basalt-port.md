@@ -1181,6 +1181,34 @@ drafts until calibrated. Outputs stay exact (only what is proposed changes).
 **Measurements.** Tokens accepted per step and decode tok/s on the conv fixture: rule on and off, beside
 `--spec-draft-auto`, one column each (D2, D3).
 
+**What a draft costs (D3).** The rule decides which drafts are kept; what each one costs is a separate gap.
+
+- *Basalt.* The whole chain is one CUDA graph per verify-window size and tier, captured once at load (`prewarm`,
+  `src/models/qwen4exp/decode/mtp/conditional.cpp`) and replayed each round: the round (the first draft from the
+  verified rows) and then one conditional IF node per further draft, up to `kMtpChainMax - 1`. After each step a
+  one-thread kernel (`mtp_draft_cond`, `src/models/qwen4exp/kernels/verify_kernels.cu`) reads the draft's probability
+  on the device, applies the same `draft_cum` product against the request's threshold, and sets the next step's
+  condition (and clears the later ones). One graph launch per chain, no host round trip between drafts; the host
+  applies the same rule to the same probabilities and waits only for the drafts the graph made. If the capture fails, it
+  falls back to one graph per step.
+- *Fork, default.* One `llama_decode` of the draft context per draft (`common/speculative.cpp`, the MTP draft loop),
+  each followed by a host sample and the stop check: n graph evaluations, n host syncs, n launches of the draft graph
+  per chain.
+- *Fork, `LLAMA_MTP_CHAIN=1`.* All steps in one `llama_decode` (`llama_set_mtp_chain`): each step's argmax feeds the
+  next on the device, the tokens are read back once. Off by default: measured 0.2 to 0.8 % slower because the chain
+  graph is rebuilt on every draft, and it is refused with `p_min > 0`, since it has no stop: it always runs n steps.
+- *Tokens accepted per step today.* No existing log in the port's records has the pack's MTP on the conv fixture; the
+  D3 run measures it.
+
+**The port that closes it.** (1) Keep the chain graph across drafts: the fork's chain mode, with its graph reused
+(the cause of the measured loss), so a chain is one launch. (2) The device-side stop: port `mtp_draft_cond` and the
+conditional-node capture into ggml-cuda, so the chain graph's step j+1 runs only if the rule keeps draft j.
+`draft_cum.hpp` is already host-and-device (`DRAFT_CUM_HD`), so the device evaluates the same products as the host
+hook. ggml graphs have no conditionals, so the chain's steps are marked in the graph (one marker op per step boundary)
+and the CUDA backend captures each step as an IF body behind the marker; other backends run every step and the host
+rule trims the result, which keeps the output identical. Needs CUDA 12.4 or newer (conditional nodes), as in Basalt.
+Order: (1) first, since it alone removes the per-draft launches; (2) once (1) is measured.
+
 ### Round K: P12 to P14, the prompt's host-side costs
 
 **P13, done (opt-in): the checkpoint copies through a staging buffer.** Basalt has no counterpart (its engine keeps no
@@ -1242,28 +1270,27 @@ excluded):
 | The scheduler step's launch (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD identical | design a, step 2 | 25 |
 | One load with `GGML_CUDA_REGISTER_HOST=1`: the pinned MiB on the pack | the page-locking note | 3 |
 | `--spec-draft-cum` on the conv fixture with the pack's MTP head, beside the default (`--spec-draft-p-min`) and `--spec-draft-auto`, one column each: tokens accepted per step, drafts per step, decode tok/s, outputs identical at temperature 0 | design e, the rule (D2) | 10 |
+| What a draft costs on the pack's MTP head, conv fixture, no `--spec-draft-cum`: tokens accepted per step, drafts per step, draft time per draft and per chain, launches and host syncs per chain (one nsys trace of 64 decode steps), default loop against `LLAMA_MTP_CHAIN=1` (with `--spec-draft-p-min 0`) | design e, the chain cost (D3) | 10 |
 | The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
 
 ### Round K: where the work without the card stands (hand-off, 2026-12-13)
 
 Done without the card, each opt-in with its row in the table above: the staged batched copies (P13,
 `GGML_CUDA_STAGED_COPY_MIB`), the stream plan's first step (design a, `GGML_CUDA_STREAM_PLAN=1`, log only) and the draft
-rule (design e, `--spec-draft-cum`). Next, in this order:
+rule (design e, `--spec-draft-cum`). Design e's chain cost (D3) is written ("What a draft costs" in design e) with its
+run in the table above; its code (the chain graph kept across drafts, then the device-side stop) waits for that run.
+Next, in this order:
 
-1. **Design e, what a draft costs (D3).** How Basalt runs its MTP chain (which kernels, launches per draft, whether the
-   chain stays on the device between drafts) against the fork's path (one graph evaluation per draft), the port that
-   closes the difference, the tokens accepted per step the fork gets today with the pack's MTP on the conv fixture if
-   an existing log has it, and the D3 run in the table above.
-2. **Design c.** Basalt's NVFP4 MMQ instance, the grouped walk and `quantize_swiglu`, compiled, opt-in
+1. **Design c.** Basalt's NVFP4 MMQ instance, the grouped walk and `quantize_swiglu`, compiled, opt-in
    (`GGML_CUDA_BASALT_ON=mmqprompt`), with CPU tests of the grouping tables, the dispatch decision and the GGUF scale
    source.
-3. **Design d, the cache side.** The lending and refill rule in the MoE cache's residency table with CPU tests, and the
+2. **Design d, the cache side.** The lending and refill rule in the MoE cache's residency table with CPU tests, and the
    P8 row corrected against the fork trace's copy rate: 42.4 GB of copies per 16k prompt is about 1.8 s of bus time at
    the rate Basalt's own trace shows, hidden today behind 2.5 s of kernels but the floor once they shrink toward the
    ~990 ms target, so d is on the critical path.
-4. **Design b.** The mode-4 reader port (compile only), and a row in the owed table for the fork's turbo4 cache (already
+3. **Design b.** The mode-4 reader port (compile only), and a row in the owed table for the fork's turbo4 cache (already
    rotated 4-bit): whether the mode-4 reader can take it, or what differs.
-5. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
+4. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
    scheduler allocation and reserve, llama-side batch preparation, the streamer thread), with the run that measures it
    in the table above and a change for the largest part once known; step 2 becomes P14 and the 53 ms of stream
    synchronizations; the side-branch launch is written only if the stream-plan log on the card shows regions whose size
