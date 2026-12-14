@@ -12,6 +12,7 @@ add_library(llama-basalt-port STATIC
     src/platform/process.cpp
     src/platform/system.cpp
     src/models/qwen4exp/load/helpers.cpp
+    src/models/qwen4exp/serve/loan_moves.cpp
 )
 
 target_include_directories(llama-basalt-port PUBLIC include)

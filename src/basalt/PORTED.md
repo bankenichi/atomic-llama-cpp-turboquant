@@ -348,6 +348,18 @@ caller yet. `tests/test-draft-cum.cpp` checks both against values computed by ha
 |---|---|---|
 | `include/basalt/core/draft_cum.hpp` | `include/basalt/core/draft_cum.hpp` | the include of `basalt/core/diag.hpp` dropped; Basalt's experiment gate `exp_flag("cum_scale", 1.0)` replaced by its default 1.0 (two places): the fork has no `--exp` gates |
 
+Round K, design d, the residency-table side of a prompt's loan of expert-cache slots: which experts trade places
+before a loan takes the cache's last slots, which entries a loan gives back, and the order and batches in which the
+lent slots are refilled after the prompt. Basalt keeps these rules in plain functions over tables (no engine state);
+the fork's MoE cache calls them on its own residency table (`src/llama-moe-cache-lru.h`). `shared_names.hpp` comes
+along because `loan_moves.hpp` includes it.
+
+| Fork file | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/models/qwen4exp/shared_names.hpp` | `include/basalt/models/qwen4exp/shared_names.hpp` | none |
+| `src/models/qwen4exp/serve/loan_moves.hpp` | `src/models/qwen4exp/serve/loan_moves.hpp` | none |
+| `src/models/qwen4exp/serve/loan_moves.cpp` | `src/models/qwen4exp/serve/loan_moves.cpp` | none |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
