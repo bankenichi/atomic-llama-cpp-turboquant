@@ -163,6 +163,9 @@ struct llama_context {
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
 
+    // llama_prefetch_tokens (fork, round K3 D3)
+    void prefetch_tokens(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, int32_t n_tokens, int32_t i_first);
+
     // ARC-LAB: chained MTP drafts (llama-ext.h llama_mtp_chain_support / llama_set_mtp_chain / llama_get_mtp_chain_ids)
     int32_t         mtp_chain_support() const;
     void            set_mtp_chain(uint32_t n_steps);

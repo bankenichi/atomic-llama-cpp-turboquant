@@ -7,6 +7,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
 
 class llama_memory_hybrid_idx_context;
 
@@ -3194,6 +3195,15 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     // the streamed table's rows of a prompt's next ubatch, read while the current one computes
     void prefetch_streamed(const llama_ubatch & next, const llama_memory_context_i * mctx) const override;
+
+    // the table's rows of tokens known before their decode (a draft's anchor and drafts), read in the background
+    void prefetch_next(const llama_ubatch & next, const llama_kv_cache * kv, uint32_t i_first) const override;
+
+    // of idx, the rows whose background reads prefetch_next has not got under way since the last call; forgets the rest
+    // (a verify takes its rows, what is left belongs to drafts it rejected)
+    std::vector<int32_t> take_unread(const std::vector<int32_t> & idx) const;
+    mutable std::mutex                                   pf_mutex;
+    mutable std::vector<std::pair<int32_t, uint64_t>>    pf_rows; // row, llama_prefetch_async ticket
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

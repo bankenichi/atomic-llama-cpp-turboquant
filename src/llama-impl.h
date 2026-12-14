@@ -82,6 +82,9 @@ int llama_sync_trim();
 bool llama_sycl_present();
 // Prefetch the host pages needed to gather these rows.
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
+// The same without waiting for the reads to start (llama_prefetch_async; fork, round K3 D3): returns its ticket, 0 when
+// nothing was asked for.
+uint64_t llama_prefetch_rows_async(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
 
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);

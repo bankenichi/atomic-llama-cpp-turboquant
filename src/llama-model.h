@@ -1158,6 +1158,12 @@ struct llama_model {
     // (a missed row is read then), so outputs do not depend on it.
     virtual void prefetch_streamed(const llama_ubatch & /*next*/, const llama_memory_context_i * /*mctx*/) const {}
 
+    // llama_prefetch_tokens (fork, round K3 D3): start reading in the background the host rows that decoding `next`
+    // will gather (a per-layer n-gram table's), for tokens [i_first, next.n_tokens); the tokens before i_first are only
+    // context. `next` follows the tokens in `kv` (the attention cache, null if the memory has none). A prediction
+    // only, like prefetch_streamed: the decode looks its rows up again, so outputs do not depend on it.
+    virtual void prefetch_next(const llama_ubatch & /*next*/, const llama_kv_cache * /*kv*/, uint32_t /*i_first*/) const {}
+
     bool has_streamed() const { return !streamed.empty(); }
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;

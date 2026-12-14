@@ -469,6 +469,21 @@ staged-copy	ggml/src/ggml-cuda/batch-copy.cu	ggml_cuda_copy_tensor_n	\bggml_cuda
 stream-plan	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_graph_compute	\bggml_cuda_stream_plan_log\b	1	required	the multi-stream plan, built and checked before launch (GGML_CUDA_STREAM_PLAN; Basalt port design a, 2026-12-13)
 stream-plan	tests/CMakeLists.txt	(file)	test-stream-plan	1	required	the CPU test of the plan's region search and safety check
 cuda-graph-pad	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_update_required	offsetof\(ggml_tensor, buffer\) - sizeof\(enum ggml_type\)	1	required	the padding after ggml_tensor::type is zeroed before the CUDA graph property compare (Basalt port D3, 2026-12-14)
+spec-prefetch	include/llama.h	(file)	LLAMA_API void llama_prefetch_tokens\(	1	required	the background read of a draft's verify rows (Basalt port D3, 2026-12-14)
+spec-prefetch	src/llama-context.cpp	(file)	model\.prefetch_next\(ub, memory->get_kv_tail_cache\(\)	1	required	the tokens as a ubatch after the memory's
+spec-prefetch	src/llama-context.cpp	(file)	ctx->prefetch_tokens\(seq_id, pos, tokens, n_tokens, i_first\)	1	required	
+spec-prefetch	src/llama-context.h	(file)	void prefetch_tokens\(llama_seq_id	1	required	
+spec-prefetch	src/llama-model.h	(file)	virtual void prefetch_next\(	1	required	the model hook (no-op by default)
+spec-prefetch	src/llama-mmap.cpp	(file)	uint64_t llama_prefetch_async\(llama_memory_ranges	1	required	llama_prefetch on a background thread (Windows)
+spec-prefetch	src/llama-mmap.cpp	(file)	uint64_t llama_prefetch_async_done\(\)	1	required	the last ticket whose reads are under way
+spec-prefetch	src/llama-mmap.h	(file)	llama_prefetch_async_done	1	required	
+spec-prefetch	src/llama-impl.cpp	(file)	uint64_t llama_prefetch_rows_async\(	1	required	
+spec-prefetch	src/llama-impl.h	(file)	llama_prefetch_rows_async	1	required	
+spec-prefetch	src/models/models.h	(file)	take_unread\(const std::vector<int32_t>	1	required	the rows a verify need not prefetch again
+spec-prefetch	src/models/qwen4exp.cpp	(file)	llama_model_qwen4exp::prefetch_next	1	required	qwen4exp's n-gram rows of the next tokens
+spec-prefetch	src/models/qwen4exp.cpp	llm_graph_input_qwen4exp_ple::set_input	take_unread\(idx\)	1	required	the verify skips rows already under way
+spec-prefetch	common/speculative.cpp	(file)	LLAMA_SPEC_PREFETCH	1	required	on by default since its run on the card
+spec-prefetch	common/speculative.cpp	(file)	prefetch_verify_rows\(dparams	3	required	the anchor at the first step, each draft at the next, the last at the end, and the chain
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\]\.offer\(	1	required	the stop rule in the MTP draft loop and the chain's cut: Basalt's cumulative draft rule with --spec-draft-cum (basalt/core/draft_cum.hpp through common_mtp_cum_seq; Basalt port design e, 2026-12-13)
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\]\.accept\(n_accepted, is_other\)	1	required	each verified window moves the request's threshold, unless it was another drafter's (review of round K, S3)
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum_discard\((0|seq_id)\);	2	required	a window dropped before verification (fewer than n_min drafts, loop and chain) is not observed (review of round K, S3)

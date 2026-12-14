@@ -1286,6 +1286,15 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // Start reading in the background what decoding these tokens will need from host memory, such as the rows of a
+    // per-layer n-gram embedding table that is mmap'd or streamed (fork). tokens[0] goes at position pos of seq_id,
+    // right after the tokens in the context's memory, and the rest follow it; only tokens [i_first, n_tokens) are read
+    // for, the ones before are their context. A speculative driver calls it with the anchor once the draft starts and
+    // with each draft once it is known, so the verify finds the rows read. A hint: outputs do not depend on it, and
+    // a model with nothing to read ignores it.
+    LLAMA_API void llama_prefetch_tokens(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos,
+                                         const llama_token * tokens, int32_t n_tokens, int32_t i_first);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

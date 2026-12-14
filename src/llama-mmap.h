@@ -114,3 +114,8 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// llama_prefetch without waiting: on Windows a background thread makes the call (fork). Returns the call's ticket;
+// llama_prefetch_async_done() is the last ticket whose reads are under way (tickets complete in order).
+uint64_t llama_prefetch_async(llama_memory_ranges mr);
+uint64_t llama_prefetch_async_done();

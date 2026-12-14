@@ -4012,10 +4012,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     bool last_draft_chained = false;
 
+    // Basalt's draft-time PLE prefetch (decode/mtp/draft.cpp, prefetch_ple) through llama_prefetch_tokens on the target
+    // context: the reads of each verify row start once its token is known, the anchor's when the first step is launched,
+    // each draft's when the next step is or, for the last, when the draft ends. On by default since its run on the card
+    // (round K3, D3: the verify's PLE input 0.7 -> 0.1 ms, its decode call 0.3 to 0.5 ms shorter); LLAMA_SPEC_PREFETCH=0
+    // turns it off.
+    std::vector<int32_t>     n_pf;      // per seq: the verify rows of this draft already read for (id_last, then drafts)
+    std::vector<llama_token> pf_tokens; // scratch
+
+    void prefetch_verify_rows(const common_speculative_draft_params_vec & dparams, const std::vector<bool> & seqs) {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_SPEC_PREFETCH");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (!on || params.ctx_tgt == nullptr) {
+            return;
+        }
+        n_pf.resize(n_seq, 0);
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            if (!seqs[seq_id] || !dp.drafting || dp.result == nullptr) {
+                continue;
+            }
+            pf_tokens.assign(1, dp.id_last);
+            pf_tokens.insert(pf_tokens.end(), dp.result->begin(), dp.result->end());
+            if ((int32_t) pf_tokens.size() > n_pf[seq_id]) {
+                llama_prefetch_tokens(params.ctx_tgt, seq_id, dp.pos0, pf_tokens.data(), (int32_t) pf_tokens.size(), n_pf[seq_id]);
+                n_pf[seq_id] = (int32_t) pf_tokens.size();
+            }
+        }
+    }
+
     void draft_impl(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         last_draft_chained = false;
+        n_pf.assign(n_seq, 0);
 
         // deferred catch-up rows that do not lead straight into this draft position are decoded
         // on their own first (uses `batch`, so before it is built)
@@ -4068,6 +4100,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         if (chain_mode && draft_chain(dparams)) {
             last_draft_chained = true;
+            prefetch_verify_rows(dparams, std::vector<bool>(n_seq, true)); // the chain's drafts arrive together
             auto & dp = dparams[0];
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
@@ -4164,6 +4197,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 break;
             }
+            // the step is launched: read what the verify will need for the anchor (step 0) or the last draft
+            prefetch_verify_rows(dparams, drafting);
             if (i == 0) {
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (catchup_in_batch[seq_id]) {
@@ -4278,6 +4313,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (chain_heads) {
             llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
         }
+
+        // the last draft had no step after it (Basalt reads it once it passed the cutoff, as here)
+        prefetch_verify_rows(dparams, std::vector<bool>(n_seq, true));
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];

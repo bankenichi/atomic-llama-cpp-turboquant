@@ -9,6 +9,11 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -1250,4 +1255,50 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     GGML_UNUSED(mr);
 #endif
+}
+
+// fork (round K3, D3): llama_prefetch on a background thread. PrefetchVirtualMemory returns only once the reads of the
+// cold pages are under way, which costs the caller their latency (0.6 to 0.7 ms for a verify's 64 n-gram rows, measured
+// on the Qwen4 35B-A3B table); madvise(MADV_WILLNEED) does not wait, so other systems call llama_prefetch directly.
+static std::atomic<uint64_t> g_prefetch_ticket{0}; // the last ticket handed out
+static std::atomic<uint64_t> g_prefetch_done{0};   // the last ticket whose llama_prefetch call has returned
+
+uint64_t llama_prefetch_async(llama_memory_ranges mr) {
+    const uint64_t ticket = ++g_prefetch_ticket;
+#if defined(_WIN32)
+    struct worker_t {
+        std::mutex m;
+        std::condition_variable cv;
+        std::deque<std::pair<uint64_t, llama_memory_ranges>> q;
+        worker_t() {
+            std::thread([this] {
+                for (;;) {
+                    std::pair<uint64_t, llama_memory_ranges> r;
+                    {
+                        std::unique_lock<std::mutex> lk(m);
+                        cv.wait(lk, [this] { return !q.empty(); });
+                        r = std::move(q.front());
+                        q.pop_front();
+                    }
+                    llama_prefetch(std::move(r.second));
+                    g_prefetch_done.store(r.first, std::memory_order_release);
+                }
+            }).detach();
+        }
+    };
+    static worker_t * w = new worker_t(); // never freed: the detached thread waits on it until the process ends
+    {
+        std::lock_guard<std::mutex> lk(w->m);
+        w->q.emplace_back(ticket, std::move(mr));
+    }
+    w->cv.notify_one();
+#else
+    llama_prefetch(std::move(mr));
+    g_prefetch_done.store(ticket, std::memory_order_release);
+#endif
+    return ticket;
+}
+
+uint64_t llama_prefetch_async_done() {
+    return g_prefetch_done.load(std::memory_order_acquire);
 }

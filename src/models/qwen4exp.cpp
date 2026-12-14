@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-mmap.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1576,11 +1577,40 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            // rows a draft already read for in the background (llama_prefetch_tokens) are not waited on again: a read
+            // still running is waited on by the gather's page fault instead
+            const std::vector<int32_t> need = static_cast<const llama_model_qwen4exp &>(model).take_unread(idx);
+            llama_prefetch_rows(ple, need.data(), need.size());
         }
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+}
+
+// prev of a ubatch whose tokens are not in the KV cells yet (a lookup there finds the cell before): the predecessors
+// that are the ubatch's own tokens are taken from it. False for a ubatch set_input() would reject.
+static bool qwen4exp_own_prev(const llama_ubatch & next, uint32_t n_prev, std::vector<llama_token> & prev) {
+    if (n_prev > 0) {
+        const auto key = [](llama_seq_id s, llama_pos p) { return ((uint64_t) (uint32_t) s << 32) | (uint32_t) p; };
+        std::unordered_map<uint64_t, llama_token> own;
+        own.reserve(next.n_tokens);
+        for (uint32_t i = 0; i < next.n_tokens; ++i) {
+            if (next.n_seq_id[i] != 1) {
+                return false; // set_input() rejects such a ubatch
+            }
+            own[key(next.seq_id[i][0], next.pos[i])] = next.token[i];
+        }
+        for (uint32_t i = 0; i < next.n_tokens; ++i) {
+            for (uint32_t j = 0; j < n_prev; ++j) {
+                const auto f = own.find(key(next.seq_id[i][0], next.pos[i] - (llama_pos) (n_prev - j)));
+                if (f != own.end()) {
+                    prev[(size_t) i*n_prev + j] = f->second;
+                }
+            }
+        }
+    }
+
+    return true;
 }
 
 void llama_model_qwen4exp::prefetch_streamed(const llama_ubatch & next, const llama_memory_context_i * mctx) const {
@@ -1604,31 +1634,69 @@ void llama_model_qwen4exp::prefetch_streamed(const llama_ubatch & next, const ll
     // predecessors before the ubatch come from the KV cells, which hold every ubatch up to the current one
     std::vector<llama_token> prev;
     mhyb->get_attn()->get_prev_tokens(next, n_prev, prev);
-
-    // the ubatch's own tokens are not in the cells yet (a lookup there finds the cell before): take them from it
-    if (n_prev > 0) {
-        const auto key = [](llama_seq_id s, llama_pos p) { return ((uint64_t) (uint32_t) s << 32) | (uint32_t) p; };
-        std::unordered_map<uint64_t, llama_token> own;
-        own.reserve(next.n_tokens);
-        for (uint32_t i = 0; i < next.n_tokens; ++i) {
-            if (next.n_seq_id[i] != 1) {
-                return; // set_input() rejects such a ubatch
-            }
-            own[key(next.seq_id[i][0], next.pos[i])] = next.token[i];
-        }
-        for (uint32_t i = 0; i < next.n_tokens; ++i) {
-            for (uint32_t j = 0; j < n_prev; ++j) {
-                const auto f = own.find(key(next.seq_id[i][0], next.pos[i] - (llama_pos) (n_prev - j)));
-                if (f != own.end()) {
-                    prev[(size_t) i*n_prev + j] = f->second;
-                }
-            }
-        }
+    if (!qwen4exp_own_prev(next, n_prev, prev)) {
+        return;
     }
 
     std::vector<int32_t> idx;
     qwen4exp_ple_rows(hparams, next, prev, idx);
     it->second->prefetch_rows(idx.data(), idx.size());
+}
+
+// Basalt's draft-time PLE prefetch (src/models/qwen4exp/decode/mtp/draft.cpp, prefetch_ple: the anchor's rows once the
+// draft graph is launched, each draft's once the next step is), on llama.cpp's mmap'd or streamed table
+void llama_model_qwen4exp::prefetch_next(const llama_ubatch & next, const llama_kv_cache * kv, uint32_t i_first) const {
+    if (hparams.ple_n_heads == 0 || hparams.ple_ngram_size < 1 || per_layer_tok_embd == nullptr || kv == nullptr ||
+            !next.token || next.is_mixed() || i_first >= next.n_tokens) {
+        return;
+    }
+    const auto it = streamed.find(per_layer_tok_embd);
+    const bool stream = it != streamed.end() && it->second && it->second->prefetch_enabled();
+    if (!stream && !can_prefetch.count(per_layer_tok_embd)) {
+        return; // the table is resident (or on a device): nothing to read
+    }
+    const uint32_t n_prev = (uint32_t) hparams.ple_ngram_size - 1;
+
+    // predecessors before `next` come from the cells; its own tokens are not in them
+    std::vector<llama_token> prev;
+    kv->get_prev_tokens(next, n_prev, prev);
+    if (!qwen4exp_own_prev(next, n_prev, prev)) {
+        return;
+    }
+
+    std::vector<int32_t> idx;
+    qwen4exp_ple_rows(hparams, next, prev, idx);
+    const size_t off = (size_t) i_first * hparams.ple_n_heads;
+    if (stream) {
+        it->second->prefetch_rows(idx.data() + off, idx.size() - off);
+    } else {
+        const uint64_t ticket = llama_prefetch_rows_async(per_layer_tok_embd, idx.data() + off, idx.size() - off);
+        std::lock_guard<std::mutex> lock(pf_mutex);
+        for (size_t k = off; k < idx.size(); ++k) {
+            pf_rows.emplace_back(idx[k], ticket);
+        }
+    }
+}
+
+std::vector<int32_t> llama_model_qwen4exp::take_unread(const std::vector<int32_t> & idx) const {
+    std::lock_guard<std::mutex> lock(pf_mutex);
+    if (pf_rows.empty()) {
+        return idx;
+    }
+    // a row still queued for the background thread is asked for here, so its read starts beside the others
+    const uint64_t done = llama_prefetch_async_done();
+    std::vector<int32_t> need;
+    need.reserve(idx.size());
+    for (const int32_t r : idx) {
+        const auto f = std::find_if(pf_rows.begin(), pf_rows.end(), [&](const auto & e) {
+            return e.first == r && e.second != 0 && e.second <= done;
+        });
+        if (f == pf_rows.end()) {
+            need.push_back(r);
+        }
+    }
+    pf_rows.clear();
+    return need;
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.

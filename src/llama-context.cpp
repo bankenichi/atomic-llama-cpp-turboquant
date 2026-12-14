@@ -2019,6 +2019,34 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+// fork (round K3, D3): the rows decoding these tokens will gather, read in the background (llama_model::prefetch_next)
+void llama_context::prefetch_tokens(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, int32_t n_tokens,
+                                    int32_t i_first) {
+    if (!memory || tokens == nullptr || n_tokens <= 0 || i_first < 0 || i_first >= n_tokens) {
+        return;
+    }
+    std::vector<llama_token>    tok(tokens, tokens + n_tokens);
+    std::vector<llama_pos>      pos_v(n_tokens);
+    std::vector<int32_t>        n_seq_id(n_tokens, 1);
+    std::vector<llama_seq_id>   sid(1, seq_id);
+    std::vector<llama_seq_id *> seq_ids(n_tokens, sid.data());
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        pos_v[i] = pos + i;
+    }
+    llama_ubatch ub = {};
+    ub.n_tokens     = (uint32_t) n_tokens;
+    ub.n_seq_tokens = (uint32_t) n_tokens;
+    ub.n_seqs       = 1;
+    ub.n_seqs_unq   = 1;
+    ub.n_pos        = 1;
+    ub.token        = tok.data();
+    ub.pos          = pos_v.data();
+    ub.n_seq_id     = n_seq_id.data();
+    ub.seq_id       = seq_ids.data();
+    ub.seq_id_unq   = sid.data();
+    model.prefetch_next(ub, memory->get_kv_tail_cache(), (uint32_t) i_first);
+}
+
 // ARC-LAB: chained MTP drafts (independent implementation of the technique described by llamADALL). The draft loop in
 // common/speculative.cpp decodes the NextN head once per drafted token, with a host round trip in between. A chain
 // decode runs all steps in one graph (qwen35 graph_mtp::build_chain): step j+1 takes step j's argmax token and output
@@ -5776,6 +5804,11 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_prefetch_tokens(llama_context * ctx, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens,
+                           int32_t n_tokens, int32_t i_first) {
+    ctx->prefetch_tokens(seq_id, pos, tokens, n_tokens, i_first);
 }
 
 int32_t llama_mtp_chain_support(const llama_context * ctx) {
