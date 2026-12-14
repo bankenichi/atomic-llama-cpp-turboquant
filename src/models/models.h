@@ -10,6 +10,7 @@
 #include <mutex>
 
 class llama_memory_hybrid_idx_context;
+struct llama_host_rows;
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/28068
 static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
@@ -3205,6 +3206,13 @@ struct llama_model_qwen4exp : public llama_model_base {
     mutable std::mutex                                   pf_mutex;
     mutable std::vector<std::pair<int32_t, uint64_t>>    pf_rows; // row, llama_prefetch_async ticket
 
+    // Basalt's deferred PLE gather (LLAMA_PLE_DEFER): a worker gathers a small ubatch's rows while its graph is
+    // launched; made on first use, for the context whose scheduler asks first; nullptr when unavailable
+    llama_host_rows * ple_defer(ggml_backend_sched_t sched, ggml_backend_dev_t dev) const;
+    mutable std::mutex                                   ple_defer_mutex;
+    mutable std::shared_ptr<llama_host_rows>             ple_defer_rows;
+    mutable bool                                         ple_defer_tried = false;
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:
@@ -3321,8 +3329,14 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   channels,
                             int   il);
 
+        // nullptr when the rows are gathered while the graph runs (LLAMA_PLE_DEFER): build_ple_defer then makes them
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb);
+
+        // the deferred rows, waited for after `after` (Basalt's deferred PLE gather)
+        ggml_tensor * build_ple_defer(ggml_tensor * after);
+        const ggml_host_input * ple_defer_hi = nullptr;
+        ggml_backend_t          ple_defer_backend = nullptr;
 
         ggml_tensor * build_ple(
              llm_graph_input_rs * inp,

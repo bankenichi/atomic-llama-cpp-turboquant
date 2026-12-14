@@ -2629,6 +2629,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        // fork: the deferred PLE rows (llama-host-rows.h) the device did not take are withdrawn
+        for (auto & input : res->inputs) {
+            input->compute_failed();
+        }
         ret = status;
         return nullptr;
     }

@@ -138,6 +138,9 @@ public:
         GGML_UNUSED(params);
         return false;
     }
+
+    // fork: the graph's compute failed after set_input (an input handed to a worker withdraws it)
+    virtual void compute_failed() {}
 protected:
     // env: LLAMA_GRAPH_INPUT_DEBUG
     int debug = 0;

@@ -3,6 +3,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
+#include "llama-host-rows.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -588,7 +589,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     if (hparams.ple_n_heads > 0) {
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split
-        ggml_build_forward_expand(gf, ple_emb);
+        if (ple_emb != nullptr) {
+            ggml_build_forward_expand(gf, ple_emb);
+        }
     }
 
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
@@ -629,6 +632,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         if (hparams.is_ple(il)) {
             hc_flush(res_hc, pend, il - 1);
+            if (ple_emb == nullptr && ple_defer_hi != nullptr) {
+                ple_emb = build_ple_defer(res_hc); // deferred: the device has run the layers before it
+            }
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 
@@ -1481,10 +1487,23 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        // a graph of as many tokens makes the same choice of deferral
+        return n_rows == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    // the deferred rows: the inputs the device did not take are withdrawn
+    void compute_failed() override {
+        if (defer != nullptr) {
+            defer->cancel(sched);
+        }
+    }
+
+    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens], nullptr when deferred
+    int64_t       n_rows = 0;       // ple_n_heads * n_tokens
+
+    // Basalt's deferred PLE gather: the rows go to this worker instead (rows is not made)
+    llama_host_rows *    defer = nullptr;
+    ggml_backend_sched_t sched = nullptr;
 
     // a streamed table (--lazy-mode stream): this graph's rows, read from the file in set_input(); the graph gathers
     // from stage.tensor, and rows[] then indexes the stage
@@ -1569,6 +1588,15 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     std::vector<int32_t> idx;
     qwen4exp_ple_rows(hparams, *ubatch, prev, idx);
+
+    if (defer != nullptr) {
+        // gathered by the worker while the scheduler launches the graph; rows a draft already read for in the
+        // background are not read again
+        std::vector<int32_t> need = model.can_prefetch.count(model.per_layer_tok_embd)
+            ? static_cast<const llama_model_qwen4exp &>(model).take_unread(idx) : std::vector<int32_t>();
+        defer->submit(idx.data(), idx.size(), std::move(need));
+        return;
+    }
 
     if (stage) {
         stage->gather(model.stream_of(model.per_layer_tok_embd), idx.data(), idx.size());
@@ -1740,6 +1768,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
+    ple_inp->n_rows = n_heads * n_tokens;
+
+    // Basalt's deferred PLE gather (decode/verify/batch_execution.cpp, run_slot_segs): a verify's rows are gathered
+    // while its graph is launched, and the graph waits for them before the PLE layer (build_ple_defer). Here a worker
+    // reads them through the mapping (llama-host-rows.h). Small ubatches only: a prompt's thousands of rows are read by
+    // the CPU split's threads. On since its run on the card; LLAMA_PLE_DEFER=0 turns it off.
+    static const bool defer_on = [] {
+        const char * e = getenv("LLAMA_PLE_DEFER");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    constexpr int64_t defer_max_tokens = 16;
+    if (defer_on && n_tokens <= defer_max_tokens && !model.is_streamed(model.per_layer_tok_embd) && sched != nullptr) {
+        int il_ple = -1;
+        for (int il = 0; il < n_layer && il_ple < 0; ++il) {
+            il_ple = hparams.is_ple(il) ? il : -1;
+        }
+        ggml_backend_dev_t dev = il_ple >= 0 ? model.dev_layer(il_ple) : nullptr;
+        ggml_backend_t backend = nullptr;
+        for (int i = 0; dev != nullptr && i < ggml_backend_sched_get_n_backends(sched) && backend == nullptr; ++i) {
+            ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+            backend = ggml_backend_get_device(b) == dev ? b : nullptr;
+        }
+        llama_host_rows * defer = backend != nullptr
+            ? static_cast<const llama_model_qwen4exp &>(model).ple_defer(sched, dev) : nullptr;
+        // the device must run the wait (a probe, not in the graph)
+        ggml_tensor * probe = defer != nullptr && ple_inp->n_rows <= defer->max_rows()
+            ? ggml_host_input_copy(ctx0, nullptr, defer->desc(), hparams.ple_head_dim * n_heads, n_tokens) : nullptr;
+        if (probe != nullptr && ggml_backend_supports_op(backend, probe)) {
+            ple_inp->defer = defer;
+            ple_inp->sched = sched;
+            ple_defer_hi      = defer->desc();
+            ple_defer_backend = backend;
+            res->add_input(std::move(ple_inp));
+            return nullptr;
+        }
+    }
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
@@ -1764,6 +1828,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     cb(emb, "ple_embd", -1);
 
     return emb;
+}
+
+// the rows build_inp_ple deferred: the device waits for the worker's hand-off once `after` is computed and copies
+// them (Basalt's wait_flag_ge and copy_from_mapped before the PLE layer), then scales them as build_inp_ple does
+ggml_tensor * llama_model_qwen4exp::graph::build_ple_defer(ggml_tensor * after) {
+    GGML_ASSERT(ple_defer_hi != nullptr && ple_defer_backend != nullptr);
+    ggml_tensor * emb = ggml_host_input_copy(ctx0, after, ple_defer_hi, hparams.ple_head_dim * hparams.ple_n_heads, n_tokens);
+    ggml_backend_sched_set_tensor_backend(sched, emb, ple_defer_backend);
+    if (model.per_layer_tok_embd_s) {
+        emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+    }
+    cb(emb, "ple_embd", -1);
+
+    return emb;
+}
+
+llama_host_rows * llama_model_qwen4exp::ple_defer(ggml_backend_sched_t sched, ggml_backend_dev_t dev) const {
+    std::lock_guard<std::mutex> lock(ple_defer_mutex);
+    if (!ple_defer_tried) {
+        ple_defer_tried = true;
+        std::string why;
+        constexpr int64_t max_tokens = 16; // build_inp_ple's defer_max_tokens
+        ple_defer_rows = llama_host_rows::create(dev, per_layer_tok_embd, (int64_t) hparams.ple_n_heads * max_tokens, why);
+        if (ple_defer_rows) {
+            LLAMA_LOG_INFO("%s: the PLE rows of ubatches of up to %d tokens are gathered while their graph is launched\n",
+                    __func__, (int) max_tokens);
+        } else {
+            LLAMA_LOG_WARN("%s: the PLE rows are gathered before the graph is launched: %s\n", __func__, why.c_str());
+        }
+    }
+    if (!ple_defer_rows || !ple_defer_rows->bind(sched)) {
+        return nullptr;
+    }
+    return ple_defer_rows.get();
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_ple(
