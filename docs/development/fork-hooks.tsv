@@ -476,3 +476,7 @@ moe-stream	tests/CMakeLists.txt	(file)	test-moe-cache-loan	1	required	the CPU te
 moe-stream	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_LOAN_REFILL	1	required	the opt-in trade-and-refill around the ring's lend (design d)
 moe-stream	src/basalt/CMakeLists.txt	(file)	serve/loan_moves\.cpp	1	required	Basalt's loan rules compiled into llama-basalt-port
 basalt-build	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml-basalt-prompt-attn	1	required	design b: Basalt's QSA prompt attention compiled, not linked (the link check takes it)
+host-timing	src/llama-context.cpp	(file)	LLAMA_HOST_TIMING	1	required	the switch of P9's host-time split (Basalt port design a, 2026-12-13)
+host-timing	src/llama-context.cpp	llama_context::process_ubatch	host_t\.	1	required	the phases of a ubatch of more than one token
+host-timing	src/llama-context.cpp	(file)	host_t\.prep_ms	1	required	the batch's preparation in decode
+host-timing	src/llama-context.h	(file)	struct host_timing	1	required	

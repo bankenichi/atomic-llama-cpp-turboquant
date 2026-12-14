@@ -921,7 +921,7 @@ trace at the start of K2 unless the row says otherwise:
 | P6 | Dense BF16 and its input converts | ~130 ms | ~8 ms | **not tried yet** (Qwen4 chain step: the converts, 74 ms) |
 | P7 | Hyper-connections and norms | ~410 ms | ~165 ms | **not tried yet** (Qwen4 chain step) |
 | P8 | Expert copies per 16k prompt (after step 4): 44.8 GB against 10.5 GB. Bus time at the fork's measured rate of 34.7 GB/s (44.8 GB in 1,292 ms of copies, of which 1,069 ms run under kernels and 223 ms do not; this row gave only the 223 ms before) | 1,292 ms | ~300 ms at the fork's rate (Basalt's own trace: 9.1 GiB in 413 ms, 23.7 GB/s) | **critical path** (design d): the copies alone are above the ~990 ms target, so once the kernels fall below ~1.3 s they bound the prompt. Cache side coded (the loan rules, opt-in `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the ring's lend, not measured); the chunk's buffers in lent slots (design d steps 2 and 3) not tried yet |
-| P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step; design a) |
+| P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step; design a: step 2 is P14 and the 53 ms of synchronizations). The 113 ms are split by phase with `LLAMA_HOST_TIMING=1` (coded, opt-in, not measured: batch preparation, graph build, the scheduler's reset and allocation, inputs, compute call, outputs; "P9's host work, split by phase" in design a); the change goes to the largest part once measured |
 | P10 | Launches (after step 4) | 19,850 | 6,643 | tracked per step (fused chains remove launches) |
 | P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |
 | P12 | The server's checkpoint pieces: llama-server cuts a prompt so that context checkpoints land `4 + n_ubatch` and 4 tokens before its end (upstream PR 20288), so the 16k fixture runs as 4,096 x3, **29**, 4,092, **4** tokens. The 29-token piece is below the stream size and takes the per-layer path: 40 rounds of router, id copy, a wait, and its routed experts (2.7 GiB) copied on the compute stream with nothing beside them: 173 ms (85 ms of copies, 51 ms of kernels, 38 ms idle). The 4-token piece takes the hosted op, with the last checkpoint: 54 ms (13 ms of kernels) | ~225 ms | none (no checkpoints) | **change plan written** ("P12 to P14" below): Basalt's routed-only staging for pieces below 2,048 tokens. Not coded: its ring reuse and copies ahead need a run on the card to be shown safe. One deferred run with `--ctx-checkpoints 0` sizes the whole checkpoint cost |
@@ -1041,7 +1041,21 @@ region is a node whose output feeds 2 to 4 branches that meet at one join, every
 branches of at most 16 nodes and 64 MiB outputs), applies the safety rule of point 2 and logs one line per distinct
 graph; it launches nothing differently. `tests/test-stream-plan.cpp` checks on the CPU the region search, the
 data-dependency edges, a reuse conflict (a main-stream node placed over the bytes a side node still reads), a
-side-side write conflict and the fix of both. Next: the launch on several streams (points 1 and 3), on the card.
+side-side write conflict and the fix of both.
+
+**Order after step 1 (run-69 ruling).** Step 2 is P14 and the 53 ms of stream synchronizations: the input copies queued
+on the compute stream without the blocking wait (point 3), and the synchronizations the scheduler makes between splits
+that its edges can replace. The side-branch launch (point 1 on several streams) is written only if the stream-plan log
+on the card shows regions whose size pays for the events (its run is in the deferred table).
+
+**P9's host work, split by phase.** The 113 ms of host work outside CUDA calls per 16k prompt is measured by function
+before anything is changed for it: `LLAMA_HOST_TIMING=1` (fork addition in `llama-context.cpp`, opt-in, not measured)
+logs, when the context is freed, the main thread's time per ubatch of more than one token in six parts: the batch's
+preparation in `decode` (up to its first ubatch, with the scheduler's reserve), graph build, the scheduler's reset and
+allocation, the inputs (with the streamed table's prefetch), the compute call, and the outputs after it. Graph build,
+allocation and preparation make no CUDA calls, so their times are host work as they stand; for the compute call and
+the inputs the trace's CUDA-call time inside them is taken off. The streamer thread's own issue time is in its exit
+log line ("ms per layer issuing"). The change goes to the largest part once the run gives it.
 
 **Measurements** (deferred rows): `GGML_CUDA_GRAPH_OPT=1` alone on the pack; the plan on and off: wall, kernel sum,
 launches per ubatch, the idle breakdown of P9, prefill at 16k and 64k, KLD identical. CPU test: plan construction and
@@ -1375,6 +1389,7 @@ excluded):
 | `test-backend-ops -b CUDA0 -o MOE_BLOB` without and with `GGML_CUDA_BASALT_ON=mmqprompt` (the 8-bit prompt cases, the GGUF layout among them), then on the pack with `GGML_CUDA_BASALT_LOG=1`: expert ms per ubatch (default MMQ, `mmqprompt`, `a4prompt`), 16k and 64k prefill, KLD at 4,096 tokens (must stay at the floor), one column each | design c (P1) | 20 |
 | `LLAMA_MOE_CACHE_LOAN_REFILL=1` against unset on the best prefill row (`--moe-stream`, `--moe-host-op`): a 16k prompt then 64 decode tokens, twice; the exit log's loan line, decode tok/s of the first 16 tokens after the prompt and of the next 48, the hosted MoE's hit rate after the prompt, the prompt's wall (the trades' cost), outputs identical at temperature 0 | design d, the cache side (P8) | 10 |
 | The owed KV table on the pack at 16k, one row per cache: F16, q8_0, q4_0 without and with `--kv-tail 1024 --kv-head 128`, turbo4, `-ctk q8_0 -ctv q5_1`: KLD against F16, KV MiB, prefill and decode tok/s; Basalt's `--kv int8` and `--kv q4_0` on its own engine for the same columns | design b, step 1 (P5; decides the q4_0 reader and the turbo4 variant) | 25 |
+| `LLAMA_HOST_TIMING=1` on the best prefill row, a 16k prompt, with the nsys trace of the same run: the exit log's six parts per ubatch, the CUDA-call time inside the compute call and the inputs from the trace, the streamer's issue time from its log line | design a, P9's split | 5 |
 
 ### Round K: where the work without the card stands (hand-off, 2026-12-13)
 
@@ -1385,16 +1400,14 @@ the loan rules on the MoE cache's residency table (design d's cache side, `LLAMA
 ring's lend; the P8 row now gives the copies' whole bus time, 1,292 ms per 16k prompt, and d is on the critical path).
 Design d's steps 2 and 3 (the chunk's buffers in the lent slots) need the card. Basalt's prompt attention compiled (design b,
 its mode-4 reader of q4_0 blocks; not linked), with the answer for the fork's turbo4 cache in the owed comparisons and
-the owed KV table's run in the table above; its glue waits for that run.
+the owed KV table's run in the table above; its glue waits for that run. Design a's additions: P9's host work split by
+phase (design a, `LLAMA_HOST_TIMING=1`, with its run above) and the order after step 1 (P14 and the stream
+synchronizations next; the side-branch launch only if the stream-plan log shows regions that pay for the events).
 Design e's chain cost (D3) is written ("What a draft costs" in design e) with its
 run in the table above; its code (the chain graph kept across drafts, then the device-side stop) waits for that run.
-Next, in this order:
-
-1. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
-   scheduler allocation and reserve, llama-side batch preparation, the streamer thread), with the run that measures it
-   in the table above and a change for the largest part once known; step 2 becomes P14 and the 53 ms of stream
-   synchronizations; the side-branch launch is written only if the stream-plan log on the card shows regions whose size
-   pays for the events.
+Next, all on the card: the deferred runs above in one batch, then from their results the design d steps 2 and 3
+(the chunk's buffers in the lent slots), design b's glue (q4_0 first), design a's step 2 (P14 and the stream
+synchronizations) and the change for P9's largest part, and design e's chain graph.
 
 ## Not yet ported
 

@@ -417,6 +417,10 @@ llama_context::llama_context(
         }
     }
 
+    if (const char * e = getenv("LLAMA_HOST_TIMING"); e != nullptr && atoi(e) != 0) {
+        host_t.on = true;
+    }
+
     {
         const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
         cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
@@ -765,6 +769,9 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (host_t.on && host_t.n_ubatch > 0) {
+        host_t.report();
+    }
     for (auto & ev : nextn_ev) {
         if (ev) {
             ggml_backend_event_free(ev);
@@ -2107,6 +2114,15 @@ llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_t
     return &(mtp_chain_cache[key] = std::move(e));
 }
 
+void llama_context::host_timing::report() const {
+    const double nu = n_ubatch > 0 ? n_ubatch : 1;
+    const double nd = n_decode > 0 ? n_decode : 1;
+    LLAMA_LOG_INFO("llama_context: host timing (LLAMA_HOST_TIMING): %d ubatches of more than one token in %d decodes; "
+        "per decode: batch preparation %.2f ms; per ubatch: graph build %.2f ms (%d reused), scheduler reset and "
+        "allocation %.2f ms, inputs %.2f ms, compute call %.2f ms, outputs %.2f ms\n",
+        n_ubatch, n_decode, prep_ms/nd, build_ms/nu, n_reused, alloc_ms/nu, set_ms/nu, compute_ms/nu, out_ms/nu);
+}
+
 void llama_context::mtp_chain_reuse_stats::report() {
     std::string why;
     for (const auto & [k, v] : miss) {
@@ -2366,12 +2382,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool chain_stats = chain_stats_on && cparams.mtp_chain_n > 0;
     const int64_t t_cs0 = chain_stats ? ggml_time_us() : 0;
 
+    // LLAMA_HOST_TIMING (fork): the phases of a ubatch of more than one token
+    const bool host_on = host_t.on && ubatch.n_tokens > 1;
+    const int64_t t_h0 = host_on ? ggml_time_us() : 0;
+    int64_t t_hb = t_h0; // after the graph build
+
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
         if (chain_stats) {
             mtp_chain_rs.reused++;
+        }
+        if (host_on) {
+            host_t.n_reused++;
         }
     } else {
         if (chain_stats) {
@@ -2396,6 +2420,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (host_on) {
+            t_hb = ggml_time_us();
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -2406,6 +2434,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const int64_t t_cs1 = chain_stats ? ggml_time_us() : 0;
+    const int64_t t_ha  = host_on ? ggml_time_us() : 0; // after the scheduler's reset and allocation
 
     // set the input data for the input tensors
     {
@@ -2425,8 +2454,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const int64_t t_cs2 = chain_stats ? ggml_time_us() : 0;
+    const int64_t t_hs  = host_on ? ggml_time_us() : 0; // after the inputs
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+
+    if (host_on) {
+        const int64_t t_hc = ggml_time_us();
+        host_t.n_ubatch++;
+        host_t.build_ms   += (t_hb - t_h0) / 1000.0;
+        host_t.alloc_ms   += (t_ha - t_hb) / 1000.0;
+        host_t.set_ms     += (t_hs - t_ha) / 1000.0;
+        host_t.compute_ms += (t_hc - t_hs) / 1000.0;
+    }
 
     if (chain_stats) {
         const int64_t t_cs3 = ggml_time_us();
@@ -2737,6 +2776,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // LLAMA_HOST_TIMING (fork): the batch's preparation, up to its first ubatch
+    const bool host_on = host_t.on && batch_inp.tokens.size() > 1;
+    const int64_t t_d0 = host_on ? ggml_time_us() : 0;
+
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                 __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
@@ -2988,6 +3031,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    if (host_on) {
+        host_t.n_decode++;
+        host_t.prep_ms += (ggml_time_us() - t_d0) / 1000.0;
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -3018,6 +3066,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const int64_t t_po = host_on ? ggml_time_us() : 0; // LLAMA_HOST_TIMING: the outputs start
 
         if (chain_e) {
             // the per-step argmax rows, mapped to tokens in get_mtp_chain_ids()
@@ -3226,6 +3275,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+        }
+
+        if (host_on && ubatch.n_tokens > 1) {
+            host_t.out_ms += (ggml_time_us() - t_po) / 1000.0;
         }
 
         n_outputs_prev += n_outputs;

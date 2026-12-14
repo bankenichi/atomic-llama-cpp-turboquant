@@ -550,6 +550,18 @@ private:
     };
     mtp_chain_reuse_stats mtp_chain_rs;
 
+    // P9 of the Basalt port (design a), fork addition: with LLAMA_HOST_TIMING=1 the main thread's time by phase for the
+    // ubatches of more than one token, logged when the context is freed: the batch's preparation in decode (up to the
+    // first ubatch, with the scheduler's reserve), graph build, the scheduler's reset and allocation, the inputs, the
+    // compute call, and the outputs after it
+    struct host_timing {
+        bool   on = false;
+        int    n_ubatch = 0, n_decode = 0, n_reused = 0;
+        double prep_ms = 0, build_ms = 0, alloc_ms = 0, set_ms = 0, compute_ms = 0, out_ms = 0;
+        void report() const;
+    };
+    host_timing host_t;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
