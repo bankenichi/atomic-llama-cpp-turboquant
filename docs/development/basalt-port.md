@@ -2377,8 +2377,59 @@ grow the KV. Three blockers, read from the load and the refusals:
    that floor, so it is refused. This blocker goes away once 1 and 2 return their VRAM to the cache: at the daily
    configuration's 5,031 slots, the grow to 64k (about 300 MiB of KV) leaves the cache far above 896.
 
-Next: blockers 1 and 2 in code, checked on the CPU backend (the reserved sizes at the backed cells, the logits equal
-before and after a re-reserve). The card job measures the single-configuration row first, then the split rows.
+Done without the card (2026-12-14, the card in the owner's use):
+
+1. **Blocker 1: `--ubatch-fit-cells N` (f0986b822, opt-in).** The compute buffers are reserved at two corners: a full
+   ubatch at N cells, and an `n_ubatch x N / n_ctx`-token ubatch at all cells. The larger size of each buffer is kept.
+   - Each batch is measured by its cells: the highest used cell plus the batch, on a 256 grid. A batch whose cells
+     pass N runs in ubatches of `n_ubatch x N / cells` tokens, on a 256-token grid, so every graph fits the same
+     buffers.
+   - Logging: the load prints ON with the two corners, or OFF with the reason. Each batch that runs smaller prints a
+     line, and the context prints the total at exit.
+   - Origin: this is Basalt's prompt-chunk plan (`plan_lend`: a chunk sized by the bytes available, on a 256-token
+     grid), written as glue on the fork's ubatch split. Basalt's own buffers do not grow with the context, because its
+     prompt attention reads only the QSA-selected cells.
+   - CPU check, card hidden (`test-llama-archs --ubatch-fit` on llama, qwen35moe and qwen4exp):
+     - The logits of batches of 128, 96 and 1 tokens, with fit 64 at -ub 32, equal those at -ub 8 without the fit
+       (max |diff| 0). Two batches ran smaller on each model.
+     - The compute buffers shrink: llama dense from 4.01 to 2.13 MiB; the qwen4exp toy from 20.31 to 19.78 MiB (its
+       peak scales with the tokens).
+2. **Blocker 2: the draft's buffers.** The MTP draft context is made from the target's parameters, so it inherits the
+   fit. `--spec-draft-n-ubatch` (already in the fork) sets the draft's ubatch.
+3. **Estimates without the card.** `llama-fit-params --fit-print on` on the Swift pack at -c 524288 with q8_0 KV, the
+   card hidden. Two additions make the estimate match a server:
+   - `--n-outputs-max` (de961cf4f) applies the server's output limit. Without it the estimate counts a logit row per
+     prompt token: 3.9 GiB at ub 4096.
+   - `--spec-type draft-mtp` (f91a4731b) also estimates the MTP draft context.
+
+   Compute buffers in MiB. The KV is the same in every arm: 6,874 MiB for the target, 1,280 MiB for the draft.
+
+| Arm | Target | MTP draft | Sum |
+|---|---:|---:|---:|
+| daily configuration (-b 2048 -ub 512) | 1,060 | 1,030 | 2,090 |
+| daily configuration, `--ubatch-fit-cells 65536` | 360 | 352 | 712 |
+| -b 16384 -ub 4096 (`one4096`'s target) | 7,848 | not estimated | |
+| -b 16384 -ub 4096, fit 65536 | 1,560 | 1,385 | 2,945 |
+| the single configuration: -b 16384 -ub 4096, fit 65536, `--spec-draft-n-ubatch 512` | 1,560 | 352 | 1,912 |
+
+   Both contexts print the fit's ON line. These are CPU-backend estimates; the card job reads the real slots and peak.
+
+   If they hold, blocker 3 goes away. The single configuration's buffers are 178 MiB below the daily configuration's,
+   so its cache should hold about the daily configuration's 5,031 slots, far above the 896-slot stream floor.
+
+The card job is pending, in one batch with the layer-major rows:
+
+| Arm | Flags | Requests | What it answers |
+|---|---|---|---|
+| `S` | daily configuration + `-b 16384 -ub 4096 --moe-stream --ubatch-fit-cells 65536 --spec-draft-n-ubatch 512` | conv first and warm; 16k first and warm; 64k; conv again; 96k (past the fit) | the single-configuration row |
+| `S` + `--prompt-warmup` | as `S` | as `S`, without the 96k | the warm-up's own column |
+| daily configuration | as it is | as `S`, without the 96k | the decode baseline on the same build |
+| daily configuration + fit | `--ubatch-fit-cells 65536` | conv | what about 1.4 GB more cache is worth in decode |
+| KLD | the fit's smaller ubatches | one 8,192-token chunk | numerics; expected 0 |
+
+The fourth arm decides whether the prompt buffers should be lent from the cache only while a prompt runs, as Basalt
+does. Every fit arm asserts the ON line from both contexts. Basalt's reference row goes beside the results: conv
+297.8 / 327.7 tok/s; 64k document TTFT 3.77 s, then 275.3 / 296.6 tok/s; card peak 14,844 MiB.
 
 ## Not yet ported
 
@@ -2441,8 +2492,9 @@ Slips, with their count:
   cudart and cuBLAS (four runs the first time, one the second); on 2026-12-14 a CUDA-linked test was started twice
   under ctest without the toolkit's bin folder on PATH, and four "System Error ... was not found" dialogs reached the
   desktop. Fixed by the launcher above.
-- Python read from standard input against the rule (`python -`): 4, none ran anything (the third had an empty
-  script; the fourth, 2026-12-14, also empty, hung on its interpreter and was stopped).
+- Python read from standard input or written by a heredoc, against the rule (`python -`, a .py file only through the
+  editor): 5. None ran anything. The third had an empty script. The fourth (2026-12-14) was also empty; it hung on its
+  interpreter and was stopped. The fifth (2026-12-14) was a helper written by a heredoc, deleted unused.
 - An opt-in switch measured while it never ran: 1. Row 4b's first job (its lm2 and lm4 arms and their KLD of 0) ran
   the piece order. The context's gate excluded models with per-layer embeddings without a line, and the MoE cache read
   the switch's variable on its own and widened its ring, so the arms measured the piece order with a wider ring and the
