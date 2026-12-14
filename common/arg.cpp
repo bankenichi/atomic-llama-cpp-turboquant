@@ -4486,9 +4486,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-cum"},
         {"--no-spec-draft-cum"},
-        string_format("MTP drafts: Basalt's cumulative rule picks how many drafts a window keeps (the product of the drafts' "
-                      "acceptance rates by probability bin against a per-request threshold) instead of --spec-draft-p-min "
-                      "(default: %s)", params.speculative.draft.draft_cum ? "enabled" : "disabled"),
+        string_format("MTP and DFlash2 drafts: Basalt's cumulative rule picks how many drafts a window keeps (the product of "
+                      "the drafts' acceptance rates by probability bin, each drafter's own bins, against a per-request "
+                      "threshold) instead of --spec-draft-p-min (default: %s)",
+                      params.speculative.draft.draft_cum ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.speculative.draft.draft_cum = value;
         }

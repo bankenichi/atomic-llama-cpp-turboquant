@@ -2144,6 +2144,39 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // --spec-draft-cum on a DFlash2 head: one window state per sequence (the DFlash2 bins) and the rule's use counters,
+    // printed every 256 windows (the rows a window offered to the verify, against n_max)
+    using cum2_seq = common_mtp_cum_seq<basalt::core::DraftCumAdapt>;
+    bool                  dflash2_cum = false;
+    std::vector<cum2_seq> cum2;
+    int64_t cum2_windows = 0, cum2_offered = 0, cum2_kept = 0, cum2_cut = 0, cum2_accepted = 0;
+
+    // the walk's draft of probability p: false when the cumulative rule ends the window before it
+    bool cum2_offer(llama_seq_id seq_id, float p) {
+        if (!dflash2_cum || seq_id < 0 || (size_t) seq_id >= cum2.size()) {
+            return true;
+        }
+        cum2_offered++;
+        if (!cum2[seq_id].offer(p)) {
+            cum2_cut++;
+            return false;
+        }
+        cum2_kept++;
+        return true;
+    }
+    void cum2_report() {
+        if (!dflash2_cum || ++cum2_windows % 256 != 0) {
+            return;
+        }
+        float th = 0.0f;
+        for (const auto & c : cum2) {
+            th = std::max(th, c.adapt.th());
+        }
+        LOG_INF("draft-dflash2 cumulative rule: %" PRId64 " windows, %.2f drafts kept a window of %d (%" PRId64
+                " cut early), %.2f accepted a window, threshold %.3f\n", cum2_windows,
+                (double) cum2_kept / cum2_windows, params.n_max, cum2_cut, (double) cum2_accepted / cum2_windows, th);
+    }
+
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     bool is_dspark = false;
     bool prompt_lookup = false;
@@ -2310,6 +2343,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+
+        // --spec-draft-cum on a DFlash2 head (Basalt port, DFlash2 row e): Basalt's cumulative rule with the DFlash2 bin
+        // table (core/draft_cum.hpp, DraftCumTable::Dflash2: its acceptance over 76,100 verified DFlash2 windows) keeps
+        // draft j while the product of the bins' acceptance over drafts 0..j stays at or above the request's threshold,
+        // so a window ends where its joint chance decays instead of always verifying n_max drafts. The greedy and the
+        // sampled walk; not the beam walk (LLAMA_DFLASH2_BEAM_WIDTH)
+        dflash2_cum = is_dflash2 && this->params.draft_cum;
+        if (dflash2_cum) {
+            cum2.assign(n_seq, cum2_seq(basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Dflash2)));
+            LOG_INF("%s: draft-dflash2: Basalt's cumulative draft rule ON (the DFlash2 bins, base threshold %.3f, at most "
+                    "%d drafts a window)%s\n", __func__, basalt::core::draft_cum_base(), this->params.n_max,
+                    selector_beam_width > 1 ? "; not with the beam walk, which keeps its own window" : "");
+        }
         char lilicorr_meta[32] = {};
         lilicorr_top_k = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
                 ? std::atoi(lilicorr_meta) : 0;
@@ -2512,6 +2558,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 return false;
             }
             state = {};
+            // an empty window starts where the target is (common_speculative_draft_window_plan_make): a reset plans
+            // no truncate and no discard, so its origin is the plan's
+            if (plan.truncate_from < 0 && plan.discard == 0) {
+                state.origin = plan.origin;
+            }
         }
 
         if (plan.truncate_from >= 0) {
@@ -3074,6 +3125,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 std::vector<float>   probs;
                 std::vector<int32_t> sorted_idx;
 
+                // --spec-draft-cum: a new window of this sequence
+                const bool cum_on = dflash2_cum && (size_t) seq_id < cum2.size();
+                if (cum_on) {
+                    cum2[seq_id].begin();
+                }
+
                 int32_t predecessor = 0;
                 for (int32_t i = 1; i < (is_dflash2 ? n_block_tokens : params.n_max + 1); ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -3082,7 +3139,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     predecessor = (int32_t) std::distance(scores,
                             std::max_element(scores, scores + top_k));
-                    if (params.p_min > 0.0f || sample) {
+                    if (params.p_min > 0.0f || sample || cum_on) {
                         // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                         probs.resize(top_k);
                         float sum = 0.0f;
@@ -3114,7 +3171,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 break;
                             }
                         }
-
+                    }
+                    // the cumulative rule reads the picked draft's probability (the argmax's when greedy)
+                    if (cum_on && !cum2_offer(seq_id, probs[predecessor])) {
+                        break;
+                    }
+                    if (sample) {
                         auto & q = dp.result_q->emplace_back();
                         q.reserve(top_k);
                         for (int32_t k = 0; k < top_k; ++k) {
@@ -3129,6 +3191,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (sample) {
                         dp.result_q->clear();
                     }
+                    if (cum_on) {
+                        cum2[seq_id].discard(); // dropped before verification: not observed
+                    }
+                }
+                if (cum_on && !result.empty()) {
+                    cum2_report();
                 }
                 continue;
             }
@@ -3209,7 +3277,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        // --spec-draft-cum: the window's verdict moves the request's threshold (DraftCumAdapt::observe), unless it was
+        // another drafter's window (common_mtp_cum_seq::accept)
+        if (dflash2_cum && seq_id >= 0 && (size_t) seq_id < cum2.size()) {
+            if (!is_other && !cum2[seq_id].probs.empty()) {
+                cum2_accepted += std::min<int64_t>(n_accepted, (int64_t) cum2[seq_id].probs.size());
+            }
+            cum2[seq_id].accept(n_accepted, is_other);
+        }
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || !awaiting_verification[seq_id]) {
             return;
         }
@@ -3288,7 +3364,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return false;
         }
         const auto & state = windows[seq_id];
-        return target_pos == 0 ||
+        // an empty window starts wherever the target resumes (common_speculative_draft_window_plan_make)
+        return target_pos == 0 || state.next == 0 ||
             (target_pos >= state.origin && (int64_t) target_pos <= (int64_t) state.origin + state.next);
     }
 };
@@ -5487,6 +5564,17 @@ bool common_speculative_draft_window_plan_make(
         cur = {};
     }
 
+    // An empty window (its checkpoint discarded as contradictory, a new slot)
+    // starts where the target is: the drafter's first steps there read no
+    // earlier positions, which its own window fills again as the target goes
+    // on. Before, the span past an empty window could not be mapped (a 151k
+    // read that resumed the target at a cached 12,347 turned the drafter off
+    // for the whole request).
+    if (cur.next == 0 && target_begin != cur.origin) {
+        plan.reset = true;
+        cur = { target_begin, 0 };
+    }
+
     const int64_t absolute_next = (int64_t) cur.origin + cur.next;
     if (absolute_next > std::numeric_limits<llama_pos>::max() ||
             target_begin < cur.origin || target_begin > absolute_next) {
@@ -5617,11 +5705,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
     }
 
-    // --spec-draft-cum is read only by the MTP drafter: say so instead of ignoring it silently
+    // --spec-draft-cum is read by the MTP drafter and a DFlash2 head (its own bin table): say so instead of ignoring it
+    // silently (a draft-dflash config whose head is not DFlash2 says so at its own load: no ON line)
     if (params.draft.draft_cum) {
         for (const common_speculative_config & config : configs) {
-            if (config.type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
-                LOG_WRN("%s: --spec-draft-cum applies only to draft-mtp; '%s' ignores it\n", __func__,
+            if (config.type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP && config.type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
+                    config.type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+                LOG_WRN("%s: --spec-draft-cum applies only to draft-mtp and DFlash2 heads; '%s' ignores it\n", __func__,
                         common_speculative_type_to_str(config.type).c_str());
             }
         }

@@ -104,6 +104,25 @@ static void test_draft_window() {
                 state, 0, 1, capacity, reserve, chunk, plan) && plan.reset,
             "position-zero rebuild did not reset the private window");
 
+    // an empty window (a discarded checkpoint) starts where the target resumes, forward or back
+    {
+        common_speculative_draft_window_state empty;
+        require(common_speculative_draft_window_plan_make(
+                    empty, 12347, 512, capacity, reserve, chunk, plan) &&
+                    plan.reset && plan.origin == 12347 && plan.local_begin == 0 && plan.local_end == 512 &&
+                    plan.truncate_from < 0 && plan.discard == 0,
+                "an empty window did not start at the target's resume position");
+        common_speculative_draft_window_state empty_at = { 500, 0 };
+        require(common_speculative_draft_window_plan_make(
+                    empty_at, 100, 8, capacity, reserve, chunk, plan, 512) &&
+                    plan.reset && plan.origin == 100 && plan.local_begin == 0 && !plan.rebuild,
+                "an empty window did not move back to the target's position");
+        common_speculative_draft_window_state same = { 300, 0 };
+        require(common_speculative_draft_window_plan_make(
+                    same, 300, 8, capacity, reserve, chunk, plan) && !plan.reset && plan.origin == 300,
+                "an empty window at the target's position was reset");
+    }
+
     // a draft KV that cannot shift: a rollover keeps the newest keep_max positions (rebuilt at local zero)
     {
         constexpr llama_pos keep = 512;
