@@ -913,15 +913,15 @@ trace at the start of K2 unless the row says otherwise:
 
 | # | Component | Fork | Basalt | State |
 |---|---|---:|---:|---|
-| P1 | Routed NVFP4 experts (kernels) | ~820 ms | ~165 ms | **done, opt-in** (`a4prompt`, Basalt's `moe_fp4`: 147 → 46 ms a ubatch with both opt-ins); the default stays on ggml-cuda's MMQ, as Basalt's FP4 activations sit at KLD 0.055 against a floor of 0.019. An 8-bit-activation NVFP4 path is **not tried yet** (next after the scheduler step) |
+| P1 | Routed NVFP4 experts (kernels) | ~820 ms | ~165 ms | **done, opt-in** (`a4prompt`, Basalt's `moe_fp4`: 147 → 46 ms a ubatch with both opt-ins); the default stays on ggml-cuda's MMQ, as Basalt's FP4 activations sit at KLD 0.055 against a floor of 0.019. An 8-bit-activation NVFP4 path is **not tried yet** (design c below) |
 | P2 | Dense int8 projections | 310 ms | 125 ms | **done, opt-in** (`i8prompt`, Basalt's `i8::gemm`: 96 → 51 ms a ubatch); default **blocked** on numerics: Basalt rounds a token's activations under one scale (KLD 0.025 against the floor 0.019; `src/prefill/i8_gemm.cu`) |
 | P3 | Dense FP8 projections | ~245 ms | 19 ms | **done** (`fp8prompt` default, at the floor); the FP8 activation quantization (amax and quantize passes, ~180 ms in the trace) that Basalt fuses into `hc_read` is **not tried yet** (Qwen4 chain step) |
 | P4 | Gated DeltaNet | ~360 ms | ~70 ms | **done** (step 4, Basalt's `gdn_recurrence`, default: kernels -232 ms, wall -172 ms per 16k, prefill +7 % / +6 % at 16k / 64k, KLD at the floor) |
-| P5 | Attention (QSA) | ~340 ms | ~190 ms | **not tried yet** (Qwen4 chain step, with the KV layout comparison below) |
+| P5 | Attention (QSA) | ~340 ms | ~190 ms | **not tried yet** (Qwen4 chain step, with the KV layout comparison below; design b) |
 | P6 | Dense BF16 and its input converts | ~130 ms | ~8 ms | **not tried yet** (Qwen4 chain step: the converts, 74 ms) |
 | P7 | Hyper-connections and norms | ~410 ms | ~165 ms | **not tried yet** (Qwen4 chain step) |
-| P8 | Expert copies: 42.4 GB against 10.5 GB; time with no kernel running (after step 4) | 223 ms | | **not tried yet** (step 3, the chunking; decided after the scheduler step) |
-| P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step) |
+| P8 | Expert copies: 42.4 GB against 10.5 GB; time with no kernel running (after step 4) | 223 ms | | **not tried yet** (step 3, the chunking with slot lending; design d) |
+| P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step; design a) |
 | P10 | Launches (after step 4) | 19,850 | 6,643 | tracked per step (fused chains remove launches) |
 | P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |
 | P12 | The server's checkpoint pieces: llama-server cuts a prompt so that context checkpoints land `4 + n_ubatch` and 4 tokens before its end (upstream PR 20288), so the 16k fixture runs as 4,096 x3, **29**, 4,092, **4** tokens. The 29-token piece is below the stream size and takes the per-layer path: 40 rounds of router, id copy, a wait, and its routed experts (2.7 GiB) copied on the compute stream with nothing beside them: 173 ms (85 ms of copies, 51 ms of kernels, 38 ms idle). The 4-token piece takes the hosted op, with the last checkpoint: 54 ms (13 ms of kernels) | ~225 ms | none (no checkpoints) | **change plan written** ("P12 to P14" below): Basalt's routed-only staging for pieces below 2,048 tokens. Not coded: its ring reuse and copies ahead need a run on the card to be shown safe. One deferred run with `--ctx-checkpoints 0` sizes the whole checkpoint cost |
@@ -938,7 +938,7 @@ Decode (conv fixture; Basalt 294.7 tok/s at about 2.6 tokens a verify step):
 | # | Component | Fork | Basalt | State |
 |---|---|---:|---:|---|
 | D1 | Verify step at ~3.5 rows | ~9.0 ms | ~8.8 ms with its drafting | **done** (K1: window GEMMs, grouped experts, int8 rows) |
-| D2 | Tokens gained a step (the draft window and rule) | | ~2.6 | **not tried yet** (round C) |
+| D2 | Tokens gained a step (the draft window and rule) | | ~2.6 | **not tried yet** (design e; the device-side stop is round C) |
 | D3 | Drafting cost per step | | | **not tried yet** (not measured apart from the step) |
 
 Owed comparisons:
@@ -959,6 +959,211 @@ Owed comparisons:
   the kernels and written here with the reason. The exact tail stays a separate small pass.
 - **Page-locked host mapping**: how many MiB `GGML_CUDA_REGISTER_HOST=1` locks on the pack (the loader's warning, the
   harness's per-row figure; the Task Manager note is in the page-locking section above).
+
+### Round K: designs, written before their code
+
+Each design says what Basalt does, what the fork has, the change, what is ported unchanged against what is glue or a
+fork addition, the risks and the measurements. Basalt references are to its v0.7.2 sources; "port" means the source is
+copied with a provenance header and changed only where the fork's types or buffers differ.
+
+#### a. Scheduler: streams and overlap
+
+**Basalt.** A prompt chunk runs its kernels on one compute stream (`m.cs`, `src/models/qwen4exp/prefill/state.hpp`) and
+keeps three other streams for work that never shares a buffer with a running kernel: the expert copies (`m.copy`, a
+ring of `ring_slots(T)` blobs, `common.hpp`), the dequantizer (`m.dq_s`: `dq_done[s]` is recorded when slot s's FP16
+weights exist and the compute stream waits on it; `dq_free[s]` after the slot's last GEMM, and the dequantizer waits on
+it before writing s again) and the CPU expert pool's uploads (`m.cpu_s` with `cpu_ev_in`, `cpu_ev_x`, `cpu_gev`). The
+grouping tables live in mapped page-locked memory, so no small copy queues behind the ring's blobs. The host waits only at
+a chunk's end (`run.cpp` `cudaStreamSynchronize(m.cs)` and `(m.copy)`) and, below the stream-all size, once per layer
+for the routing (`routing.cpp`). Measured (P11): the kernels themselves do not overlap; what overlaps is copies and a few
+small kernels beside the big ones.
+
+**Fork.** ggml's scheduler runs a graph's splits in order and synchronizes a backend before copying a split's inputs
+(`ggml-backend.cpp` `ggml_backend_sched_compute_splits`). The CUDA backend has one stream per context plus upstream's
+`concurrent_events` (`ggml-cuda.cu` `ggml_backend_cuda_graph_optimize`, `graph.cuh` `ggml_cuda_concurrent_event`): with
+`GGML_CUDA_GRAPH_OPT=1` and CUDA graphs on, a fan-out of exactly three from a node named `attn_norm` (Q, K, V) runs on
+three streams, joined at the first node that needs two of them; branches are interleaved so the allocator does not
+reuse their memory, and `is_valid()` checks for overlapping writes at launch time, dropping the plan if any. The fork's
+prefill ring (`llama-moe-cache.cpp`, `moe_cache_streamer`) already copies experts on its own stream, ordered by events;
+the compute thread waits on the host only until the streamer thread has *issued* a layer's copies
+(`stream_phase` -> `wait_issued`). The step 4 trace puts 279 ms of GPU idle per 16k prompt on the host side (P9):
+host work outside CUDA calls 113 ms, waits on the ring's issue 75, stream synchronizations 53, registrations 24 (P13),
+launches 20, copy calls 12.
+
+**Change.** A stream plan per graph, built in `graph_optimize` where `concurrent_events` are built now, behind
+`GGML_CUDA_STREAM_PLAN=1` (off by default):
+1. Generalize `concurrent_events` from the named QKV fan-out to any fork/join region the dependency analysis finds, with
+   a size rule from P11: only branches whose kernels are small (below a byte and FLOP bound) go beside the main stream.
+   On the pack that is the router of the next layer beside the attention half, the GDN state commits, the indexer's
+   small kernels beside the KV writes.
+2. The allocator-safety rule, checked when the plan is built (after the allocator has placed the graph, before any
+   launch), not at launch: two nodes on different streams with no happens-before path between them must not touch
+   overlapping bytes (one's output against the other's inputs or output, views resolved to their base). A violation
+   either gets an event edge or removes the node from the side stream; the plan records which. The same rule covers a
+   queued copy whose source the allocator may reuse (P14): the next writer of that region gets an edge behind the
+   copy's event.
+3. P14 as a plan case: CUDA's `cpy_tensor_async` accepts a source in a CUDA host buffer; the copy is queued on the
+   split's stream, its event becomes the edge of rule 2, and the scheduler stops synchronizing both backends for it.
+4. CUDA graphs: a captured graph may contain several streams when every stream's work is issued by the capturing thread
+   and joined back before capture ends (events recorded inside the capture become graph edges; upstream's QKV plan does
+   this). The ring's copies are issued by the streamer thread and stay outside any capture, so prompt graphs that
+   stream stay uncaptured, as today; decode graphs can carry the plan.
+5. The ring's issue waits (75 ms): the streamer issues ahead by the ring's depth, so the compute thread waits only when
+   the ring is full; the plan does not change that, it is listed so the measurement separates it.
+
+**Ported against glue.** Nothing of the plan is Basalt source: Basalt has no graph scheduler, its streams are written
+by hand per kernel. Ported are the rules (the dequantizer's two-event slot rule, the grouping tables in mapped memory)
+where the fork adopts them; the plan builder, the safety check and the `cpy_tensor_async` extension are fork additions
+in upstream-owned files (`ggml-cuda.cu`, `graph.cuh`, `ggml-backend.cpp`), each with a hook row.
+
+**Risks.** A missed edge is a silent race (wrong output only under some timings): hence the build-time check, a CPU unit
+test of it, and compute-sanitizer racecheck on the card. More events per graph cost launch time (the plan must pay for
+itself: 20 ms of launches today). Windows' WDDM batches submissions, so a side stream may start later than on Linux.
+Outputs do not change (the same kernels in the same order per stream), so KLD must be identical, not only within noise.
+
+**Measurements** (deferred rows): `GGML_CUDA_GRAPH_OPT=1` alone on the pack; the plan on and off: wall, kernel sum,
+launches per ubatch, the idle breakdown of P9, prefill at 16k and 64k, KLD identical. CPU test: plan construction and
+the overlap check on synthetic graphs (a listed overlap must be refused or edged; disjoint branches must stay parallel).
+
+#### b. Prompt attention against KV layouts
+
+**Basalt.** Four KV formats (`include/basalt/models/qwen4exp/kernels/kv_stream.hpp` `KvFormat`): FP16; int8 (`k_q`,
+`v_q` codes with an FP16 scale per 64 values, `k_scale`); q4_0 (`block_q4_0`, 144 bytes per cell and head, values
+Walsh-Hadamard-rotated before quantization, `kernels/kv_q4.cu` with `fwht256.cuh`); k8v5 (`block_q8_0_kv` K,
+`block_q5_1_kv` V, `kv_k8v5.cu`); plus an NVFP4 form in the third attention kernel. QSA picks the blocks a query reads
+with an indexer (`native_qsa_indexer.cu`, `qsa_select*.cu`, `qsa_topk_part.cu`; pages of 4 cells, all KV heads, K and
+V); the prompt kernel is `qsa_prompt_attn.cu` with its body included once per shape. Its q4_0 mode (KV_MODE 4,
+`qsa_prompt_attn_body.inc` line 40) reads each block's codes as exact int8 (code - 8) and applies the block's FP16
+scale in FP32; the caller rotates q and un-rotates the output. That is the owner's "native integer 4-bit read" already
+written: no FP16 tiles.
+
+**Fork.** KV types F16, q8_0, q4_0 (plus the turbo types and PQ2_0M), the exact tail (`--kv-tail`, `--kv-head`), and
+FlashAttention kernels that for a quantized cache at prompt widths convert K and V to FP16 first
+(`fattn-common.cuh`, `need_f16_K` / `need_f16_V`), then run the FP16 MMA kernel. The fork's QSA (`use_sparse` in the
+same launcher, the indexer from the GGUF keys `indexer_*`) reads through that path.
+
+**Change, in order.** (1) The owed table (the "Owed comparisons" above) first: Basalt int8, fork q8_0, q4_0 with and
+without the tail, F16. (2) If q4_0 is slower than the int8 cache on the ported attention: port Basalt's mode-4 reader as
+a reader over the fork's q4_0 blocks (the block layout is the same `block_q4_0`). Decision: a reader over q4_0, not a
+new cache type, because the blocks are bit-identical to what Basalt's reader takes; the only difference is the
+rotation. Basalt rotates before quantizing; the fork's q4_0 does not, so the reader runs without the q/output rotation,
+and a rotated variant is a second step (a `q4_0` cache written through the fork's existing WHT op, `GGML_OP_TURBO_WHT`,
+with the rotation recorded in the cache). (3) Basalt's int8 layout as a fork KV type only if the table shows its
+attention cannot be bridged from q8_0 (q8_0 has a scale per 32: the reader would apply two scales per 64-value tile, a
+glue change in the tile loader, not a new type). (4) The exact tail: Basalt has none; the fork keeps it as a separate
+small pass over the exact slots after the ported kernel, merged by the softmax's running max and sum (the same merge the
+fork's FA uses for its tail today), so the ported kernel itself is unchanged.
+
+**Ported against glue.** Ported: `qsa_prompt_attn.cu` and its body (mode 4, then int8 if needed), the indexer kernels
+if the fork's sparse path is replaced. Glue: the launch from ggml's `FLASH_ATTN_EXT` (the cache's strides and the page
+table from the fork's KV cells), the tail pass (fork addition). QSA assumptions to check before the port: Basalt's
+pages are 4 cells with all heads; the fork's cells are per stream and per layer, so the reader takes the fork's strides
+(`kv_cells.cuh` `kv_head` already takes a cell stride).
+
+**Risks.** Rotation: a reader without it has q4_0's plain error (worse KLD than Basalt's rotated q4_0). Shapes: the body
+is instantiated per (heads, head size), so the pack's shapes come first. The tail merge must keep the max/sum order to
+stay batch-invariant.
+
+**Measurements.** The owed table; then the reader on and off: prompt attention ms per ubatch, prefill 16k / 64k,
+decode, KLD.
+
+#### c. NVFP4 routed experts at prompt width with 8-bit activations
+
+**Basalt.** Basalt has its own MMQ (`src/prefill/mmq/`, derived from llama.cpp's MMQ) with an NVFP4 instance
+(`instances/mmq_nvfp4.cu`: Basalt's tile loader, llama.cpp's per-16 scale dot) and a fused SwiGLU-and-quantize pass
+(`quantize_swiglu.cu`, "the SwiGLU with the scale tails"). The expert walk (`src/models/qwen4exp/prefill/experts.hpp`)
+takes FP4 tensor cores with FP4 activations (`fp4_l`, the `moe_fp4` path the fork ported as `a4prompt`) only when the
+pack's scale tails are present and the chunk has at least `FP4_MIN_TOKENS` = 1,024 tokens (`prefill/layout.hpp`); otherwise NVFP4 experts go through
+the MMQ instance with 8-bit (q8_1) activations, read in place from the blobs and grouped by expert (`use_mmq`, the
+grouping tables in mapped memory).
+
+**Fork.** The default is ggml-cuda's MMQ for NVFP4 over the expert ids (MUL_MAT_ID), with q8_1 activations: the same
+numerics class as Basalt's MMQ row (KLD at the floor), at about 820 ms per 16k against Basalt's ~165 ms (P1). The
+opt-in `a4prompt` is Basalt's FP4 path (KLD 0.055).
+
+**Change.** Port Basalt's MMQ instance for NVFP4 and its grouped expert walk (the frame that already runs `moe_fp4`
+in the fork, `basalt-experts`), so the 8-bit path uses the same in-place blob reads, the same grouping and the fused
+SwiGLU-quantize as Basalt's; keep ggml-cuda's MMQ as the fallback. If Basalt's MMQ instance cannot read the fork's
+NVFP4 GGUF blocks unchanged (the per-16 scales and the per-tensor scale), the alternative is a variant on `moe_fp4`'s
+frame that quantizes activations to int8 per 32 instead of FP4 and runs the FP4 weights through the int8 path. GGUF
+types: `GGML_TYPE_NVFP4` (upstream) for the weights; MXFP4 has an instance too (`mmq_mxfp4.cu`) and gets the same port
+if the pack's fallbacks use it.
+
+**Ported against glue.** Ported: `mmq_nvfp4.cu` with the `src/prefill/mmq/` headers it needs (already a llama.cpp
+derivative under MIT; the provenance keeps both), `quantize_swiglu.cu`. Glue: the dispatch from MUL_MAT_ID (the ids and
+the blob views the fork's expert banks give), the switch (a new `GGML_CUDA_BASALT_OFF` name, `mmqprompt`).
+
+**Risks.** Two MMQs in one binary (symbol clashes: the Basalt one stays in its namespace, as the `basalt_` ggml prefix
+did). The scale tails: a GGUF NVFP4 tensor has no tail; the port must take the per-tensor scale from where the fork
+stores it.
+
+**Measurements.** Expert ms per ubatch (default MMQ, ported MMQ, `a4prompt`), prefill 16k / 64k, KLD (must stay at the
+floor), as one column per row.
+
+#### d. Chunking with slot lending
+
+**Basalt.** A prompt runs in chunks of `chunk_len(at)` tokens (`run.hpp`: the chunk size, except a shorter first chunk
+when `head` is set). The chunk's buffers are carved from device memory the expert cache lends: `Prefill::init` and
+`relayout(chunk, borrow, borrow_bytes)` (`prefill.hpp`) lay every buffer out over the top slots of the cache, which are
+refilled after the prompt; a request lends only the slots its prompt needs (`serve/prompt.cpp` `part_slots`,
+`bytes_needed(g, ss, chunk)`); at start-up a chunk that does not fit is retried one size smaller, down to 512 tokens. The
+16k chunk is funded by those lent slots, not by a standing compute buffer.
+
+**Fork.** The ubatch (4,096 on the best row) is the chunk; its compute buffer is reserved at load for the largest
+ubatch and stays allocated; the stream ring takes `n_buf` layers of cache slots for the prompt's duration (already a
+loan).
+
+**Change.** A 16k ubatch whose compute buffer is lent by the MoE cache: (1) the cache gives a contiguous range of top
+slots for a prompt (it marks them empty in its residency table and refills them after, as Basalt does); (2) a CUDA
+buffer over that range (a buffer whose memory the backend does not own; glue in `ggml-cuda.cu`); (3) the scheduler for
+prompt graphs allocates its CUDA compute buffer there, a second scheduler keeping the decode graphs' buffers (llama-context,
+fork addition). The size comes from the reserve of the 16k graph, as Basalt's `bytes_needed`.
+
+**Ported against glue.** Nothing ported unchanged: Basalt's lending is its own allocator. The rule (lend the top slots,
+refill after, lend only what the prompt needs, fall back one size smaller) is taken; the code is fork glue in
+`llama-moe-cache.cpp`, `llama-context.cpp` and `ggml-cuda.cu`.
+
+**Risks.** The refill after the prompt costs bus time (decode's first tokens read from the host until it is done); two
+schedulers double the graph reserve work; a lent region must never be written by a decode graph while the prompt runs
+(the cache's lock must cover it).
+
+**Measurements.** Prefill at 16k and 64k with ubatch 16k lent against 4,096, VRAM peak (14,995 MiB ceiling), the first
+decode tokens after a prompt (refill cost), KLD unchanged.
+
+#### e. The drafter
+
+**Basalt.** The pack carries the drafter: `mtp/dense`, `mtp/dense.index`, `mtp/experts`, `mtp/draft_vocab`
+(`include/basalt/models/qwen4exp/decode/mtp.hpp` `MtpFiles`), a draft head and one MTP layer with its own experts; a
+chain runs up to `kMtpChainMax` = 16 drafts and a verify window holds at most `kVerifyMaxT` = 256 rows (`kernels/verify_kernels.hpp`). The draft rule
+(`include/basalt/core/draft_cum.hpp`): keep draft j while the product over i <= j of acc(p_i) stays at or above a
+threshold, acc being the acceptance rate the drafter's bin table gives a draft probability; the per-request threshold
+falls from the base as the request's drafts are accepted more often than the table predicts, and rises with the
+CPU-served expert bytes per slot (a pack that reads more experts from RAM pays more per verified token). Host and device
+evaluate the same products, so the device stops the chain where the host would. A DFlash2 block drafter has its own
+table.
+
+**Fork.** MTP / NextN heads from GGUF (`mtp-nextn`), the MTP draft vocabulary on `main` (`LLM_TENSOR_NEXTN_DRAFT_HEAD_IDS`,
+from Basalt's `mtp/draft_vocab`), `--spec-draft-auto` (adaptive draft length from measured costs), the n-gram drafts
+(`--spec-type ngram-*`), DFlash2 / DFly heads.
+
+**What is pack-only.** The drafter's weights in `.basalt` form (`mtp/*`; the fork loads them only through the `.basalt`
+loader) and the DFlash2 drafter of the pack. Not pack-only: the rule. It needs only each draft's probability and the
+bin table, both available to a GGUF MTP head, so it applies to every model the fork drafts for; the bin tables are per
+drafter (a GGUF MTP head needs its own calibration, as Basalt's DFlash2 table was measured over 76,100 windows).
+
+**Change.** Port `draft_cum.hpp` (the rule and the per-request threshold) unchanged; glue it into the fork's speculative
+loop as a draft-length policy beside `--spec-draft-auto` (the auto tuner decides the window's cost model, the rule which
+drafts to keep). The device-side early stop (the conditional draft graph) is round C. The n-gram path stays as is (it
+has no probabilities for the rule).
+
+**Ported against glue.** Ported: `draft_cum.hpp` / `.cpp` with its MTP table. Glue: the policy hook in
+`common/speculative.cpp` and the calibration tool for a GGUF head's table (fork addition).
+
+**Risks.** The MTP table was tuned for Basalt's drafter on the pack; on another head it proposes too few or too many
+drafts until calibrated. Outputs stay exact (only what is proposed changes).
+
+**Measurements.** Tokens accepted per step and decode tok/s on the conv fixture: rule on and off, beside
+`--spec-draft-auto`, one column each (D2, D3).
 
 ### Round K: P12 to P14, the prompt's host-side costs
 
