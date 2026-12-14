@@ -2264,6 +2264,33 @@ Rows owed (jobs ready: `rb_kld`, then `rb_rows`):
 - **Round C:** the draft window and the device-side stop of the draft rule (the host-side rule is in: `--spec-draft-cum`),
   vision lending, parked conversations.
 
+## Process notes
+
+Rules for the agent's runs, recorded as they were set (2026-12-14):
+
+- While the card is in other use nothing runs on it: no queue job, no test with `--gpu`, no trace, no speed or KLD
+  run; those wait in the pending list. CPU-side tests may run, CUDA-linked ones too, only with every CUDA device hidden
+  from the process (`CUDA_VISIBLE_DEVICES=-1`: an invalid first index hides all devices; an empty value cannot be passed
+  on Windows) and an argument `--gpu` refused. Checked with `nvidia-smi --query-compute-apps` during a run
+  (2026-12-14: `test-backend-sched`, polled 4 times, never on the card; it skips its cases without a non-CPU backend,
+  so its run with the card is in the pending list).
+- Every exe the agent starts goes through one launcher (a local tool): it sets the Windows error mode to
+  `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX` (0x8003) before the child starts, so a
+  missing DLL comes back as exit code 0xC0000135 in the log, never as a dialog, and it puts the CUDA toolkit's
+  `bin\x64` and `bin` folders first on PATH. Children inherit the mode (checked through `cmd /c` and Python's
+  `subprocess`); ctest does not (a test under ctest reads 0x0000), so the launcher refuses ctest and tests run as
+  their exes. Without a mode flag it also refuses anything that links the CUDA backend (an exe beside `ggml-cuda.dll`,
+  a path into a CUDA build tree).
+- A process the agent started that is left behind a dialog is ended; processes it did not start are not touched.
+
+Slips, with their count:
+
+- Missing CUDA runtime DLLs: 3. Twice queued runs failed at their start because a frozen copy of the build lacked
+  cudart and cuBLAS (four runs the first time, one the second); on 2026-12-14 a CUDA-linked test was started twice
+  under ctest without the toolkit's bin folder on PATH, and four "System Error ... was not found" dialogs reached the
+  desktop. Fixed by the launcher above.
+- Python read from standard input against the rule (`python -`): 2, both stopped at once, neither ran anything.
+
 ## Reviews
 
 - Round 1 (profiles, MTP draft vocabulary): [`reviews/2026-12-basalt-port--claude-sonnet-5.5.md`](reviews/2026-12-basalt-port--claude-sonnet-5.5.md).
