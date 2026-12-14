@@ -2287,9 +2287,14 @@ Slips, with their count:
 
 - Missing CUDA runtime DLLs: 3. Twice queued runs failed at their start because a frozen copy of the build lacked
   cudart and cuBLAS (four runs the first time, one the second); on 2026-12-14 a CUDA-linked test was started twice
+- A job holds an arm only if its result can change a decision; a baseline measured today on an earlier build is reused
+  when the expected difference is far above the build-to-build spread, and ABAB runs only for gains within a few %.
+- One job serves several rows: one baseline arm, then one arm per change (a second pass only for arms within 5 % of
+  it), KLD bases kept on disk under a name of their settings and build, and the free figures recorded in every run.
   under ctest without the toolkit's bin folder on PATH, and four "System Error ... was not found" dialogs reached the
   desktop. Fixed by the launcher above.
-- Python read from standard input against the rule (`python -`): 2, both stopped at once, neither ran anything.
+- Python read from standard input against the rule (`python -`): 3, none ran anything (the third had an empty
+  script).
 
 ## Reviews
 
