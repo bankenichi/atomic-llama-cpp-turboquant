@@ -1286,6 +1286,25 @@ static void llama_graph_mem_report(ggml_cgraph * gf, ggml_backend_sched_t sched,
                 __func__, at_peak[k].first / 1048576.0, t->name, ggml_op_desc(t), ggml_type_name(t->type),
                 t->ne[0], t->ne[1], t->ne[2], t->ne[3], s.birth, s.last);
     }
+    // LLAMA_GRAPH_MEM_REPORT=2: the largest tensors anywhere in the graph, live at the peak or not (the cells x tokens
+    // tensors of a prompt graph show by a dimension of the reserve's cells)
+    static const int level = [] { const char * e = getenv("LLAMA_GRAPH_MEM_REPORT"); return e ? atoi(e) : 0; }();
+    if (level >= 2) {
+        std::vector<std::pair<size_t, const ggml_tensor *>> all;
+        for (const auto & [t, s] : spans) {
+            all.emplace_back(s.bytes, t);
+        }
+        std::sort(all.begin(), all.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        LLAMA_LOG_WARN("%s: %s, %u tokens: the largest of the %zu tensors in the graph\n", __func__, ggml_backend_name(backend),
+                n_tokens, all.size());
+        for (size_t k = 0; k < all.size() && k < 32; ++k) {
+            const ggml_tensor * t = all[k].second;
+            const span & s = spans.at(t);
+            LLAMA_LOG_WARN("%s:   %8.1f MiB  %-32s %-12s %-5s [%" PRId64 ", %" PRId64 ", %" PRId64 ", %" PRId64 "] nodes %d-%d\n",
+                    __func__, all[k].first / 1048576.0, t->name, ggml_op_desc(t), ggml_type_name(t->type),
+                    t->ne[0], t->ne[1], t->ne[2], t->ne[3], s.birth, s.last);
+        }
+    }
 }
 
 void llama_context::sched_new(const sched_params & params) {
@@ -3476,6 +3495,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
+    }
+
+    // the card's budget at run time (llama_elastic_kv::guard): a prompt batch reads the free memory first, decode
+    // steps every LLAMA_ELASTIC_GUARD_EVERY calls
+    if (elastic_guard_on && elastic_kv) {
+        std::string err;
+        if (!elastic_kv->guard(batch_inp.tokens.size() > 16, err)) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+        }
     }
 
     // LLAMA_HOST_TIMING (fork): the batch's preparation, up to its first ubatch; a batch of one token (a draft's) has
@@ -6417,6 +6445,48 @@ bool llama_context::elastic_settle() {
         return false;
     }
     return true;
+}
+
+bool llama_context::vram_settle_final(llama_context * other) {
+    // what the switches set since the contexts were made allocates now, before the free memory is read (a drafter's
+    // taps make the target reserve its graphs again at its first batch otherwise, past the settle)
+    sched_reserve();
+    if (other != nullptr && other != this) {
+        other->sched_reserve();
+    }
+    bool ok = elastic_settle();
+
+    ggml_backend_dev_t dev = elastic_kv ? elastic_kv->dev : model.dev_output();
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return ok;
+    }
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    const int64_t reserve = (int64_t) cparams.vram_reserve_mib << 20;
+    if (elastic_kv) {
+        const char * e = getenv("LLAMA_ELASTIC_GUARD");
+        elastic_guard_on = e == nullptr || atoi(e) != 0;
+    }
+    const char * guard = !elastic_kv ? "" : elastic_guard_on
+        ? "; the guard is ON (before every prompt batch and every 64 decode calls, below the reserve the expert cache gives "
+          "slots back)"
+        : "; the guard is OFF (LLAMA_ELASTIC_GUARD=0)";
+    if ((int64_t) free < reserve) {
+        LLAMA_LOG_ERROR("%s: %lld MiB of VRAM free with everything loaded on %s: %lld MiB BELOW the %lld MiB reserve%s\n",
+            __func__, (long long) (free >> 20), ggml_backend_dev_name(dev), (long long) ((reserve - (int64_t) free) >> 20),
+            (long long) (reserve >> 20), guard);
+        return false;
+    }
+    // stderr, as the elastic manager's lines: a server's log drops the library's info lines below -lv 4
+    std::fprintf(stderr, "%s: %lld MiB of VRAM free with everything loaded on %s (reserve %lld MiB, %lld MiB card)%s\n",
+        __func__, (long long) (free >> 20), ggml_backend_dev_name(dev), (long long) (reserve >> 20),
+        (long long) (total >> 20), guard);
+    std::fflush(stderr);
+    return ok;
+}
+
+bool llama_vram_settle_final(llama_context * ctx, llama_context * ctx_other) {
+    return ctx == nullptr || ctx->vram_settle_final(ctx_other);
 }
 
 uint64_t llama_context::elastic_room_wanted(int64_t positions) const {

@@ -221,29 +221,77 @@ static int ggml_cuda_op_offload_min_batch() {
 // most of it) went to system memory, and this says so once per allocation, with what to do about it. Allocations
 // under 4 MiB are not checked. (The video memory manager can also move memory between the card and system memory
 // later, which no allocation-time check sees; the process's shared GPU memory in Windows' counters shows that.)
+// Fork: GGML_CUDA_VRAM_TRACE=1 names the device memory a process takes, for the card's budget (a model that shares the
+// card with a desktop keeps a reserve free, so whatever it allocates after its load has to be known): every pool growth
+// and every device allocation of 1 MiB or more prints its size, the op being computed when it happened (or "outside a
+// graph"), and the device's free memory before and after; every graph compute whose free memory dropped by 1 MiB or
+// more prints the drop and how much of it the lines above explain (the rest is the driver's or a library's: CUDA graph
+// instances, cuBLAS, a kernel's own scratch, the WDDM accounting). Off by default; one stderr line per event.
+static bool ggml_cuda_vram_trace_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_VRAM_TRACE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static thread_local const ggml_tensor * g_cuda_vram_node   = nullptr; // the node being computed
+static thread_local size_t              g_cuda_vram_logged = 0;       // bytes the trace logged since the graph began
+
+static void ggml_cuda_vram_trace_log(const char * what, int device, size_t size, size_t pool_total, size_t free_before,
+                                     size_t free_after) {
+    g_cuda_vram_logged += size;
+    const ggml_tensor * n = g_cuda_vram_node;
+    char pool[64] = "";
+    if (pool_total > 0) {
+        snprintf(pool, sizeof(pool), " (pool now %.1f MiB)", pool_total / 1048576.0);
+    }
+    if (n != nullptr) {
+        fprintf(stderr, "vram-trace: CUDA%d %s +%.1f MiB%s at %s '%s' [%lld, %lld, %lld, %lld] (free %.0f -> %.0f MiB)\n",
+                device, what, size / 1048576.0, pool, ggml_op_desc(n), n->name, (long long) n->ne[0],
+                (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3], free_before / 1048576.0,
+                free_after / 1048576.0);
+    } else {
+        fprintf(stderr, "vram-trace: CUDA%d %s +%.1f MiB%s outside a graph (free %.0f -> %.0f MiB)\n", device, what,
+                size / 1048576.0, pool, free_before / 1048576.0, free_after / 1048576.0);
+    }
+    fflush(stderr);
+}
+
 struct ggml_cuda_placement_probe {
     size_t size = 0;
     size_t free_before = 0;
     bool   armed = false;
+    bool   traced = false;
 
     ggml_cuda_placement_probe(size_t size) : size(size) {
+        traced = ggml_cuda_vram_trace_on() && size >= (1u << 20);
 #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        size_t total = 0;
-        armed = size >= (4u << 20) && !ggml_cuda_unified_memory_enabled() &&
-                cudaMemGetInfo(&free_before, &total) == cudaSuccess;
-        if (!armed) {
-            (void) cudaGetLastError();
-        }
+        armed = size >= (4u << 20) && !ggml_cuda_unified_memory_enabled();
 #endif
+        if (armed || traced) {
+            size_t total = 0;
+            if (cudaMemGetInfo(&free_before, &total) != cudaSuccess) {
+                (void) cudaGetLastError();
+                armed  = false;
+                traced = false;
+            }
+        }
     }
 
-    void check(const char * what, int device) const {
-        if (!armed) {
+    void check(const char * what, int device, size_t pool_total = 0) const {
+        if (!armed && !traced) {
             return;
         }
         size_t free_after = 0, total = 0;
         if (cudaMemGetInfo(&free_after, &total) != cudaSuccess) {
             (void) cudaGetLastError();
+            return;
+        }
+        if (traced) {
+            ggml_cuda_vram_trace_log(what, device, size, pool_total, free_before, free_after);
+        }
+        if (!armed) {
             return;
         }
         const size_t dropped = free_before > free_after ? free_before - free_after : 0;
@@ -811,7 +859,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             CUmemGenericAllocationHandle handle;
             const ggml_cuda_placement_probe probe(reserve_size);
             CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
-            probe.check("CUDA pool growth", device);
+            probe.check("CUDA pool growth", device, pool_size + reserve_size);
 
             // map at the end of the pool
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
@@ -3873,6 +3921,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                g_cuda_vram_node = node; // GGML_CUDA_VRAM_TRACE's name for what this node allocates
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
@@ -4307,9 +4356,38 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
+    // GGML_CUDA_VRAM_TRACE: the free memory around the graph, against what the allocation lines explain
+    size_t vram_free_before = 0;
+    const bool vram_trace = ggml_cuda_vram_trace_on();
+    if (vram_trace) {
+        size_t total = 0;
+        if (cudaMemGetInfo(&vram_free_before, &total) != cudaSuccess) {
+            (void) cudaGetLastError();
+            vram_free_before = 0;
+        }
+        g_cuda_vram_logged = 0;
+    }
+
     ggml_cuda_mul_gathered_graph_begin();
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
     ggml_cuda_mul_gathered_graph_end();
+
+    g_cuda_vram_node = nullptr;
+    if (vram_trace && vram_free_before > 0) {
+        size_t free_after = 0, total = 0;
+        if (cudaMemGetInfo(&free_after, &total) != cudaSuccess) {
+            (void) cudaGetLastError();
+        } else if (free_after + (1u << 20) <= vram_free_before) {
+            fprintf(stderr, "vram-trace: CUDA%d graph of %d nodes (first '%s', last '%s')%s: free %.0f -> %.0f MiB (-%.1f), "
+                    "%.1f MiB of it logged above\n", cuda_ctx->device, cgraph->n_nodes,
+                    cgraph->n_nodes > 0 ? cgraph->nodes[0]->name : "", cgraph->n_nodes > 0 ? cgraph->nodes[cgraph->n_nodes - 1]->name : "",
+                    use_cuda_graph ? (cuda_graph_update_required ? ", captured" : ", replayed") : "",
+                    vram_free_before / 1048576.0, free_after / 1048576.0, (vram_free_before - free_after) / 1048576.0,
+                    g_cuda_vram_logged / 1048576.0);
+            fflush(stderr);
+        }
+        g_cuda_vram_logged = 0;
+    }
 
     return GGML_STATUS_SUCCESS;
 }

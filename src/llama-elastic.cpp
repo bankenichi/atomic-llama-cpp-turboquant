@@ -378,6 +378,66 @@ bool llama_elastic_kv::yield(std::string & e) {
     return true;
 }
 
+bool llama_elastic_kv::guard(bool force, std::string & e) {
+    if (!settled || cache == nullptr || !cache->elastic()) {
+        return true;
+    }
+    if (!force && ++guard_calls < LLAMA_ELASTIC_GUARD_EVERY) {
+        return true;
+    }
+    guard_calls = 0;
+    const int64_t r = room();
+    const int64_t g = (int64_t) std::max<size_t>(gran, 1);
+    if (r < 0) {
+        const int64_t mapped = (int64_t) cache->elastic_mapped();
+        const int64_t keep   = std::max<int64_t>(mapped - (-r + g - 1)/g*g, mapped - g*cache_spare_granules());
+        if (keep >= mapped) {
+            if (!guard_short) {
+                LLAMA_ELASTIC_LOG("guard: VRAM: %lld MiB free, %lld MiB below the %lld MiB reserve, and the expert cache is "
+                    "at its floor (%lld slots): nothing left to give\n", (long long) ((r + reserve) >> 20),
+                    (long long) (-r >> 20), (long long) (reserve >> 20), (long long) cache->elastic_live());
+                guard_short = true;
+            }
+            return true;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (drain) {
+            drain();
+        }
+        const int64_t before = cache->elastic_live();
+        if (!cache->elastic_shrink(keep, e)) {
+            return false;
+        }
+        n_guard_yields++;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ms_moves += ms;
+        LLAMA_ELASTIC_LOG("guard: VRAM: %lld MiB free, below the %lld MiB reserve: the expert cache yields %lld -> %lld slots "
+            "(%.0f MiB), %lld MiB free now, in %.1f ms\n", (long long) ((r + reserve) >> 20), (long long) (reserve >> 20),
+            (long long) before, (long long) cache->elastic_live(), (mapped - (int64_t) cache->elastic_mapped())/1048576.0,
+            (long long) ((room() + reserve) >> 20), ms);
+        return true;
+    }
+    guard_short = false;
+    // the room is back: only after the guard gave slots, and once it is past the hysteresis
+    if (n_guard_yields > n_guard_regrows && r >= (LLAMA_ELASTIC_GUARD_HYST_MIB << 20) &&
+        cache->elastic_mapped() < cache->elastic_full()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t before = cache->elastic_live();
+        const int64_t mapped = (int64_t) cache->elastic_mapped();
+        if (!cache->elastic_grow((size_t) (mapped + r), e)) {
+            return false;
+        }
+        n_guard_regrows = n_guard_yields;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ms_moves += ms;
+        LLAMA_ELASTIC_LOG("guard: VRAM: %lld MiB free, %lld MiB above the %lld MiB reserve: the expert cache takes %lld -> "
+            "%lld slots (%.0f MiB) back, in %.1f ms\n", (long long) ((r + reserve) >> 20), (long long) (r >> 20),
+            (long long) (reserve >> 20), (long long) before, (long long) cache->elastic_live(),
+            ((int64_t) cache->elastic_mapped() - mapped)/1048576.0, ms);
+    }
+    return true;
+}
+
 int64_t llama_elastic_kv::ceiling() const {
     // kv_ceiling_side: the free VRAM above the reserve, plus what the cache's segments down to its floor pay for
     int64_t spare = room();
@@ -401,8 +461,9 @@ int64_t llama_elastic_kv::ceiling() const {
 }
 
 void llama_elastic_kv::log_stats() const {
-    LLAMA_ELASTIC_LOG("llama_elastic_kv: %llu grows, %llu releases, %llu cache regrows, %llu refused, %llu yields, peak "
-        "%lld cells, %.1f ms moving\n", (unsigned long long) n_grows, (unsigned long long) n_releases,
-        (unsigned long long) n_regrows, (unsigned long long) n_short, (unsigned long long) n_yields, (long long) peak_cells,
-        ms_moves);
+    LLAMA_ELASTIC_LOG("llama_elastic_kv: %llu grows, %llu releases, %llu cache regrows, %llu refused, %llu yields, %llu "
+        "guard yields, %llu guard regrows, peak %lld cells, %.1f ms moving\n", (unsigned long long) n_grows,
+        (unsigned long long) n_releases, (unsigned long long) n_regrows, (unsigned long long) n_short,
+        (unsigned long long) n_yields, (unsigned long long) n_guard_yields, (unsigned long long) n_guard_regrows,
+        (long long) peak_cells, ms_moves);
 }

@@ -74,6 +74,8 @@ struct llama_context {
     // the single configuration: see llama_ubatch_fit_batches
     uint64_t ubatch_fit_batches() const { return ub_fit_batches; }
     bool elastic_settle();
+    // the card's budget: see llama_vram_settle_final
+    bool vram_settle_final(llama_context * other);
     uint64_t elastic_room_wanted(int64_t positions) const;
 
     const llama_model   & get_model()   const;
@@ -416,6 +418,9 @@ private:
     // round B of the Basalt port (llama-elastic.h): the elastic KV's manager (after the memory and the MoE cache, so it
     // goes first)
     std::shared_ptr<llama_elastic_kv> elastic_kv;
+    // the run-time guard of the card's budget (llama_elastic_kv::guard): on from llama_vram_settle_final, unless
+    // LLAMA_ELASTIC_GUARD=0
+    bool elastic_guard_on = false;
     // a draft context (cparams.ctx_other) whose caches joined the target's manager: they leave it when the draft goes
     std::weak_ptr<llama_elastic_kv> elastic_peer;
     std::vector<llama_kv_cache *>   elastic_joined;

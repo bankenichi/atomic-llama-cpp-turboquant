@@ -38,6 +38,11 @@ constexpr int64_t LLAMA_ELASTIC_KV_FLOOR     = 32768; // kElasticKvBase: cells b
 constexpr int64_t LLAMA_ELASTIC_KV_GROW      = 16384; // kKvGrowCells: a solo session's grow step
 constexpr int64_t LLAMA_ELASTIC_KV_GRID      = 256;   // the cell grid of a grow's fallback (kv_fit's search)
 constexpr int64_t LLAMA_ELASTIC_RESERVE_MIB  = 1024;  // --vram-reserve-mib's default
+// the run-time guard (llama_elastic_kv::guard): a read every this many decode calls, a regrow once the free memory is
+// this far above the reserve (the fork's figures: a read costs tens of microseconds; the hysteresis keeps a desktop
+// that moves by a few tens of MiB from making the cache give and take slots back and forth)
+constexpr int64_t LLAMA_ELASTIC_GUARD_EVERY      = 64;
+constexpr int64_t LLAMA_ELASTIC_GUARD_HYST_MIB   = 256;
 
 // the backend's elastic buffers (ggml_backend_reg_get_proc_address), null when its device has none
 struct llama_elastic_api {
@@ -168,8 +173,14 @@ struct llama_elastic_kv {
 
     bool settled = false; // the cache took the VRAM above the reserve once (its warm start ran)
 
+    // the run-time guard's state (guard): how many decode calls since its last read, and whether it last found the card
+    // below the reserve with nothing left to give (logged once until the room is back)
+    int64_t guard_calls = 0;
+    bool    guard_short = false;
+
     // stats
     uint64_t n_grows = 0, n_releases = 0, n_short = 0, n_regrows = 0, n_yields = 0;
+    uint64_t n_guard_yields = 0, n_guard_regrows = 0;
     int64_t  peak_cells = 0;
     double   ms_moves   = 0.0;
 
@@ -203,6 +214,12 @@ struct llama_elastic_kv {
     // before its cache takes the rest): the cache gives its VRAM down to its floor back to the driver, the experts it
     // drops are what settle uploads again
     bool yield(std::string & err);
+    // the card's budget at run time (fork, 2026-12-14; the model shares the card with a desktop, whose memory moves, and
+    // with what the process allocates after its load: pool growth, graph instances): reads the device's free memory;
+    // below the reserve the cache gives back granules until it is back (down to its floor), and once the free memory is
+    // `hysteresis` above the reserve again after such a yield, the cache maps the room back (regrow). One stderr line per
+    // event. `force`: read now (a prompt batch); otherwise every LLAMA_ELASTIC_GUARD_EVERY calls
+    bool guard(bool force, std::string & err);
     void log_stats() const;
     // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
     int64_t ceiling() const;

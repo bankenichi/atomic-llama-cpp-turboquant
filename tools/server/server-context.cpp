@@ -2148,6 +2148,10 @@ private:
 
         warm_prompt_path();
 
+        // the card's budget: the last act of the load, after the draft, the slots' speculative state and the warm-up;
+        // below the reserve is an error line (the elastic guard then keeps the reserve while the server runs)
+        llama_vram_settle_final(ctx_tgt, ctx_dft);
+
         return true;
     }
 
@@ -3956,6 +3960,11 @@ private:
         int64_t cur[N_PART] = {};
         int64_t sum[N_PART] = {};
         int64_t n_draft = 0, n_acc = 0;
+        // the verify's time (target decode call + wait) by the step's drafts (DFlash2 row d: verify ms by window size)
+        static constexpr int N_WIN = 17;
+        int     cur_draft = 0;
+        int64_t win_us[N_WIN] = {};
+        int64_t win_n[N_WIN]  = {};
 
         step_timing() {
             const char * e = getenv("LLAMA_SERVER_STEP_TIMING");
@@ -3987,6 +3996,11 @@ private:
             for (int i = 0; i < N_PART; ++i) {
                 sum[i] += cur[i];
             }
+            {
+                const int w = std::min(std::max(cur_draft, 0), N_WIN - 1);
+                win_us[w] += cur[CALL] + cur[WAIT];
+                win_n[w]++;
+            }
             if (++n < every) {
                 return;
             }
@@ -4000,13 +4014,22 @@ private:
                 total += ms;
                 parts += string_format("%s%s %.3f", i == 0 ? "" : ", ", names[i], ms);
             }
+            std::string wins;
+            for (int w = 0; w < N_WIN; ++w) {
+                if (win_n[w] > 0) {
+                    wins += string_format("%s%d: %.3f (%d)", wins.empty() ? "" : ", ", w, win_us[w] / 1000.0 / win_n[w],
+                                          (int) win_n[w]);
+                }
+            }
             fprintf(stderr, "server step timing (LLAMA_SERVER_STEP_TIMING): %d steps with a verify, %.2f drafted and "
-                    "%.2f accepted a step; per step (ms): %s; total %.3f\n", n, (double) n_draft / n,
-                    (double) n_acc / n, parts.c_str(), total);
+                    "%.2f accepted a step; per step (ms): %s; total %.3f; verify ms by drafts (steps): %s\n", n,
+                    (double) n_draft / n, (double) n_acc / n, parts.c_str(), total, wins.c_str());
             fflush(stderr);
             n = 0;
             n_draft = n_acc = 0;
             std::fill(std::begin(sum), std::end(sum), 0);
+            std::fill(std::begin(win_us), std::end(win_us), 0);
+            std::fill(std::begin(win_n), std::end(win_n), 0);
         }
     };
     step_timing st_step;
@@ -5913,6 +5936,7 @@ private:
                 if (st_step.on()) {
                     st_step.add(step_timing::SAMPLE, ggml_time_us() - t_vs0);
                     st_step.verify   = true;
+                    st_step.cur_draft = (int) n_draft;
                     st_step.n_draft += (int64_t) n_draft;
                     st_step.n_acc   += (int64_t) accepted.size() - 1;
                 }

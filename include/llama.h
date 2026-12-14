@@ -1252,6 +1252,16 @@ extern "C" {
     LLAMA_API bool llama_elastic_yield (struct llama_context * ctx);
     LLAMA_API bool llama_elastic_settle(struct llama_context * ctx);
 
+    // the card's budget (fork): the last act of a load, after every context of the process exists (the target, a draft
+    // or MTP context, a projector) and any warm-up ran. Runs the scheduler reserves that switches set since the contexts
+    // were made (a drafter's taps change the target's graphs), settles the elastic MoE cache, reads the device's free
+    // memory and prints "N MiB of VRAM free with everything loaded"; false, with an error line, when N is below the
+    // reserve (--vram-reserve-mib). ctx_other: another context on the card whose pending reserve runs first, or null.
+    // From then on, with an elastic KV, a guard reads the free memory before every prompt batch and every 64 decode
+    // calls: below the reserve the MoE cache gives slots back, and takes them again once the room returns
+    // (LLAMA_ELASTIC_GUARD=0 turns the guard off) [EXPERIMENTAL]
+    LLAMA_API bool llama_vram_settle_final(struct llama_context * ctx, struct llama_context * ctx_other);
+
     // elastic KV: the bytes a batch reaching n_positions positions would take from the MoE cache (the KV's grow past the
     // free VRAM above the reserve); 0 when no grow is due, the room covers it or there is no elastic KV (Basalt's
     // slot_room_wanted) [EXPERIMENTAL]
