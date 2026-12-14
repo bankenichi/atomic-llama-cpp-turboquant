@@ -564,6 +564,16 @@ private:
         bool   on = false;
         int    n_ubatch = 0, n_decode = 0, n_reused = 0, every = 0;
         double prep_ms = 0, build_ms = 0, alloc_ms = 0, set_ms = 0, compute_ms = 0, out_ms = 0;
+        // round K3, D3: the same parts for the decodes of one token (a draft's), the device waits in synchronize, and
+        // why a graph was not reused (by the reason llm_graph_result::reuse_miss_reason gives)
+        int    n_ubatch1 = 0, n_decode1 = 0, n_reused1 = 0, n_sync = 0;
+        double prep1_ms = 0, build1_ms = 0, alloc1_ms = 0, set1_ms = 0, compute1_ms = 0, out1_ms = 0, sync_ms = 0;
+        std::map<std::string, int> miss, miss1;
+        std::map<std::string, double> set_by; // the inputs of the ubatches of more than one token, ms by input class
+        // graph_compute of a batched graph: the MoE cache's begin, the scheduler's compute call, its splits
+        int    n_graphs = 0, n_splits = 0;
+        double moe_ms = 0, sched_ms = 0;
+        bool mtp = false; // an MTP context (LLAMA_CONTEXT_TYPE_MTP): the line says "draft"
         void report() const;
     };
     host_timing host_t;

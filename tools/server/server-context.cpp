@@ -3867,6 +3867,96 @@ private:
     };
 #endif
 
+    // LLAMA_SERVER_STEP_TIMING=N (fork, Basalt port round K3, D3): the host time of the decode loop's steps that verify
+    // a draft, split by part in update_slots' order, on stderr every N such steps. "wait" is the host blocked on the
+    // device; "queue yield" is yield_to_queue's hand-off to its worker thread and back, outside the work it runs (no
+    // other part includes it); the parts add up to the step's time from the previous step's end
+    struct step_timing {
+        enum part { GAP, DRAFT, CKPT, BATCH, RENDER, CALL, WAIT, SPEC, DECODE_REST, SAMPLE, POST_REST, YIELD, N_PART };
+        int     every  = 0;
+        int     n      = 0;     // steps with a verify since the last line
+        bool    verify = false; // this step verified a draft
+        int64_t t_beg  = 0;
+        int64_t t_end  = 0;     // the previous step's end
+        int64_t cur[N_PART] = {};
+        int64_t sum[N_PART] = {};
+        int64_t n_draft = 0, n_acc = 0;
+
+        step_timing() {
+            const char * e = getenv("LLAMA_SERVER_STEP_TIMING");
+            every = e ? std::max(0, atoi(e)) : 0;
+        }
+        bool on() const { return every > 0; }
+        void add(part p, int64_t us) {
+            if (every > 0) {
+                cur[p] += us;
+            }
+        }
+        void begin() {
+            if (every == 0) {
+                return;
+            }
+            t_beg = ggml_time_us();
+            std::fill(std::begin(cur), std::end(cur), 0);
+            cur[GAP] = t_end > 0 ? t_beg - t_end : 0;
+            verify = false;
+        }
+        void end() {
+            if (every == 0) {
+                return;
+            }
+            t_end = ggml_time_us();
+            if (!verify) {
+                return;
+            }
+            for (int i = 0; i < N_PART; ++i) {
+                sum[i] += cur[i];
+            }
+            if (++n < every) {
+                return;
+            }
+            static const char * names[N_PART] = { "loop gap", "draft", "checkpoint", "batch build", "render",
+                "target decode call", "target wait", "draft-context process", "decode rest", "verify sampling",
+                "post rest", "queue yield" };
+            std::string parts;
+            double total = 0;
+            for (int i = 0; i < N_PART; ++i) {
+                const double ms = sum[i] / 1000.0 / n;
+                total += ms;
+                parts += string_format("%s%s %.3f", i == 0 ? "" : ", ", names[i], ms);
+            }
+            fprintf(stderr, "server step timing (LLAMA_SERVER_STEP_TIMING): %d steps with a verify, %.2f drafted and "
+                    "%.2f accepted a step; per step (ms): %s; total %.3f\n", n, (double) n_draft / n,
+                    (double) n_acc / n, parts.c_str(), total);
+            fflush(stderr);
+            n = 0;
+            n_draft = n_acc = 0;
+            std::fill(std::begin(sum), std::end(sum), 0);
+        }
+    };
+    step_timing st_step;
+
+    // yield_to_queue with LLAMA_SERVER_STEP_TIMING: the work's time goes to part p (N_PART: the work adds its own
+    // parts), the hand-off around it to YIELD
+    template <typename F>
+    void yield_timed(step_timing::part p, F && work) {
+        if (!st_step.on()) {
+            queue_tasks.yield_to_queue(std::forward<F>(work));
+            return;
+        }
+        int64_t t_w = 0;
+        const int64_t t0 = ggml_time_us();
+        queue_tasks.yield_to_queue([&]() {
+            const int64_t tw0 = ggml_time_us();
+            work();
+            t_w = ggml_time_us() - tw0;
+        });
+        if (p != step_timing::N_PART) {
+            st_step.add(p, t_w);
+        }
+        st_step.add(step_timing::YIELD, ggml_time_us() - t0 - t_w);
+    }
+
     // fill slot.inp_embd with the next rows of the audio stream
     // returns false if the slot has nothing to decode now
     bool slot_audio_step(server_slot & slot) {
@@ -3943,6 +4033,13 @@ private:
         }
 #endif
 
+        // LLAMA_SERVER_STEP_TIMING: the step's parts are taken until this guard ends it, on every return path
+        struct step_guard {
+            step_timing & s;
+            ~step_guard() { s.end(); }
+        } st_guard{st_step};
+        st_step.begin();
+
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
@@ -3973,7 +4070,14 @@ private:
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
+            const int64_t t_pd0 = st_step.on() ? ggml_time_us() : 0;
+            const int64_t y_pd0 = st_step.cur[step_timing::YIELD];
             pre_decode();
+            if (st_step.on()) {
+                // the batch build: pre_decode's time outside the draft, the checkpoints and the queue yield
+                st_step.add(step_timing::BATCH, ggml_time_us() - t_pd0 - st_step.cur[step_timing::DRAFT] -
+                            st_step.cur[step_timing::CKPT] - (st_step.cur[step_timing::YIELD] - y_pd0));
+            }
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -4027,8 +4131,21 @@ private:
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
+                const int64_t t_r0 = st_step.on() ? ggml_time_us() : 0;
                 batch.render(off, n_tokens);
+                const int64_t t_r1 = st_step.on() ? ggml_time_us() : 0;
+                st_step.add(step_timing::RENDER, t_r1 - t_r0);
+                int64_t st_in = 0; // LLAMA_SERVER_STEP_TIMING: the parts decode() takes itself
+                for (const auto p : { step_timing::CALL, step_timing::WAIT, step_timing::SPEC, step_timing::YIELD }) {
+                    st_in -= st_step.cur[p];
+                }
                 bool ok = decode(n_batch, off);
+                if (st_step.on()) {
+                    for (const auto p : { step_timing::CALL, step_timing::WAIT, step_timing::SPEC, step_timing::YIELD }) {
+                        st_in += st_step.cur[p];
+                    }
+                    st_step.add(step_timing::DECODE_REST, ggml_time_us() - t_r1 - st_in);
+                }
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -4051,7 +4168,13 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                const int64_t t_po0 = st_step.on() ? ggml_time_us() : 0;
+                const int64_t s_po0 = st_step.cur[step_timing::SAMPLE];
                 post_decode(n_tokens, off);
+                if (st_step.on()) {
+                    st_step.add(step_timing::POST_REST,
+                                ggml_time_us() - t_po0 - (st_step.cur[step_timing::SAMPLE] - s_po0));
+                }
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -4456,13 +4579,14 @@ private:
         int64_t t_draft_us = 0;
         if (!drafting.empty()) {
             const int64_t t_draft0 = ggml_time_us();
-            queue_tasks.yield_to_queue([&]() {
+            yield_timed(step_timing::DRAFT, [&]() {
                 common_speculative_draft(spec.get());
             });
             t_draft_us = ggml_time_us() - t_draft0;
         }
 
         // make checkpoints if needed
+        const int64_t t_ckpt0 = st_step.on() ? ggml_time_us() : 0;
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
@@ -4525,6 +4649,9 @@ private:
                 }
             }
         });
+        if (st_step.on()) {
+            st_step.add(step_timing::CKPT, ggml_time_us() - t_ckpt0); // with the draft context's sequence trim
+        }
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
@@ -5277,14 +5404,20 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         static const bool prefill_lean = [] { const char * e = getenv("LLAMA_MTP_PREFILL_LEAN"); return e && atoi(e) != 0; }();
-        queue_tasks.yield_to_queue([&]() {
+        yield_timed(step_timing::N_PART, [&]() {
+            const int64_t t_c0 = st_step.on() ? ggml_time_us() : 0;
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             // the MTP head's held prompt batch runs while this target batch computes (before the wait for outputs)
             if (ret == 0 && spec && prefill_lean && !common_speculative_flush_lean(spec.get(), batch.view)) {
                 SRV_ERR("%s", "failed to process speculative batch (lean flush)\n");
             }
+            const int64_t t_c1 = st_step.on() ? ggml_time_us() : 0;
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+            }
+            if (st_step.on()) {
+                st_step.add(step_timing::CALL, t_c1 - t_c0);
+                st_step.add(step_timing::WAIT, ggml_time_us() - t_c1);
             }
         });
 
@@ -5461,7 +5594,7 @@ private:
 
         if (spec_process) {
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
+            yield_timed(step_timing::SPEC, [&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -5669,6 +5802,7 @@ private:
 
             // verify and try to accept the draft
             {
+                const int64_t t_vs0 = st_step.on() ? ggml_time_us() : 0; // LLAMA_SERVER_STEP_TIMING: verify sampling
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
@@ -5693,6 +5827,13 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+
+                if (st_step.on()) {
+                    st_step.add(step_timing::SAMPLE, ggml_time_us() - t_vs0);
+                    st_step.verify   = true;
+                    st_step.n_draft += (int64_t) n_draft;
+                    st_step.n_acc   += (int64_t) accepted.size() - 1;
+                }
 
                 // live draft length: the window's outcome (a replay of its accepted part is not a new window)
                 if (!slot.spec_is_replay) {

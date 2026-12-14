@@ -27,6 +27,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <unordered_map>
 
 //
@@ -430,6 +431,7 @@ llama_context::llama_context(
     if (const char * e = getenv("LLAMA_HOST_TIMING"); e != nullptr && atoi(e) != 0) {
         host_t.on = true;
         host_t.every = atoi(e) > 1 ? atoi(e) : 0; // N > 1: the running totals every N decodes too (a decode loop)
+        host_t.mtp   = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
     }
 
     {
@@ -780,7 +782,7 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
-    if (host_t.on && host_t.n_ubatch > 0) {
+    if (host_t.on && (host_t.n_ubatch > 0 || host_t.n_ubatch1 > 0)) {
         host_t.report();
     }
     for (auto & ev : nextn_ev) {
@@ -1185,7 +1187,14 @@ void llama_context::synchronize() {
     }
     sync_pending = false;
 
+    const int64_t t_sy0 = host_t.on ? ggml_time_us() : 0; // LLAMA_HOST_TIMING (round K3, D3): the device wait
+
     ggml_backend_sched_synchronize(sched.get());
+
+    if (host_t.on) {
+        host_t.n_sync++;
+        host_t.sync_ms += (ggml_time_us() - t_sy0) / 1000.0;
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2146,10 +2155,43 @@ void llama_context::host_timing::report() const {
     // the graph build (nothing when the graph is reused); "reuse check or allocation" is can_reuse for a reused graph,
     // else the scheduler's allocation. On stderr: the server's log keeps it at any -lv (the library's info lines go
     // only at -lv 4)
+    const char * who = mtp ? "draft" : "target";
+    const auto why = [](const std::map<std::string, int> & m) {
+        std::string s;
+        for (const auto & [k, v] : m) {
+            s += (s.empty() ? "" : ", ") + k + " " + std::to_string(v);
+        }
+        return s.empty() ? std::string("-") : s;
+    };
     fprintf(stderr, "llama_context: host timing (LLAMA_HOST_TIMING): %d ubatches of more than one token in %d decodes; "
         "per decode: batch preparation %.3f ms; per ubatch: graph reset and build %.3f ms (%d reused), reuse check or "
-        "allocation %.3f ms, inputs %.3f ms, compute call %.3f ms, outputs %.3f ms\n",
-        n_ubatch, n_decode, prep_ms/nd, build_ms/nu, n_reused, alloc_ms/nu, set_ms/nu, compute_ms/nu, out_ms/nu);
+        "allocation %.3f ms, inputs %.3f ms, compute call %.3f ms, outputs %.3f ms (%s context; not reused: %s)\n",
+        n_ubatch, n_decode, prep_ms/nd, build_ms/nu, n_reused, alloc_ms/nu, set_ms/nu, compute_ms/nu, out_ms/nu, who,
+        why(miss).c_str());
+    // round K3, D3: the decodes of one token, and the device waits of all decodes
+    const double nu1 = n_ubatch1 > 0 ? n_ubatch1 : 1;
+    const double nd1 = n_decode1 > 0 ? n_decode1 : 1;
+    const double ns  = n_sync > 0 ? n_sync : 1;
+    fprintf(stderr, "llama_context: host timing (LLAMA_HOST_TIMING): %d decodes of one token (%s context); per decode: "
+        "batch preparation %.3f ms, graph reset and build %.3f ms (%d reused; not reused: %s), reuse check or allocation "
+        "%.3f ms, inputs %.3f ms, compute call %.3f ms, outputs %.3f ms; %d device waits in synchronize, %.3f ms each, "
+        "%.3f ms in all\n",
+        n_decode1, who, prep1_ms/nd1, build1_ms/nu1, n_reused1, why(miss1).c_str(), alloc1_ms/nu1, set1_ms/nu1,
+        compute1_ms/nu1, out1_ms/nu1, n_sync, sync_ms/ns, sync_ms);
+    // the batched graphs' compute call, and their inputs by class (the five largest)
+    std::vector<std::pair<double, std::string>> by;
+    for (const auto & [k, v] : set_by) {
+        by.emplace_back(v, k);
+    }
+    std::sort(by.begin(), by.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+    std::string inputs;
+    for (size_t i = 0; i < by.size() && i < 5; ++i) {
+        inputs += format("%s%s %.3f", i == 0 ? "" : ", ", by[i].second.c_str(), by[i].first / nu);
+    }
+    const double ng = n_graphs > 0 ? n_graphs : 1;
+    fprintf(stderr, "llama_context: host timing (LLAMA_HOST_TIMING): %s context, batched graphs: compute call = MoE "
+        "cache begin %.3f ms + scheduler %.3f ms (%.1f splits) a graph; inputs a ubatch of more than one token (ms): %s\n",
+        who, moe_ms/ng, sched_ms/ng, n_splits/ng, inputs.empty() ? "-" : inputs.c_str());
     fflush(stderr);
 }
 
@@ -2433,9 +2475,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool chain_stats = chain_stats_on && cparams.mtp_chain_n > 0;
     const int64_t t_cs0 = chain_stats ? ggml_time_us() : 0;
 
-    // LLAMA_HOST_TIMING (fork): the phases of a decode's ubatch of more than one token (the encoder's are not counted:
-    // the per-decode parts would not match the per-ubatch ones)
-    const bool host_on = host_t.on && ubatch.n_tokens > 1 && gtype != LLM_GRAPH_TYPE_ENCODER;
+    // LLAMA_HOST_TIMING (fork): the phases of a decode's ubatch (the encoder's are not counted: the per-decode parts
+    // would not match the per-ubatch ones); a ubatch of one token (a draft's) has its own parts (round K3, D3)
+    const bool host_on  = host_t.on && gtype != LLM_GRAPH_TYPE_ENCODER;
+    const bool host_one = ubatch.n_tokens == 1;
     const int64_t t_h0 = host_on ? ggml_time_us() : 0;
     int64_t t_hb = t_h0; // after the graph build
 
@@ -2447,12 +2490,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             mtp_chain_rs.reused++;
         }
         if (host_on) {
-            host_t.n_reused++;
+            (host_one ? host_t.n_reused1 : host_t.n_reused)++;
         }
     } else {
         if (chain_stats) {
             const std::string why = graph_reuse_disable ? std::string("disabled") : res->reuse_miss_reason(gparams);
             mtp_chain_rs.miss[why.empty() ? std::string("?") : why]++;
+        }
+        if (host_on) {
+            const std::string why = graph_reuse_disable ? std::string("disabled") :
+                gf_res_prev_active != res ? std::string("no previous graph") : res->reuse_miss_reason(gparams);
+            (host_one ? host_t.miss1 : host_t.miss)[why.empty() ? std::string("?") : why]++;
         }
         gf_res_prev_active = nullptr;
         res->reset();
@@ -2493,7 +2541,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        if (host_on && !host_one) {
+            // LLAMA_HOST_TIMING (round K3, D3): llm_graph_result::set_inputs's loop, each input's time by its class
+            for (auto & input : res->inputs) {
+                const int64_t t_i0 = ggml_time_us();
+                input->set_input(&ubatch);
+                host_t.set_by[typeid(*input).name()] += (ggml_time_us() - t_i0) / 1000.0;
+            }
+        } else {
+            res->set_inputs(&ubatch);
+        }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
@@ -2512,11 +2569,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (host_on) {
         const int64_t t_hc = ggml_time_us();
-        host_t.n_ubatch++;
-        host_t.build_ms   += (t_hb - t_h0) / 1000.0;
-        host_t.alloc_ms   += (t_ha - t_hb) / 1000.0;
-        host_t.set_ms     += (t_hs - t_ha) / 1000.0;
-        host_t.compute_ms += (t_hc - t_hs) / 1000.0;
+        (host_one ? host_t.n_ubatch1   : host_t.n_ubatch)++;
+        (host_one ? host_t.build1_ms   : host_t.build_ms)   += (t_hb - t_h0) / 1000.0;
+        (host_one ? host_t.alloc1_ms   : host_t.alloc_ms)   += (t_ha - t_hb) / 1000.0;
+        (host_one ? host_t.set1_ms     : host_t.set_ms)     += (t_hs - t_ha) / 1000.0;
+        (host_one ? host_t.compute1_ms : host_t.compute_ms) += (t_hc - t_hs) / 1000.0;
     }
 
     if (chain_stats) {
@@ -2828,8 +2885,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    // LLAMA_HOST_TIMING (fork): the batch's preparation, up to its first ubatch
-    const bool host_on = host_t.on && batch_inp.tokens.size() > 1;
+    // LLAMA_HOST_TIMING (fork): the batch's preparation, up to its first ubatch; a batch of one token (a draft's) has
+    // its own parts (round K3, D3)
+    const bool host_on  = host_t.on;
+    const bool host_one = batch_inp.tokens.size() == 1;
     const int64_t t_d0 = host_on ? ggml_time_us() : 0;
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
@@ -3084,8 +3143,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     if (host_on) {
-        host_t.n_decode++;
-        host_t.prep_ms += (ggml_time_us() - t_d0) / 1000.0;
+        (host_one ? host_t.n_decode1 : host_t.n_decode)++;
+        (host_one ? host_t.prep1_ms : host_t.prep_ms) += (ggml_time_us() - t_d0) / 1000.0;
     }
 
     do {
@@ -3338,8 +3397,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
         }
 
-        if (host_on && ubatch.n_tokens > 1) {
-            host_t.out_ms += (ggml_time_us() - t_po) / 1000.0;
+        if (host_on) {
+            (ubatch.n_tokens == 1 ? host_t.out1_ms : host_t.out_ms) += (ggml_time_us() - t_po) / 1000.0;
         }
 
         n_outputs_prev += n_outputs;
@@ -3349,7 +3408,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // LLAMA_HOST_TIMING: the running totals after each prompt-sized batch too (64 tokens or more, so drafting's verify
     // batches do not print): a server ended with TerminateProcess never runs the destructor, and the tools' logs stop
     // at exit before it. LLAMA_HOST_TIMING=N (N > 1): also every N decodes, the decode loop's verify batches included
-    if (host_on && (batch_inp.tokens.size() >= 64 || (host_t.every > 0 && host_t.n_decode % host_t.every == 0))) {
+    if (host_on && (batch_inp.tokens.size() >= 64 ||
+            (host_t.every > 0 && (host_t.n_decode + host_t.n_decode1) % host_t.every == 0))) {
         host_t.report();
     }
 
@@ -3997,6 +4057,10 @@ ggml_status llama_context::graph_compute(
     sync_pending = true;
     copy_experts.reset();
 
+    // LLAMA_HOST_TIMING (round K3, D3): the compute call of a batched graph in parts
+    const bool host_on = host_t.on && batched;
+    const int64_t t_g0 = host_on ? ggml_time_us() : 0;
+
     // prefill streaming: lend the rings and queue the expert copies of this graph's streamed layers (or give the
     // slots back), before the hosted MoE admits into the cache
     // hosted MoE: admit the experts the last graph missed and start the host thread on the layers of this one
@@ -4005,7 +4069,16 @@ ggml_status llama_context::graph_compute(
         moe_cache->hosted_begin(gf);
     }
 
+    const int64_t t_g1 = host_on ? ggml_time_us() : 0;
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+
+    if (host_on) {
+        host_t.n_graphs++;
+        host_t.n_splits += ggml_backend_sched_get_n_splits(sched.get());
+        host_t.moe_ms   += (t_g1 - t_g0) / 1000.0;
+        host_t.sched_ms += (ggml_time_us() - t_g1) / 1000.0;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
         if (moe_cache) {

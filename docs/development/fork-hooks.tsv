@@ -525,3 +525,14 @@ basalt-hcmix	src/models/qwen4exp.cpp	(file)	\bhc_flush\(res_hc, pend	4	required	
 basalt-hcmix	tests/CMakeLists.txt	(file)	test-hc-mix	1	required	the op against the unfused ops on the CPU
 moe-cache	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_STATS	1	required	the running totals on stderr every N hosted graphs (Basalt port D1a, 2026-12-13)
 host-timing	src/llama-context.cpp	(file)	host_t\.every	1	required	the split on stderr every N decodes (Basalt port D3, 2026-12-13)
+host-timing	src/llama-context.cpp	(file)	host_t\.n_ubatch1	1	required	the decodes of one token (a draft's) have their own parts (Basalt port D3, 2026-12-13)
+host-timing	src/llama-context.cpp	llama_context::synchronize	host_t\.sync_ms	1	required	the device waits in synchronize (Basalt port D3)
+host-timing	src/llama-context.cpp	(file)	host_t\.miss	1	required	why a graph was not reused (Basalt port D3)
+host-timing	src/llama-context.cpp	(file)	host_t\.set_by\[	1	required	the inputs of the batched ubatches by input class, and the batched compute call split into the MoE cache begin and the scheduler (Basalt port D3)
+step-timing	tools/server/server-context.cpp	(file)	LLAMA_SERVER_STEP_TIMING	1	required	the switch of the server's step split (Basalt port D3, 2026-12-13)
+step-timing	tools/server/server-context.cpp	(file)	st_step\.begin\(\);	1	required	update_slots starts a step; its guard ends it
+step-timing	tools/server/server-context.cpp	(file)	yield_timed\(step_timing::DRAFT	1	required	the draft's time in pre_decode
+step-timing	tools/server/server-context.cpp	(file)	st_step\.add\(step_timing::CKPT	1	required	the checkpoints in pre_decode
+step-timing	tools/server/server-context.cpp	(file)	st_step\.add\(step_timing::WAIT	1	required	the target's decode call and its wait in decode
+step-timing	tools/server/server-context.cpp	(file)	yield_timed\(step_timing::SPEC	1	required	the draft context's process of the batch in decode
+step-timing	tools/server/server-context.cpp	(file)	st_step\.add\(step_timing::SAMPLE	1	required	the verify's sampling in post_decode
