@@ -1217,6 +1217,78 @@ critical path:
 | V3 | the attention middle, 122 us a layer | the QSA decode kernels (`qsa_dec_fused`, `attn_chunk_v2` + `attn_merge_v2`) | to be sized against Basalt's spans | open |
 | V4 | router and plan, 19 us a layer | `route` + the pair projection, ~13 us | ~0.25 ms | open |
 
+**The decode table (2026-12-14).** One row per change, each as it was measured: its flags, the step before and
+after (first request after load / warm, ms a step; tok/s), the card peak and the KLD where the change can move the
+output. Common to every row: the Swift NVFP4 pack, `-fa on -ctk q8_0 -ctv q8_0 -ngl 99 -fit off -b 2048 -ub 512`,
+`--moe-host-op` with Basalt's expert profile, three MTP drafts a step without a stop, the conv fixture greedy,
+1,200 tokens. "Trunk `-ot`" is `blk\.([0-9]|[1-3][0-9])\.ffn_(gate|up|down)_exps\.weight=CPU` (the MTP block's
+experts on the card), "old `-ot`" is `blk\.[0-9]+\...` (they run on the CPU). "not recorded" means the run did not
+keep it.
+
+| Change (commit) | Flags | Before | After | Card peak (MiB) | KLD (floor) |
+|---|---|---|---|---:|---|
+| Row of record (ecad17894) | 64k, cache 8,000, old `-ot`, host sampling | | 20.2 ms (129.6 tok/s) | not recorded | |
+| MTP experts on the card (command line) | 64k, cache 7,750, old -> trunk `-ot` | 21.0 / 20.7 ms (128.8) | 18.3 / 18.8 ms (140.4) | not recorded | unchanged (drafts never change the output) |
+| `hcmix` on by default (dc478baf1) | 64k, cache 7,750, trunk `-ot` | 18.38 / 18.54 ms (144.4) | 17.10 / 18.33 ms (151.1) | 14,116-14,866 -> 14,409-14,659 | 0.0184 (0.019) |
+| `a4x2prompt` on by default (f326b831b) | prompt only (ubatches above the hosted size) | | | | 0.0188 (0.019) |
+| Basalt's adaptive tier (bbfabbb64) | 64k, cache 7,750 | 143.7 tok/s (LRU) | 161.6 tok/s | not recorded | not seen by the KLD runs (prompt ubatches) |
+| the same | 64k, cache 9,850 (the conv row from here on) | 16.35 ms (164.6, LRU) | 14.18 ms (188.5) | not recorded | |
+| Draft PLE prefetch (dfe34ffcf) | conv row | decode call 1.58-1.66 ms | 1.05-1.37 ms (PLE input 0.69-0.74 -> 0.11-0.14) | not recorded | outputs independent of it |
+| Host inputs in one launch (0cd5310bd) | conv row, host sampling | 13.13 ms | 12.54 ms | not recorded | 0.000000 |
+| Hosted MoE graph start (f5aecbb7f) | conv row | start 0.19 ms a graph | 0.036 ms | not recorded | 0.0147 (0.0154) |
+| Lean greedy backend chain (446280124) | conv row, `-bs` | sampling 0.20 ms | 0.016 ms | not recorded | greedy: same tokens |
+| Deferred PLE gather (79a0e89b8) | conv row | decode call 0.995 ms | 0.553 ms | not recorded | 0.01607 (0.01542) |
+| Cluster argmax + one copy (17fc9adb2, c1d4dece9) | conv row, ABBA | 12.99 ms (host sampling) | 12.41 ms (`-bs`) | not recorded | greedy: same tokens |
+| MTP shape graphs (5d1cbf15f) | conv row, `-bs` | 12.60 / 11.68 ms | 12.30 / 11.14 ms | 15,459 -> 15,479 | bit-equal (test-mtp-chain) |
+| Graph recapture (72f4a06d3) | conv row, `-bs` | | warm -0.69 and -0.01 ms (two runs); decode call 0.70 -> 0.43 | unchanged | none |
+| Pinned host experts, 1 MiB pieces (b3984c041) | conv row, `-bs` | 12.06 / 11.04 ms | 11.34 / 10.99 ms | 15,478 both | 0.0173 (0.0195) |
+| V2, shared expert on a second stream (d95870f8c) | conv row, `-bs` | 11.25 / 10.74 ms | 10.90 / 10.38 ms | 15,490 -> 15,496 | 0.0164 (0.0157) |
+| V1, GDN window + lazy commit (2d6136dae, opt-in `LLAMA_GDN_BASALT=1`) | conv row, `-bs` | 11.16 / 10.44 ms | 10.49 / 10.25 ms | 15,565-15,626 -> 15,622-15,695 | 0.0246 (0.0175): opt-in |
+
+The head 2d6136dae with its defaults (V1 off), one job, two requests a server, the step timer on;
+the card peak includes the desktop, whose share before the server is in brackets:
+
+| Row | Flags | First request | Warm | Card peak (desktop) |
+|---|---|---:|---:|---:|
+| conv | 64k (67,584), cache 9,850, trunk `-ot`, `-bs` | 10.93 ms (235.6 tok/s) | 10.43 ms (255.6) | 15,294 (706) |
+| conv, again (drift) | the same, a second server | 10.85 ms (241.8) | 10.74 ms (251.4) | 15,418 (935) |
+| conv without `-bs` | host sampling | 11.35 ms (251.9) | 10.90 ms (236.5) | 15,453 (1,005) |
+| old line, new head | 64k, cache 8,000, old `-ot`, `-bs` | 16.49 ms (163.2) | 14.68 ms (183.3) | 13,906 (694) |
+| conv at cache 3,700 | 64k, cache 3,700 | 17.94 ms (143.8) | 15.75 ms (158.2) | 9,132 (645) |
+
+On the step timer: conv 10.70 ms (target wait 8.61); the old line's drafts 3.72 ms a step (the MTP experts on the
+CPU) and target wait 10.90; the cache at 3,700 MiB target wait 14.70. Against conv, `-bs` is worth 0.4-0.5 ms a step,
+the trunk pattern with the larger cache 4.3 ms, and the cache alone (9,850 against 3,700 MiB) 5.3 ms.
+
+**The daily driver's configuration.** Basalt's daily configuration for this pack: 524,288 tokens of context, int8 KV,
+the vision tower loaded on demand, the PLE table read from RAM, a 1,024 MiB VRAM reserve, a control vector in project
+mode on layers 1-39 at scale 1.0. The fork's rows below take the same context and control vector (`-c 524288
+--control-vector-scaled <cvec>:1.0 --control-vector-layer-range 1 39 --cvec-mode project`), q8_0 KV (the closest
+type), and do not load the vision tower (the fork does not read the pack's). Fixed cost beyond the cache, measured
+from the rows: about 4,787 MiB at 64k and 13,522 MiB at 512k, so about 19.5 KiB a token of context, and every
+context size takes its cache from what is left of the conv row's footprint.
+
+| Row | Flags (trunk `-ot`, `-bs`) | First request | Warm | Card peak (desktop) |
+|---|---|---:|---:|---:|
+| 512k, cache 3,700, control vector | as the conv row's cache at 64k | timed out at 60 s: 13.4 tok/s, 170-208 ms a step | | 15,916: the driver put about 3.2 GB of device allocations in shared system memory (4 warnings) |
+| 512k, cache 3,700, no control vector | | 97.24 ms (27.5 tok/s) | | 15,922 (spilled the same way) |
+| 512k, cache 4,000, 64 tokens (probe) | | 48.4 ms a step | | 15,891 (1,290), spilling |
+| **512k, cache 1,050, control vector** | the conv row's footprint | **28.44 ms (98.8 tok/s)** | **27.40 ms (103.3)** | 15,512 (1,512), no warning |
+| 512k, cache 256, control vector | | 33.33 ms (79.7) | 33.35 ms (81.2) | 14,881 (1,103) |
+| 256k, cache 5,500, control vector | | 16.09 ms (149.2) | 15.05 ms (171.0) | 15,126 (1,140) |
+| 256k, cache 5,500, no control vector | | 15.18 ms (171.0) | 15.01 ms (172.7) | 15,030 (1,153) |
+| 128k, cache 8,400, control vector | | 12.72 ms (212.7) | 11.86 ms (217.6) | 15,376 (1,111) |
+
+Target wait on the step timer: 512k at 1,050 23.88 ms (drafts 2.72), at 256 29.22; 256k 12.18; 128k 9.65. The control
+vector costs 0.04 ms a warm step (0.9 ms on the one first request, within the first request's spread). At the daily
+driver's context the step is the cache's: 27.4 ms at 1,050 MiB against 10.4 at 9,850, the same slope as conv at 3,700.
+
+Decisions (2026-12-14), one line each:
+- The fork's 512k row is cache 1,050 MiB with the trunk pattern: 3,700 and 4,000 spill into shared memory on a
+  desktop of 0.7-1.5 GB, and a spill costs 1.7-7 times the step.
+- The conv row (64k, cache 9,850) stays the decode target's row; the 512k row is reported beside it, not tuned.
+- Basalt at its own daily configuration is not in this table (not measured on this head).
+
 Owed comparisons:
 
 - **KV cache layouts** (with P5): Basalt's `--kv int8` (int8 codes, one FP16 scale per 64 values) against the fork's
