@@ -2975,8 +2975,11 @@ struct llama_moe_cache::impl {
             return;
         }
         stream_inplace = true;
-        LLAMA_LOG_INFO("%s: prefill streaming in place: the matmuls read the cached experts from their slots, the ring "
+        // on stderr (engagement: a server's log hides the library's info lines); the kernel side says it read a slot in
+        // place with GGML_CUDA_BASALT_LOG=1 ("a4x2prompt-in-place")
+        fprintf(stderr, "%s: prefill streaming in place: the matmuls read the cached experts from their slots, the ring "
             "holds only the uploaded ones (LLAMA_MOE_STREAM_INPLACE=0 copies them into the ring)\n", __func__);
+        fflush(stderr);
     }
 
     static void * stream_hook(void * user, int phase, int il) {

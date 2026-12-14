@@ -588,7 +588,9 @@ llama_context::llama_context(
         const char * e = getenv("LLAMA_GDN_BASALT");
         if (e != nullptr && atoi(e) != 0) {
             cparams.gdn_basalt = model.gdn_basalt_supported(cparams);
-            LLAMA_LOG_INFO("%s: gdn_basalt            = %s\n", __func__, cparams.gdn_basalt ? "true" : "false (not supported here)");
+            // on stderr (engagement: a server's log hides the library's info lines)
+            fprintf(stderr, "%s: gdn_basalt            = %s\n", __func__, cparams.gdn_basalt ? "true" : "false (not supported here)");
+            fflush(stderr);
         }
     }
 

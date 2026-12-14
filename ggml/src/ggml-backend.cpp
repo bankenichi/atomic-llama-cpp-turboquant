@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2425,9 +2426,26 @@ static bool ggml_backend_sched_queue_host_upload(ggml_backend_sched_t sched, int
 static int ggml_backend_sched_host_upload_level() {
     static const int level = [] {
         const char * e = getenv("GGML_SCHED_HOST_UPLOAD_BATCH");
-        return e != NULL ? atoi(e) : 2;
+        const int l = e != NULL ? atoi(e) : 2;
+        if (e != NULL) {
+            // engagement on stderr: an opt-in level says it was read (a server's log hides the library's info lines)
+            fprintf(stderr, "ggml_backend_sched: host upload level %d (GGML_SCHED_HOST_UPLOAD_BATCH)\n", l);
+            fflush(stderr);
+        }
+        return l;
     }();
     return level;
+}
+
+// fork (P14): the first split whose inputs went up without draining its backend (level 3) says so once on stderr, so a
+// job sees the level ran, not only that it was read (a server ended with TerminateProcess prints nothing at exit)
+static void ggml_backend_sched_note_defer_all(void) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        fprintf(stderr, "ggml_backend_sched: host upload level 3 engaged: a split's inputs were uploaded without "
+            "draining its backend\n");
+        fflush(stderr);
+    }
 }
 
 // fork: waits for the last batch of host reads that was not waited for (see host_upload_deferred)
@@ -2665,6 +2683,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             sync_split_backend();
             if (!ggml_backend_sched_queue_host_upload(sched, split_backend_id, input, input_cpy)) {
                 ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            }
+            if (defer_all) {
+                ggml_backend_sched_note_defer_all();
             }
             n_uploads++;
             return true;

@@ -544,6 +544,8 @@ host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_alloc_graph	\bggml_back
 host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_synchronize	\bhost_upload_pending = -1\b	1	required	a synchronization ends the batch not waited for
 host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_free	\bhost_upload_event\b	1	required	the events are freed
 host-upload	ggml/src/ggml-backend.cpp	(file)	GGML_SCHED_HOST_UPLOAD_BATCH	1	required	the switch: 0 off, 1 waited for, 2 (default) not waited for
+host-upload	ggml/src/ggml-backend.cpp	(file)	host upload level %d \(GGML_SCHED_HOST_UPLOAD_BATCH\)	1	required	engagement: a level set in the environment says so on stderr when it is read
+host-upload	ggml/src/ggml-backend.cpp	(file)	\bggml_backend_sched_note_defer_all\(	2	required	engagement: the first split uploaded at level 3 without a drain says so once on stderr (P14)
 host-upload	ggml/include/ggml-backend.h	(file)	\bggml_backend_sched_set_deferred_host_uploads\b	1	required	the client's promise to wait before it writes the inputs again
 host-upload	ggml/include/ggml-backend.h	(file)	\bggml_backend_sched_wait_host_uploads\b	1	required	the wait
 host-upload	src/llama-context.cpp	llama_context::sched_new	\bggml_backend_sched_set_deferred_host_uploads\b	1	required	llama's scheduler defers the wait
@@ -566,6 +568,7 @@ moe-stream	src/llama-moe-cache.cpp	(file)	\brefill_loan\(g\);	1	required	the ref
 moe-stream	src/basalt/CMakeLists.txt	(file)	serve/loan_moves\.cpp	1	required	Basalt's loan rules compiled into llama-basalt-port
 moe-stream	src/llama-moe-cache.cpp	(file)	\bLLAMA_MOE_STREAM_INPLACE\b	1	required	prefill row 4a: the ring reads the cached experts in place (on by default; =0 copies them into the ring)
 moe-stream	src/llama-moe-cache.cpp	(file)	\binit_stream_inplace\b	2	required	the ring entries' slot maps on the cache device, allocated at init_stream
+moe-stream	src/llama-moe-cache.cpp	(file)	fprintf\(stderr, "%s: prefill streaming in place	1	required	engagement on stderr (a server hides the library's info lines)
 moe-stream	ggml/src/ggml-cuda/basalt-experts.cu	(file)	\bbasalt_slot_map_of\b	2	required	the Basalt glue recognizes the streamed ids (get_rows of a ring entry's slot map) and runs on the whole bank
 moe-stream	ggml/src/ggml-cuda/basalt-experts.cu	(file)	gu\.blobs	1	required	the two-term product reads each expert through Basalt's per-expert pointer table built from the slot map
 basalt-build	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml-basalt-prompt-attn	1	required	design b: Basalt's QSA prompt attention compiled, not linked (the link check takes it)
@@ -657,6 +660,7 @@ gdn-basalt-window	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml
 gdn-basalt-window	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op	ggml_cuda_basalt_gdn_window_supported	1	required	
 gdn-basalt-window	src/llama-cparams.h	(file)	\bgdn_basalt\b	1	required	
 gdn-basalt-window	src/llama-context.cpp	(file)	LLAMA_GDN_BASALT	1	required	opt-in (KLD above the floor, ledger row V1); decided before the memory is made
+gdn-basalt-window	src/llama-context.cpp	(file)	fprintf\(stderr, "%s: gdn_basalt	1	required	engagement on stderr (a server hides the library's info lines)
 gdn-basalt-window	src/llama-context.cpp	(file)	\bgdn_basalt_supported\(cparams\)	1	required	
 gdn-basalt-window	src/llama-model.h	(file)	virtual bool gdn_basalt_supported\(	1	required	
 gdn-basalt-window	src/llama-model.cpp	(file)	cparams\.gdn_basalt\)	2	required	the hybrid memories get the rows' format
