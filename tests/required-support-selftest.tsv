@@ -1,0 +1,4 @@
+# Self-test of test-backend-ops --required-support on the CPU backend (tests/CMakeLists.txt): the CPU declines MUL_MAT
+# of q4_0 weights with F16 activations (their dot type is q8_0), so a run that selects that case must fail.
+backend	op	weight	activation	note
+CPU	MUL_MAT	q4_0	f16	self-test: declined by the CPU

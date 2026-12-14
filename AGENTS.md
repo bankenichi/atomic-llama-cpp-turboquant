@@ -61,8 +61,10 @@ while keeping the repository mergeable with future upstream releases.
     `ggml/CMakeLists.txt` is not carried (upstream's `project(... ASM)` configures
     with a CMP0194 warning); see the convergence ledger before re-adding it.
 13. **TQ3_1S / TQ4_1S weights** run on CUDA through `mmvq-tq.cu` (dispatch in
-    `ggml_cuda_mul_mat`, `supports_op` cases); `test-backend-ops` has TQ cases so a
-    lost dispatch shows as a failure, not as "not supported".
+    `ggml_cuda_mul_mat`, `supports_op` cases, F32 activations). A plain
+    `test-backend-ops` run prints a declined case as "not supported" and still
+    passes; only a run with `--required-support docs/development/fork-gpu-support.tsv`
+    turns a lost dispatch of a listed type into a failure (see "Merging upstream").
 
 The authoritative convergence writeup is
 [`docs/development/upstream-prism-convergence.md`](docs/development/upstream-prism-convergence.md).
@@ -174,8 +176,12 @@ changes, require:
 - A new hook inside an upstream-owned file gets a row in the same commit. A hook that moved gets its row edited.
 - Never delete a row to make the check pass. A hook lost on purpose is marked `known-loss` with a note and listed
   under "Known losses" in `docs/development/fork-inventory.md`, which also explains each feature's hook sites.
-- The check reads source text only. A GPU check (`test-backend-ops support -b CUDA0` on a CUDA build, compared
-  with the inventory) is run by the maintainer before merges to `main`.
+- The check reads source text only. The GPU gate, run by the maintainer on a CUDA build before merges to `main`:
+  `test-backend-ops -b CUDA0 -o MUL_MAT,MUL_MAT_ID,GET_ROWS,SET_ROWS,TURBO_WHT,GATED_DELTA_NET_REPLAY
+  --required-support docs/development/fork-gpu-support.tsv`. A case of a listed op and type that CUDA declines fails
+  the run instead of printing "not supported"; the summary names list entries no case matched. A CUDA path the fork
+  adds gets its line in `fork-gpu-support.tsv` in the same commit. The CPU self-test of the mode is in ctest
+  (`test-backend-ops-required-support-*`).
 
 ## Conventions
 

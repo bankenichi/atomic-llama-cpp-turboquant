@@ -1,8 +1,9 @@
 /*
  * Fused mul_mat for TQ4_1S / TQ3_1S weight types.
  *
- * ne[1]≤8: dp4a multi-token kernel (weight reuse across tokens)
- * ne[1]>8: runtime TQ4_1S→q8_0 scratch + cuBLAS tensor core GEMM
+ * ne[1] 1 to 8 (decode, speculative verify): fused kernels with the activations rotated in the warp (dp4a for TQ4_1S
+ * on NVIDIA, half activations otherwise); ggml_cuda_mul_mat sends at most MMVQ_MAX_BATCH_SIZE (8) columns here.
+ * ne[1] > 8: TQ4_1S dequantized to F16 for a cuBLAS GEMM (ggml_cuda_mul_mat_tq4_1s_cublas below).
  */
 
 #include "mmvq-tq.cuh"
@@ -368,6 +369,7 @@ void ggml_cuda_mul_mat_tq(ggml_backend_cuda_context & ctx,
     const int ncols_x   = src0->ne[0];
     const int nrows_x   = src0->ne[1];
     const int ncols_dst = src1->ne[1];
+    GGML_ASSERT(ncols_dst >= 1 && ncols_dst <= 8); // the kernels below are instantiated for 1 to 8 columns
     GGML_ASSERT(ncols_x % 32 == 0);
 
     const void  * src0_d = src0->data;
@@ -428,91 +430,24 @@ void ggml_cuda_mul_mat_tq(ggml_backend_cuda_context & ctx,
             if (is_tq4) { launch_tq4_1s_scalar_multi<N>(src0_ptr, act_ptr, dst_ptr, ncols_x, nrows_x, stride_col_y, stride_col_dst, stream); } \
             else        { launch_tq3_1s_multi<N>(src0_ptr, act_ptr, dst_ptr, ncols_x, nrows_x, stride_col_y, stride_col_dst, stream); }
 
-        if (ncols_dst <= 8) {
-            switch (ncols_dst) {
-                case 1: LAUNCH_SCALAR(1, src0_d, act_buf.get(), dst_d); break;
-                case 2: LAUNCH_SCALAR(2, src0_d, act_buf.get(), dst_d); break;
-                case 3: LAUNCH_SCALAR(3, src0_d, act_buf.get(), dst_d); break;
-                case 4: LAUNCH_SCALAR(4, src0_d, act_buf.get(), dst_d); break;
-                case 5: LAUNCH_SCALAR(5, src0_d, act_buf.get(), dst_d); break;
-                case 6: LAUNCH_SCALAR(6, src0_d, act_buf.get(), dst_d); break;
-                case 7: LAUNCH_SCALAR(7, src0_d, act_buf.get(), dst_d); break;
-                case 8: LAUNCH_SCALAR(8, src0_d, act_buf.get(), dst_d); break;
-            }
-        } else {
-            // Large prefill: batch in groups of 8
-            for (int j = 0; j < ncols_dst; j += 8) {
-                const int batch = min(8, ncols_dst - j);
-                const half * act_j = act_buf.get() + j * ncols_x;
-                float * dst_j = dst_d + j * nrows_x;
-                switch (batch) {
-                    case 1: LAUNCH_SCALAR(1, src0_d, act_j, dst_j); break;
-                    case 2: LAUNCH_SCALAR(2, src0_d, act_j, dst_j); break;
-                    case 3: LAUNCH_SCALAR(3, src0_d, act_j, dst_j); break;
-                    case 4: LAUNCH_SCALAR(4, src0_d, act_j, dst_j); break;
-                    case 5: LAUNCH_SCALAR(5, src0_d, act_j, dst_j); break;
-                    case 6: LAUNCH_SCALAR(6, src0_d, act_j, dst_j); break;
-                    case 7: LAUNCH_SCALAR(7, src0_d, act_j, dst_j); break;
-                    case 8: LAUNCH_SCALAR(8, src0_d, act_j, dst_j); break;
-                }
-            }
+        switch (ncols_dst) {
+            case 1: LAUNCH_SCALAR(1, src0_d, act_buf.get(), dst_d); break;
+            case 2: LAUNCH_SCALAR(2, src0_d, act_buf.get(), dst_d); break;
+            case 3: LAUNCH_SCALAR(3, src0_d, act_buf.get(), dst_d); break;
+            case 4: LAUNCH_SCALAR(4, src0_d, act_buf.get(), dst_d); break;
+            case 5: LAUNCH_SCALAR(5, src0_d, act_buf.get(), dst_d); break;
+            case 6: LAUNCH_SCALAR(6, src0_d, act_buf.get(), dst_d); break;
+            case 7: LAUNCH_SCALAR(7, src0_d, act_buf.get(), dst_d); break;
+            case 8: LAUNCH_SCALAR(8, src0_d, act_buf.get(), dst_d); break;
         }
         #undef LAUNCH_SCALAR
     }
 }
 
-
 // ============================================================================
-// Load-time conversion: TQ4_1S → q8_0 (opt-in via GGML_TQ_CONVERT_Q8=1)
-// ============================================================================
-
-static __global__ void k_convert_tq4_1s_to_q8_0(
-        const block_tq4_1s * __restrict__ src,
-        block_q8_0         * __restrict__ dst,
-        const int n_blocks) {
-
-    const int block_idx = blockIdx.x * blockDim.y + threadIdx.y;
-    if (block_idx >= n_blocks) return;
-    const int lane = threadIdx.x;
-    const block_tq4_1s * blk = &src[block_idx];
-
-    const float d_scale = (lane < 16) ? __half2float(blk->d0) : __half2float(blk->d1);
-    const uint8_t idx = (blk->qs[lane / 2] >> ((lane & 1) * 4)) & 0xF;
-    float val = TQ4_CENTROIDS_WEIGHT[idx] * d_scale;
-
-    #pragma unroll
-    for (int h = 1; h < 32; h <<= 1) {
-        float o = __shfl_xor_sync(0xffffffff, val, h);
-        val = (lane & h) ? (o - val) : (val + o);
-    }
-    val *= 0.17677669529663688f;
-    val *= TQ_WEIGHT_SIGNS[lane];
-
-    float amax = fabsf(val);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
-
-    const float d = amax / 127.0f;
-    const float id = (d > 0.0f) ? 127.0f / amax : 0.0f;
-
-    dst[block_idx].qs[lane] = (int8_t)roundf(val * id);
-    if (lane == 0) dst[block_idx].d = __float2half(d);
-}
-
-void ggml_cuda_convert_tq4_1s_to_q8_0(const void * src_tq4, void * dst_q8, int64_t n_elements, cudaStream_t stream) {
-    GGML_ASSERT(n_elements % QK_TQ4_1S == 0);
-    const int n_blocks = n_elements / QK_TQ4_1S;
-    const int wpb = 4;
-    const dim3 block(32, wpb);
-    const dim3 grid((n_blocks + wpb - 1) / wpb);
-    k_convert_tq4_1s_to_q8_0<<<grid, block, 0, stream>>>(
-        (const block_tq4_1s *)src_tq4, (block_q8_0 *)dst_q8, n_blocks);
-}
-
-// ============================================================================
-// Large prefill: runtime TQ4_1S → q8_0 scratch + q8_0→fp16 dequant + cuBLAS
-// Gets tensor core throughput without permanent 1.7× VRAM cost.
+// Prompt widths (more than 8 columns), TQ4_1S only: the weight dequantized to F16 into a scratch allocated per call,
+// the activations converted to F16, one cuBLAS GEMM with F32 compute (TQ3_1S takes ggml-cuda's cuBLAS path instead).
+// An F32 or BF16 accumulation request does not come here (ggml_cuda_mul_mat sends it to ggml-cuda's cuBLAS path).
 // ============================================================================
 
 void ggml_cuda_mul_mat_tq4_1s_cublas(ggml_backend_cuda_context & ctx,

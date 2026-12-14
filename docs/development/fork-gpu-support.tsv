@@ -1,0 +1,26 @@
+# The fork's backend paths that an upstream merge must not lose silently (docs/development/fork-inventory.md explains each
+# feature and its hook sites). With test-backend-ops --required-support <this file>, a test case of a listed op and
+# types that the backend declines is a failure instead of "not supported". The GPU gate before a merge to main:
+#   test-backend-ops -b CUDA0 -o MUL_MAT,MUL_MAT_ID,GET_ROWS,SET_ROWS,TURBO_WHT,GATED_DELTA_NET_REPLAY --required-support docs/development/fork-gpu-support.tsv
+# Tab-separated: backend (a prefix of the backend name), op (as ggml_op_desc prints it), weight type, activation type,
+# note. "*" matches any type, "-" an absent operand. The weight is the output node's src[0] and the activation its
+# src[1], except FLASH_ATTN_EXT (K and Q) and SET_ROWS / CPY (the destination type and src[0]). Seeded on 2026-12-13
+# from the inventory's CUDA claims; a CUDA path the fork adds gets its line here in the same commit. Not listed: paths
+# whose test output node is not the op itself (FLASH_ATTN_EXT with an exact tail) and ops with no test-backend-ops case.
+backend	op	weight	activation	note
+CUDA	MUL_MAT	tq3_1s	f32	tq-weights: fused kernel up to 8 columns, cuBLAS above (mmvq-tq.cu)
+CUDA	MUL_MAT	tq4_1s	f32	tq-weights: fused dp4a kernel up to 8 columns, F16 GEMM above
+CUDA	MUL_MAT_ID	tq3_1s	f32	tq-weights: expert by expert
+CUDA	MUL_MAT_ID	tq4_1s	f32	tq-weights: expert by expert
+CUDA	GET_ROWS	tq3_1s	i32	tq-weights: rows of a TQ table (getrows.cu)
+CUDA	GET_ROWS	tq4_1s	i32	tq-weights
+CUDA	SET_ROWS	turbo2	f32	turbo-kv-types: KV cache writes
+CUDA	SET_ROWS	turbo3	f32	turbo-kv-types
+CUDA	SET_ROWS	turbo4	f32	turbo-kv-types
+CUDA	SET_ROWS	pq2_0m	f32	pq2-0m-kv
+CUDA	TURBO_WHT	*	*	turbo-wht-op
+CUDA	MUL_MAT	pq2_0	f32	pq2-0
+CUDA	MUL_MAT	ptq1_0	f32	ptq1-0-pq1-0
+CUDA	MUL_MAT	pq1_0	f32	ptq1-0-pq1-0
+CUDA	MUL_MAT	s1_32	f32	s1-32
+CUDA	GATED_DELTA_NET_REPLAY	*	*	gdn-rollback-replay

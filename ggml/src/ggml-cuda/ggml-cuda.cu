@@ -2430,13 +2430,19 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     // TQ3_1S / TQ4_1S weights (mmvq-tq.cu): up to MMVQ_MAX_BATCH_SIZE columns the fused kernel with the activations
     // rotated in the warp, above that TQ4_1S dequantized to F16 into a scratch for a cuBLAS GEMM; the kernels take
-    // one contiguous 2D weight and contiguous F32 columns, everything else goes to the cuBLAS path below
+    // one contiguous 2D weight and contiguous F32 columns, everything else goes to the cuBLAS path below.
+    // GGML_CUDA_BATCH_INVARIANT holds without a switch here: at 1 to 8 columns each column's sum is computed alone and
+    // in the same order in every instantiation of the fused kernel; at 9 columns and more, as for every type, results
+    // may differ from those at 8.
     if (ggml_cuda_is_tq_weight(src0->type)) {
         const bool plain = src1->type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
+        // the F16 GEMM converts the activations to F16: an F32 or BF16 accumulation request (activations beyond the
+        // F16 range) takes the cuBLAS path below, which honours it (the code before the August 2026 merge did not)
+        const ggml_prec acc = ggml_prec_get_acc(dst);
         if (plain && ne11 <= MMVQ_MAX_BATCH_SIZE) {
             ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);
-        } else if (plain && src0->type == GGML_TYPE_TQ4_1S) {
+        } else if (plain && src0->type == GGML_TYPE_TQ4_1S && acc != GGML_PREC_F32 && acc != GGML_PREC_BF16) {
             ggml_cuda_mul_mat_tq4_1s_cublas(ctx, src0, src1, dst);
         } else {
             ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -4867,7 +4873,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         return true;
                     case GGML_TYPE_TQ3_1S: // the fork's WHT-rotated weights (mmvq-tq.cu, else dequantized for cuBLAS)
                     case GGML_TYPE_TQ4_1S:
-                        return b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16;
+                        // F32 activations only: the guard above declines F16 ones for every non-F16 weight (it did
+                        // before the August 2026 merge too); BF16 activations were never claimed for TQ
+                        return b->type == GGML_TYPE_F32;
                     default:
                         return false;
                 }

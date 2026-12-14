@@ -1175,6 +1175,105 @@ static std::unique_ptr<printer> create_printer(output_formats format) {
 
 static std::mutex g_test_output_mutex;
 
+// fork: --required-support FILE (docs/development/fork-gpu-support.tsv). The fork's backend paths that a merge must not
+// lose: in test mode a case whose output node matches an entry and that the tested backend declines is a failure, not
+// "not supported". Without it a lost dispatch is silent: the upstream merge of 2026-08-21 dropped the CUDA dispatch of
+// the TQ3_1S / TQ4_1S weights, every case of theirs printed "not supported" and the run passed. One entry per line,
+// tab-separated: backend (a prefix of the backend name, e.g. CUDA), op (as ggml_op_desc prints it), weight type,
+// activation type, note; "*" matches anything, "-" an absent operand; lines starting with '#' and the header line are
+// skipped. The weight is the output node's src[0] and the activation its src[1], except FLASH_ATTN_EXT (weight K =
+// src[1], activation Q = src[0]) and SET_ROWS / CPY (weight = the destination type, activation = src[0]).
+struct required_support_entry {
+    std::string backend, op, weight, act, note;
+    size_t matched  = 0; // cases that matched the entry
+    size_t declined = 0; // of those, cases the tested backend declined
+};
+static std::vector<required_support_entry> g_required_support;
+static std::mutex                          g_required_support_mutex;
+
+static bool required_support_load(const char * path) {
+    std::ifstream f(path);
+    if (!f) {
+        fprintf(stderr, "required-support: cannot open %s\n", path);
+        return false;
+    }
+    std::string line;
+    int lineno = 0;
+    while (std::getline(f, line)) {
+        ++lineno;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty() || line[0] == '#' || line.rfind("backend\t", 0) == 0) {
+            continue;
+        }
+        std::vector<std::string> cols;
+        size_t start = 0;
+        for (size_t tab; (tab = line.find('\t', start)) != std::string::npos; start = tab + 1) {
+            cols.push_back(line.substr(start, tab - start));
+        }
+        cols.push_back(line.substr(start));
+        if (cols.size() < 4 || cols[0].empty() || cols[1].empty() || cols[2].empty() || cols[3].empty()) {
+            fprintf(stderr, "required-support: %s:%d: expected backend, op, weight type, activation type, note\n", path, lineno);
+            return false;
+        }
+        required_support_entry e;
+        e.backend = cols[0];
+        e.op      = cols[1];
+        e.weight  = cols[2];
+        e.act     = cols[3];
+        e.note    = cols.size() > 4 ? cols[4] : "";
+        g_required_support.push_back(e);
+    }
+    if (g_required_support.empty()) {
+        fprintf(stderr, "required-support: no entries in %s\n", path);
+        return false;
+    }
+    return true;
+}
+
+static std::string required_support_type(const ggml_tensor * t) {
+    return t ? ggml_type_name(t->type) : "-";
+}
+
+// the entry that requires `backend` to run `out`, counted as matched (and as declined when `declined`), else nullptr
+static const required_support_entry * required_support_find(ggml_backend_t backend, const ggml_tensor * out, bool declined) {
+    if (g_required_support.empty()) {
+        return nullptr;
+    }
+    std::string weight;
+    std::string act;
+    switch (out->op) {
+        case GGML_OP_FLASH_ATTN_EXT:
+            weight = required_support_type(out->src[1]);
+            act    = required_support_type(out->src[0]);
+            break;
+        case GGML_OP_SET_ROWS:
+        case GGML_OP_CPY:
+            weight = ggml_type_name(out->type);
+            act    = required_support_type(out->src[0]);
+            break;
+        default:
+            weight = required_support_type(out->src[0]);
+            act    = required_support_type(out->src[1]);
+            break;
+    }
+    const std::string backend_name = ggml_backend_name(backend);
+    const std::string op           = ggml_op_desc(out);
+    const auto match = [](const std::string & pattern, const std::string & value) {
+        return pattern == "*" || pattern == value;
+    };
+    std::lock_guard<std::mutex> lock(g_required_support_mutex);
+    for (auto & e : g_required_support) {
+        if (backend_name.rfind(e.backend, 0) == 0 && match(e.op, op) && match(e.weight, weight) && match(e.act, act)) {
+            e.matched++;
+            e.declined += declined;
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
 static void print_test_result_locked(printer * output_printer, const test_result & result) {
     if (output_printer == nullptr) {
         return;
@@ -1502,6 +1601,22 @@ struct test_case {
                     }
                 }
             }
+        }
+
+        // fork: --required-support (see required_support_find): a listed case the tested backend declines fails
+        const bool declined = !ggml_backend_supports_op(backend1, out);
+        const required_support_entry * required = required_support_find(backend1, out, declined);
+        if (declined && required) {
+            test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", true, false,
+                             "declined, but listed in --required-support");
+            print_test_result_locked(output_printer, result);
+            {
+                std::lock_guard<std::mutex> lock(g_test_output_mutex);
+                printf("    %s declined %s(%s), which --required-support lists (%s %s %s %s): %s\n",
+                       ggml_backend_name(backend1), current_op_name.c_str(), vars().c_str(), required->backend.c_str(),
+                       required->op.c_str(), required->weight.c_str(), required->act.c_str(), required->note.c_str());
+            }
+            return test_status_t::FAIL;
         }
 
         if (!supported) {
@@ -2961,76 +3076,6 @@ struct test_turbo_wht : public test_case {
         ggml_tensor * out = ggml_turbo_wht(ctx, src, direction, group_size, nullptr);
         ggml_set_name(out, "out");
         return out;
-    }
-};
-
-// Test SET_ROWS with TQ4_1S destination (weight quantization), then dequantize and compare.
-// Validates: f32 -> WHT forward -> 16-centroid quantize -> nibble pack -> SET_ROWS
-// followed by: GET_ROWS/CPY -> WHT inverse -> f32 dequant. Round-trip error is bounded.
-// (Restored: the upstream merge of 2026-08-21 dropped it.)
-struct test_set_rows_tq4_1s : public test_case {
-    const ggml_type type_idx;
-    const int64_t ne0; // row width (must be multiple of 32)
-    const int64_t ne1; // rows in dst
-    const int r;       // rows to write
-
-    std::string vars() override {
-        return VARS_TO_STR4(type_idx, ne0, ne1, r);
-    }
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "SET_ROWS_TQ4_1S";
-    }
-
-    test_set_rows_tq4_1s(ggml_type type_idx = GGML_TYPE_I32,
-            int64_t ne0 = 32, int64_t ne1 = 8, int r = 4)
-        : type_idx(type_idx), ne0(ne0), ne1(ne1), r(r) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        // dst: the TQ4_1S weight buffer
-        ggml_tensor * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_TQ4_1S, ne0, ne1);
-        ggml_set_name(dst, "dst");
-
-        // src: f32 values to quantize
-        ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, r);
-        ggml_set_name(src, "src");
-
-        // row indices
-        ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, type_idx, r);
-        ggml_set_name(row_idxs, "row_idxs");
-
-        // Write f32 data into TQ4_1S dst via SET_ROWS (includes WHT + quantize)
-        ggml_tensor * written = ggml_set_rows(ctx, dst, src, row_idxs);
-
-        // Read it back by dequantizing to f32
-        ggml_tensor * out = ggml_cpy(ctx, written, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1));
-        ggml_set_name(out, "out");
-        return out;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
-                if (ggml_is_view_op(t->op)) continue;
-                init_set_rows_row_ids(t, ne1);
-            } else if (t->type == GGML_TYPE_TQ4_1S) {
-                // Zero-fill TQ4_1S dst to avoid fp16 NaN in unwritten rows' d0/d1
-                std::vector<uint8_t> zeros(ggml_nbytes(t), 0);
-                ggml_backend_tensor_set(t, zeros.data(), 0, zeros.size());
-            } else {
-                init_tensor_uniform(t);
-            }
-        }
-    }
-
-    double max_nmse_err() override {
-        // GPU and CPU TQ4_1S quantization diverge due to subgroupAdd reduction
-        // order vs CPU serial addition in the iterative scale refinement. The
-        // difference compounds over 6 iterations, leading to different centroid
-        // selections and thus different dequanted values. Both are valid
-        // quantizations of comparable quality.
-        return 5.0;
     }
 };
 
@@ -8221,6 +8266,29 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
     }
     init_mul_mat_id_ids(ctx, n_mats, skip);
 }
+
+// GGML_OP_MUL_MAT with an accumulation precision set on the product (ggml_prec_set_acc): a backend must honour it or take
+// a path that does (fork: the TQ weights' F16 GEMM above 8 columns is left for an F32 request, a BF16 request reaches
+// the BF16 converters). The CPU reference ignores the request.
+struct test_mul_mat_prec : public test_mul_mat {
+    const ggml_prec prec;
+
+    test_mul_mat_prec(ggml_prec prec, ggml_type type_a, ggml_type type_b, int64_t m, int64_t n, int64_t k,
+            std::array<int64_t, 2> bs = {1, 1}, std::array<int64_t, 2> nr = {1, 1},
+            std::array<int64_t, 4> per = {0, 1, 2, 3}, int64_t k_v = 0)
+        : test_mul_mat(type_a, type_b, m, n, k, bs, nr, per, k_v), prec(prec) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + (prec == GGML_PREC_F32 ? ",prec=f32" : prec == GGML_PREC_BF16 ? ",prec=bf16" : ",prec=?");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        GGML_ASSERT(out->op == GGML_OP_MUL_MAT);
+        GGML_ASSERT(ggml_prec_set_acc(out, prec));
+        return out;
+    }
+};
 
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
@@ -14278,14 +14346,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 4, 256, {2, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 40, 256, {2, 3}, {1, 1}));
+        // ggml-cuda's cuBLAS path for what the TQ kernels do not take: a broadcast src1 (cublasGemmBatchedEx), permuted
+        // src0 and src1 (permuted strides), a weight whose rows are a view (k_v > k: not contiguously allocated, so the
+        // non-contiguous converters), F32 and BF16 accumulation requests (TQ4_1S above 8 columns leaves its F16 GEMM for
+        // them: the TQ cases of ggml_get_to_fp32_cuda and ggml_get_to_bf16_cuda, and of their _nc variants on the view)
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 16, 256, {2, 1}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 16, 256, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 4, 256, {2, 3}, {1, 1}, {0, 1, 3, 2}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 128, 4, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 512));
+        for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_BF16}) {
+            test_cases.emplace_back(new test_mul_mat_prec(prec, type, GGML_TYPE_F32, 256, 16, 1024));
+            test_cases.emplace_back(new test_mul_mat_prec(prec, type, GGML_TYPE_F32, 128, 16, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 512));
+        }
         for (int64_t n : {1, 4, 9, 33}) {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 2, false, 128, n, 256));
         }
+        // one src1 row for all the selected experts
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 2, true, 128, 4, 256));
         for (int n : {1, 3, 64}) {
             test_cases.emplace_back(new test_get_rows(type, 256, 5, n, 1, 1, false));
         }
-        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F16, 256, 4, 1024, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F16, 256, 64, 1024, {1, 1}, {1, 1}));
+        // batched rows and a view of the result
+        test_cases.emplace_back(new test_get_rows(type, 256, 5, 3, 2, 3, false));
+        test_cases.emplace_back(new test_get_rows(type, 256, 5, 3, 2, 1, true));
     }
     // (restored, dropped by the 2026-08-21 merge) TQ4_1S: Gemma-4 E2B dimensions. The fused mul_mat_vec kernel has a
     // shared-memory WHT on the activation and dequantizes centroid*scale per
@@ -14294,7 +14377,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int m : { 256, 1152, 1536, 2048, 5120, 6144 }) {
             for (int n : { 1, 2, 4, 8 }) {
                 test_cases.emplace_back(new test_mul_mat(GGML_TYPE_TQ4_1S, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
-                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_TQ4_1S, GGML_TYPE_F16, m, n, k, {1, 1}, {1, 1}));
             }
         }
     }
@@ -14361,16 +14443,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_turbo_wht({ 192, 18, 6, 1 }, 1,  64));
     test_cases.emplace_back(new test_turbo_wht({ 256, 24, 8, 1 }, 0, 128));
     test_cases.emplace_back(new test_turbo_wht({ 256, 24, 8, 1 }, 1, 128));
-    // SET_ROWS with TQ4_1S destination: quantize then dequant round-trip (restored, dropped by the 2026-08-21 merge)
-    for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
-        for (int64_t ne0 : {32, 64, 128, 256}) {
-            for (int r : {1, 4}) {
-                test_cases.emplace_back(new test_set_rows_tq4_1s(idx_type, ne0, 16, r));
-            }
-        }
-    }
-    // Large tensor
-    test_cases.emplace_back(new test_set_rows_tq4_1s(GGML_TYPE_I32, 128, 256, 64));
     // wide f32 rows (recurrent-state snapshot shape) -- exercises the wide-row fast paths
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 4096, 3, 1, 1 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 4096, 3, 1, 1 }, { 1, 1 }, 2, false));
@@ -19996,6 +20068,8 @@ static void usage(char ** argv) {
     printf("  --list-ops                  list all available GGML operations\n");
     printf("  --show-coverage             show test coverage\n");
     printf("  --test-file <path>          read test operators from a test file generated by test-export-graph-ops\n");
+    printf("  --required-support <path>   test mode: a listed op/type case the backend declines fails instead of being\n");
+    printf("                              skipped (fork; docs/development/fork-gpu-support.tsv)\n");
     printf("  -j <n>                      run tests using <n> parallel worker threads (default: 1, test mode only)\n\n");
     printf("Examples:\n");
     printf("  %s -j 8\n", argv[0]);
@@ -20064,6 +20138,15 @@ int main(int argc, char ** argv) {
         } else if (strcmp(argv[i], "--test-file") == 0) {
             if (i + 1 < argc) {
                 test_file_path = argv[++i];
+            } else {
+                usage(argv);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--required-support") == 0) {
+            if (i + 1 < argc) {
+                if (!required_support_load(argv[++i])) {
+                    return 1;
+                }
             } else {
                 usage(argv);
                 return 1;
@@ -20165,6 +20248,14 @@ int main(int argc, char ** argv) {
 
     output_printer->print_overall_summary(
         overall_summary_info(n_ok, ggml_backend_dev_count(), n_ok == ggml_backend_dev_count()));
+
+    // fork: --required-support; an entry no case matched proves nothing, so it is named (a warning: an -o or -p
+    // filter, or another backend, can leave entries out on purpose)
+    for (const auto & e : g_required_support) {
+        printf("required-support: %-6s %-16s %-8s %-6s %zu cases matched, %zu declined%s\n", e.backend.c_str(),
+               e.op.c_str(), e.weight.c_str(), e.act.c_str(), e.matched, e.declined,
+               e.matched == 0 ? "  (warning: no case matched this entry)" : "");
+    }
 
     if (n_ok != ggml_backend_dev_count()) {
         return 1;

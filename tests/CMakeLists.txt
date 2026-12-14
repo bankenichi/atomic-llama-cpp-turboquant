@@ -567,6 +567,24 @@ llama_build_and_test(test-draft-target-positions.cpp  LABEL "main behavior")
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+# test-backend-ops --required-support on the CPU backend (fork; docs/development/fork-gpu-support.tsv is the real list,
+# run on a CUDA build before merges to main): with required-support-selftest.tsv, which lists MUL_MAT q4_0 x f16 (declined
+# by the CPU), a run that selects that case and a q4_0 x f32 one fails; the same run without the list passes (so the
+# failure is the list's); an unlisted declined case (q4_1 x f16) is still only "not supported"
+set(TBO_RS_CASE "m=16,n=1,k=256,bs=\\[1,1\\],nr=\\[1,1\\],per=\\[0,1,2,3\\],")
+set(TBO_RS_LIST ${CMAKE_CURRENT_SOURCE_DIR}/required-support-selftest.tsv)
+add_test(NAME test-backend-ops-required-support-fails
+         COMMAND $<TARGET_FILE:test-backend-ops> test -b CPU -o MUL_MAT -p "type_a=q4_0,type_b=f(16|32),${TBO_RS_CASE}"
+                 --required-support ${TBO_RS_LIST})
+set_tests_properties(test-backend-ops-required-support-fails PROPERTIES WILL_FAIL TRUE LABELS "main behavior")
+add_test(NAME test-backend-ops-required-support-control
+         COMMAND $<TARGET_FILE:test-backend-ops> test -b CPU -o MUL_MAT -p "type_a=q4_0,type_b=f(16|32),${TBO_RS_CASE}")
+set_tests_properties(test-backend-ops-required-support-control PROPERTIES LABELS "main behavior")
+add_test(NAME test-backend-ops-required-support-unlisted
+         COMMAND $<TARGET_FILE:test-backend-ops> test -b CPU -o MUL_MAT -p "type_a=q4_1,type_b=f(16|32),${TBO_RS_CASE}"
+                 --required-support ${TBO_RS_LIST})
+set_tests_properties(test-backend-ops-required-support-unlisted PROPERTIES LABELS "main behavior")
+
 # FLASH_ATTN_EXT with an exact KV tail on the CPU (docs/development/kv-exact-tail.md)
 llama_build_and_test(test-fa-tail.cpp LABEL "main backend" LINK ggml)
 

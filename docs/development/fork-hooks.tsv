@@ -106,12 +106,15 @@ tq-weights	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_clamp	case GGML_TYPE_T
 tq-weights	ggml/src/ggml-cuda/convert.cu	ggml_get_to_bf16_cuda	case GGML_TYPE_TQ[34]_1S:	2	required	BF16 dequantize for the cuBLAS path of TQ weights (fork addition with the restore, 2026-12-13)
 tq-weights	ggml/src/ggml-cuda/convert.cu	ggml_get_to_bf16_nc_cuda	case GGML_TYPE_TQ[34]_1S:	2	required	BF16 dequantize, non-contiguous (fork addition with the restore, 2026-12-13)
 tq-weights	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	case GGML_TYPE_TQ[34]_1S:	2	required	CUDA GET_ROWS of a TQ table (token embedding). Lost at dce2c2b08, restored 2026-12-13
-tq-weights	ggml/src/ggml-cuda/mmvq.cu	ggml_cuda_should_use_mmvq	GGML_TYPE_TQ[34]_1S	2	required	mmvq has no TQ kernel: refusing it keeps TQ on mmvq-tq.cu. Lost at dce2c2b08, restored 2026-12-13
+tq-weights	ggml/src/ggml-cuda/mmvq.cu	ggml_cuda_should_use_mmvq	\bggml_cuda_is_tq_weight\b	1	required	mmvq has no TQ kernel: refusing TQ (ggml_cuda_is_tq_weight) keeps it on mmvq-tq.cu. Lost at dce2c2b08, restored 2026-12-13
 tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat	\bggml_cuda_mul_mat_tq4_1s_cublas\b	1	required	TQ4_1S above 8 columns: dequantize to F16 for a cuBLAS GEMM. Lost at dce2c2b08, restored 2026-12-13
 tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat_id_needs_sync	\bggml_cuda_is_tq_weight\b	1	required	TQ MUL_MAT_ID runs expert by expert, so it needs the sync (keeps CUDA graphs off). Lost at dce2c2b08, restored 2026-12-13
 tq-weights	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat_id	\bggml_cuda_is_tq_weight\b	1	required	TQ is kept off the grouped MUL_MAT_ID kernels, which have no TQ case. Lost at dce2c2b08, restored 2026-12-13
-tq-weights	tests/test-backend-ops.cpp	(file)	\btest_set_rows_tq4_1s\b	2	required	the TQ4_1S SET_ROWS test: struct and cases. Lost at dce2c2b08, restored 2026-12-13
 tq-weights	tests/test-backend-ops.cpp	make_test_cases_eval	GGML_TYPE_TQ[34]_1S	4	required	the TQ MUL_MAT, MUL_MAT_ID, GET_ROWS cases and the Gemma-4 TQ4_1S grid (added with the restore, 2026-12-13)
+tq-weights	gguf-py/gguf/gguf_reader.py	(file)	\b_LEGACY_PRIVATE_TYPES\b	2	required	the legacy raw type ids 45 and 46 that gguf.cpp also accepts (2026-12-13)
+gpu-support-gate	tests/test-backend-ops.cpp	main	--required-support	1	required	the option of the strict mode (2026-12-13)
+gpu-support-gate	tests/test-backend-ops.cpp	(file)	\brequired_support_find\b	2	required	strict mode: a declined case of a listed op and types fails (definition and the check in eval)
+gpu-support-gate	tests/CMakeLists.txt	(file)	test-backend-ops-required-support	3	required	the CPU self-tests of the strict mode: a listed case fails, the control and an unlisted case pass
 tq-weights	tests/test-quantize-fns.cpp	test_vec_dot_q	\bggml_quantize_chunk\b	1	required	every quantizable type through ggml_quantize_chunk (added with the restore, 2026-12-13)
 tq-weights	gguf-py/gguf/constants.py	(file)	\bMOSTLY_TQ[34]_1S\b	2	required	the file-type names of the TQ types. Lost at dce2c2b08, restored 2026-12-13
 turbo-kv-types	ggml/src/ggml-metal/ggml-metal-device.m	(file)	GGML_TYPE_TURBO[234]_0	1	known-loss	Metal has no TurboQuant KV type: only GGML_OP_TURBO_WHT survives there. Lost at dce2c2b08

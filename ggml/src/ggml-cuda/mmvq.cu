@@ -2,6 +2,7 @@
 #include "l2-hint.cuh"
 #include "mmvq-ptq1_0.cuh"
 #include "mmvq-pq2_0.cuh"
+#include "mmvq-tq.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -344,7 +345,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     // TQ3_1S / TQ4_1S have no mmvq kernel: they take their own fused kernels (mmvq-tq.cu, from ggml_cuda_mul_mat)
-    if (!ggml_is_quantized(type) || type == GGML_TYPE_TQ3_1S || type == GGML_TYPE_TQ4_1S) {
+    if (!ggml_is_quantized(type) || ggml_cuda_is_tq_weight(type)) {
         return false;
     }
 #if !defined(GGML_USE_HIP)

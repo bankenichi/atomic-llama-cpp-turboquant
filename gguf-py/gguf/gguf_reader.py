@@ -32,6 +32,14 @@ from gguf.constants import (
     GGUFEndian,
 )
 
+# This fork wrote its TQ3_1S / TQ4_1S weights with the raw tensor type ids 45 / 46 before it moved its private types
+# to 240-244; the C++ reader maps the two ids the same way (gguf_normalize_legacy_private_type in ggml/src/gguf.cpp,
+# which also says why 42-44 must not be mapped: upstream uses them). Revisit if upstream ever assigns 45 or 46.
+_LEGACY_PRIVATE_TYPES = {
+    45: GGMLQuantizationType.TQ3_1S,
+    46: GGMLQuantizationType.TQ4_1S,
+}
+
 # limits mirroring ggml/src/gguf.cpp (not part of gguf.h)
 GGUF_MAX_STRING_LENGTH  = 1024 * 1024 * 1024
 GGUF_MAX_ARRAY_ELEMENTS = 1024 * 1024 * 1024
@@ -351,7 +359,8 @@ class GGUFReader:
             if tensor_name in tensor_names:
                 raise ValueError(f'Found duplicated tensor with name {tensor_name}')
             tensor_names.add(tensor_name)
-            ggml_type = GGMLQuantizationType(raw_dtype[0])
+            raw_type = int(raw_dtype[0])
+            ggml_type = _LEGACY_PRIVATE_TYPES[raw_type] if raw_type in _LEGACY_PRIVATE_TYPES else GGMLQuantizationType(raw_type)
             # use Python ints: np.prod on uint64 wraps silently on overflow
             n_elems = 1
             for dim in dims.tolist():

@@ -380,9 +380,10 @@ static int test_vec_dot_q(bool verbose) {
                 printf("%5s absolute quantization error:    %s (%f)\n", ggml_type_name(type), RESULT_STR[failed], total_error);
             }
 
-            // the quantizer's entry point (llama-quantize, the converters) must know every storage type: a type it
-            // does not handle aborts there, and nothing else exercises it (an upstream merge dropped TQ3_1S/TQ4_1S
-            // from it unnoticed). Q8_K is an activation-only type.
+            // the quantizer's entry point (llama-quantize, the converters) must know each weight type it can write: a type it
+            // does not handle aborts there, and nothing else exercises it (an upstream merge dropped TQ3_1S/TQ4_1S from it
+            // unnoticed). Checked for every type that reaches this point, except Q8_K (activation-only) and the types that
+            // need an importance matrix; the TURBO KV types and S1_32 are skipped above.
             if (type != GGML_TYPE_Q8_K && !ggml_quantize_requires_imatrix(type)) {
                 std::vector<uint8_t> chunk_q(ggml_row_size(type, test_size));
                 std::vector<float> chunk_out(test_size);

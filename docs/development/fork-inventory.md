@@ -49,9 +49,13 @@ visible in every run: it is listed in the output, it does not fail the run, and 
 "restored: flip to required". Never delete a row to make the check pass: restore the hook, or mark the row `known-loss`
 with a note (and an entry under "Known losses") when the loss is accepted.
 
-**GPU check (maintainer, before merging to `main`)**: the script reads source text only. Whether CUDA still *accepts* an
-operation is checked on a machine with a GPU: `test-backend-ops support -b CUDA0` on a CUDA build, compared with the
-types and ops this inventory says CUDA runs; a `yes` that became `no` is a fallback to the CPU.
+**GPU gate (maintainer, before merging to `main`)**: the script reads source text only. Whether CUDA still *accepts* an
+operation is checked on a machine with a GPU, on a CUDA build:
+`test-backend-ops -b CUDA0 -o MUL_MAT,MUL_MAT_ID,GET_ROWS,SET_ROWS,TURBO_WHT,GATED_DELTA_NET_REPLAY --required-support docs/development/fork-gpu-support.tsv`.
+`docs/development/fork-gpu-support.tsv` lists the fork's ops and types that CUDA must run (backend, op, weight type,
+activation type, note), seeded from this inventory. A case of a listed op and types that CUDA declines fails the run; a
+plain run only prints it as "not supported" and passes. The ctest cases `test-backend-ops-required-support-*` check the
+mode on the CPU. When an entry below says CUDA runs a new type or op, add the list line in the same commit.
 
 ### What the check does not catch
 
@@ -81,7 +85,8 @@ for MUL_MAT, MUL_MAT_ID and GET_ROWS, the call of the TQ mat-vec kernel, the inc
 tests, and the `gguf-py` constants for TQ3_1S, TQ4_1S and TURBO2_0 / 3_0 / 4_0, all lost at `dce2c2b08`. The restore also
 added rows for hooks the table did not cover (`ggml_quantize_chunk`, the CPU element-wise ops, CUDA GET_ROWS, the BF16
 converters, the mmvq refusal, the MUL_MAT_ID guards, the new tests). Details: `docs/development/upstream-convergence-ledger.md`,
-section "Losses of the 2026-08-21 merge".
+section "Losses of the 2026-08-21 merge". The review of the restore is `docs/development/reviews/2026-12-aug-merge-losses--claude-sonnet-5.5.md`;
+what was done with each finding is in the same ledger section.
 
 **Deliberately not restored** (no rows):
 
@@ -90,10 +95,16 @@ section "Losses of the 2026-08-21 merge".
   through `set_tensor_n`, which it did not cover, so it could leave Q8_0-typed tensors holding TQ4_1S bytes. The native
   path runs without it.
 - The `ASM_MASM` branch of `project("ggml" ...)` and the `CMP0194` policy block in `ggml/CMakeLists.txt` (the two
-  `windows-build` rows were removed with this entry). Upstream never had either: the only commit that adds `ASM_MASM` is
-  the fork's `aa1ccc1ae` (2026-06-15). A configure with the Visual Studio 18 2026 generator, CMake 4.4.3 and MSVC
+  `windows-build` rows were removed with this entry). Upstream had the `CMP0194` block for five days (added in
+  `acc37a42e`, 2026-04-14, removed in `09b4efa95`, 2026-04-19, because it broke MSVC builds) and never the `ASM_MASM`
+  branch. The fork kept the block and added the `ASM_MASM` branch beside it (`aa1ccc1ae`, 2026-06-15); the 2026-08-21
+  merge took upstream's file, which has neither. (This paragraph said "upstream never had either" until the review of
+  2026-12-13.) A configure with the Visual Studio 18 2026 generator, CMake 4.4.3 and MSVC
   (CPU backend) succeeds on the current tree without them; CMake prints a `CMP0194` developer warning and nothing
   else. CI builds with Ninja, which never needed them.
+- `test_set_rows_tq4_1s` in `test-backend-ops`. No backend of the fork writes TQ4_1S rows: CUDA's SET_ROWS never had the
+  type (before the merge either), and the Vulkan pipeline is gone. On CUDA the test could only print "not supported", and
+  on the CPU it would compare the CPU with itself.
 
 Not losses, so not rows: the Metal GDN raw-gate and rows variants were dropped on purpose and `supports_op` refuses them
 (`docs/development/upstream-convergence-2026-12.md`); the L8V verify kernel is documented as unreachable; the group-32
@@ -114,6 +125,15 @@ fork-hooks summary: 432 rows checked on working tree: 427 required ok, 0 FAIL, 5
 ```
 
 The 19 added rows and the 8 flipped ones all fail on `main` at `d63f9e85a` (the tree before the restore), so they prove the fork's code.
+
+After the review of the restore (same day: the `test_set_rows_tq4_1s` row removed, the mmvq row changed to
+`ggml_cuda_is_tq_weight`, rows added for `gguf_reader.py` and the three `gpu-support-gate` rows):
+
+```
+fork-hooks summary: 435 rows checked on working tree: 430 required ok, 0 FAIL, 5 known-loss still lost, 0 known-loss restored; orphan files: 0 warnings, 4 known
+```
+
+The four added rows and the changed mmvq row fail on `main` at `d63f9e85a`.
 
 Would the check have caught the August loss? With the TQ CUDA rows treated as required (`--known-loss-as-required`), restricted to
 the rows of `tq-weights` in `ggml-cuda.cu` (the rows of other files describe things that did not exist in the same form then):
@@ -220,10 +240,10 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Hook table rows: 41 required, 2 known-loss.
 - Surface: `llama-quantize TQ3_1S|TQ4_1S` (`tools/quantize/quantize.cpp`), types 243/244, env (historical, unused since the August 2026 merge) `GGML_TQ_NATIVE`, `GGML_TQ_CONVERT_Q8`.
 - Fork-owned files: `ggml/src/ggml-cuda/mmvq-tq.cu`, `mmvq-tq.cuh` (the fused mat-vec kernels, `ggml_cuda_mul_mat_tq4_1s_cublas`, `ggml_cuda_is_tq_weight`), `ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq4_1s.comp`, `mul_mat_vec_tq4_1s.comp` (**not wired**).
-- Hook sites: `ggml/src/ggml.c` (`[GGML_TYPE_TQ3_1S]` traits, `ggml_quantize_chunk`) · `ggml/src/ggml-cpu/ggml-cpu.c` (`[GGML_TYPE_TQ3_1S]`, `ggml_vec_dot_tq3_1s_q8_0`, `ggml_vec_dot_tq4_1s_q8_0`) · `ggml/src/ggml-cpu/ops.cpp` (the TQ cases of add, add1, acc, out_prod, set, get_rows, clamp) · `ggml/src/ggml-quants.c` (`ggml_validate_row_data`) · `ggml/src/ggml-cuda/ggml-cuda.cu` (include of `mmvq-tq.cuh`; `ggml_cuda_mul_mat` calls `ggml_cuda_mul_mat_tq` up to 8 columns, `ggml_cuda_mul_mat_tq4_1s_cublas` above, else the cuBLAS path; `ggml_cuda_mul_mat_id_needs_sync` and `ggml_cuda_mul_mat_id` keep TQ on the per-expert path; `supports_op` labels for MUL_MAT, MUL_MAT_ID with F32 or F16 activations, and GET_ROWS) · `ggml/src/ggml-cuda/mmvq.cu` (`ggml_cuda_should_use_mmvq` refuses TQ) · `ggml/src/ggml-cuda/getrows.cu` (`ggml_cuda_get_rows_switch_src0_type`) · `ggml/src/ggml-cuda/convert.cu` (`k_dequantize_tq4_1s_warp`; the BF16 converters `ggml_get_to_bf16_cuda`, `ggml_get_to_bf16_nc_cuda`) · `ggml/src/gguf.cpp` (`gguf_normalize_legacy_private_type`) · `src/llama-model-loader.cpp` · `src/llama-quant.cpp` (`llama_ftype_get_default_type`) · `tools/quantize/quantize.cpp` · `gguf-py/gguf/constants.py`.
+- Hook sites: `ggml/src/ggml.c` (`[GGML_TYPE_TQ3_1S]` traits, `ggml_quantize_chunk`) · `ggml/src/ggml-cpu/ggml-cpu.c` (`[GGML_TYPE_TQ3_1S]`, `ggml_vec_dot_tq3_1s_q8_0`, `ggml_vec_dot_tq4_1s_q8_0`) · `ggml/src/ggml-cpu/ops.cpp` (the TQ cases of add, add1, acc, out_prod, set, get_rows, clamp) · `ggml/src/ggml-quants.c` (`ggml_validate_row_data`) · `ggml/src/ggml-cuda/ggml-cuda.cu` (include of `mmvq-tq.cuh`; `ggml_cuda_mul_mat` calls `ggml_cuda_mul_mat_tq` up to 8 columns, `ggml_cuda_mul_mat_tq4_1s_cublas` above for TQ4_1S unless an F32 or BF16 accumulation is requested, else the cuBLAS path; `ggml_cuda_mul_mat_id_needs_sync` and `ggml_cuda_mul_mat_id` keep TQ on the per-expert path; `supports_op` labels for MUL_MAT and MUL_MAT_ID with F32 activations, and GET_ROWS) · `ggml/src/ggml-cuda/mmvq.cu` (`ggml_cuda_should_use_mmvq` refuses TQ through `ggml_cuda_is_tq_weight`) · `ggml/src/ggml-cuda/getrows.cu` (`ggml_cuda_get_rows_switch_src0_type`) · `ggml/src/ggml-cuda/convert.cu` (`k_dequantize_tq4_1s_warp`; the BF16 converters `ggml_get_to_bf16_cuda`, `ggml_get_to_bf16_nc_cuda`) · `ggml/src/gguf.cpp` (`gguf_normalize_legacy_private_type`) · `src/llama-model-loader.cpp` · `src/llama-quant.cpp` (`llama_ftype_get_default_type`) · `tools/quantize/quantize.cpp` · `gguf-py/gguf/constants.py` · `gguf-py/gguf/gguf_reader.py` (`_LEGACY_PRIVATE_TYPES`, the raw ids 45 and 46).
 - History: the August 2026 upstream merge dropped the CUDA dispatch, the tests and the `gguf-py` names; they were restored on 2026-12-13 (see "Known losses"). Still missing: Metal and Vulkan kernels (known loss), the load-time Q8_0 conversion (deliberately not restored).
 - Backends: CPU, CUDA (and HIP through the shared CUDA sources *(inferred)*). Metal and Vulkan fall back to the CPU through `supports_op` returning false.
-- Tests: `test-backend-ops` (`test_set_rows_tq4_1s`; MUL_MAT at n 1 to 129, batched, F16 activations; MUL_MAT_ID; GET_ROWS; the TQ4_1S grid at Gemma-4 sizes), `test-quantize-fns` (round trip and `ggml_quantize_chunk`), `test-gguf`. Notices GPU fallback? Only `test-backend-ops -b CUDA0` or `support -b CUDA0` run by hand (a refused case counts as not supported, not failed); not in CI. The CUDA run of the restored cases is pending (no GPU run yet).
+- Tests: `test-backend-ops` (MUL_MAT at n 1 to 129, batched, broadcast, permuted, with F32 and BF16 accumulation requests; MUL_MAT_ID, also with one activation row for all experts; GET_ROWS, also batched and through a view; the TQ4_1S grid at Gemma-4 sizes; all with F32 activations), `test-quantize-fns` (round trip and `ggml_quantize_chunk`), `test-gguf`, `gguf-py/tests/test_gguf_reader_validation.py` (the legacy ids). Notices GPU fallback? Yes, on a GPU machine: the GPU gate (`--required-support docs/development/fork-gpu-support.tsv`) lists MUL_MAT, MUL_MAT_ID and GET_ROWS of both types, so a declined case fails. Not in CI (no GPU). The first CUDA run of the gate and of the cases is pending.
 - Engagement: `GGML_SCHED_DEBUG=2`: `MUL_MAT` of a TQ weight shows on the CUDA backend; `test-backend-ops support -b CUDA0` shows "yes" for the TQ cases.
 - Doc: `docs/development/upstream-convergence-ledger.md` (row "TQ3/TQ4 weights"), `docs/development/pre-convergence-baseline-2026-08-21.md`.
 
@@ -494,6 +514,15 @@ listed. The exact boundary is *(inferred)* from identifier counts at the merge b
 ### fork-tools — standalone tools
 - Hook table rows: none (see "What the check does not catch").
 - `tools/kld-compare`, `tools/logits-dump`, `tools/mtp-export`, `tools/kv-mean-center`, `tools/llama-config-ui`, `tools/server` additions. Built through their `CMakeLists.txt`; no CI step runs them.
+
+### gpu-support-gate — strict mode of `test-backend-ops` (`--required-support`)
+- Hook table rows: 3 required.
+- Surface: `test-backend-ops --required-support <list>`; the list `docs/development/fork-gpu-support.tsv` (columns backend, op, weight type, activation type, note; `*` matches anything, `-` an absent source).
+- Fork-owned files: `docs/development/fork-gpu-support.tsv`, `tests/required-support-selftest.tsv`.
+- Hook sites: `tests/test-backend-ops.cpp` (`required_support_load`, `required_support_find`, the check in `test_case::eval` before a declined case is skipped, the option and the per-line summary in `main`) · `tests/CMakeLists.txt` (three ctest cases).
+- Behaviour: a case whose backend declines it and whose op and types match a line for that backend fails with "declined, but listed in --required-support"; an unlisted declined case is still skipped. The weight type is `src[0]` (for FLASH_ATTN_EXT the K cache, `src[1]`; for SET_ROWS and CPY the destination), the activation type `src[1]` (`src[0]` for FLASH_ATTN_EXT, SET_ROWS and CPY). At the end each line prints how many cases it matched and how many were declined, and warns when none matched.
+- Backends: any; the list's lines are per backend (name prefix).
+- Tests: ctest `test-backend-ops-required-support-fails` (a listed case the CPU declines fails the run), `-control` (the same cases without the list pass), `-unlisted` (a declined case the list does not name is skipped). Notices GPU fallback? This is the check that does, run on a GPU machine (the GPU gate above); not in CI.
 
 ---
 
