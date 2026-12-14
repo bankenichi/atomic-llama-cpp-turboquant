@@ -63,6 +63,21 @@ static __global__ void tq_prerotate_q8_1(
 // Rescale factor to recover float centroids: 2.733 / 127
 static constexpr float TQ4_CENTROID_I8_RESCALE = 2.733f / 127.0f;
 
+// Four centroid_i8 values for four 4-bit indices held one per byte of `sel` (each 0..15). __byte_perm reads its
+// selector as four 4-bit fields from the low 16 bits (bits 0-2 pick one of the 8 input bytes, bit 3 replicates that
+// byte's sign), so the indices are first packed into those fields. The code before this fix passed the byte-packed
+// indices straight in, which looked up index n0, then entry 0, then n1, then entry 0 (and replicated signs): every
+// TQ4_1S product of 1 to 8 columns on NVIDIA was wrong. It went unnoticed because TQ4_1S weights were converted to
+// Q8_0 at load until the August 2026 merge, so this kernel never ran; the GPU gate's TQ4_1S MUL_MAT cases caught it.
+__device__ __forceinline__ int tq4_cents4_reg(uint32_t sel, uint32_t cr03, uint32_t cr47, uint32_t cr8b, uint32_t crcf) {
+    const uint32_t s16  = (sel & 0xFu) | ((sel >> 4) & 0xF0u) | ((sel >> 8) & 0xF00u) | ((sel >> 12) & 0xF000u);
+    const uint32_t s3   = s16 & 0x7777u;               // the entry within each half of the table
+    const uint32_t flo  = __byte_perm(cr03, cr47, s3);  // entries 0-7
+    const uint32_t fhi  = __byte_perm(cr8b, crcf, s3);  // entries 8-15
+    const uint32_t m    = (s16 >> 3) & 0x1111u;         // 1 where the index is 8 or more
+    return (int) __byte_perm(flo, fhi, 0x3210u | (m << 2)); // byte i of flo, or byte i of fhi
+}
+
 // Register-based centroid lookup: maps 4 qs bytes (1 uint32) to 2 packed 4× centroid_i8 for dp4a.
 // Processes a full uint32 at once, sharing nibble extraction across both byte pairs.
 __device__ __forceinline__ void tq4_cents8_reg(uint32_t four_bytes, int &c0, int &c1) {
@@ -81,23 +96,8 @@ __device__ __forceinline__ void tq4_cents8_reg(uint32_t four_bytes, int &c0, int
     const uint32_t sel0 = __byte_perm(lo, hi, 0x5140u);
     const uint32_t sel1 = __byte_perm(lo, hi, 0x7362u);
 
-    // Lookup centroids for sel0 (elements from qs bytes 0-1)
-    {
-        const uint32_t flo = __byte_perm(CR03, CR47, sel0);
-        const uint32_t fhi = __byte_perm(CR8B, CRCF, sel0);
-        const uint32_t msb = (sel0 >> 3) & 0x01010101u;
-        const uint32_t psel = 0x03020100u | (msb << 2);
-        c0 = (int)__byte_perm(flo, fhi, psel);
-    }
-
-    // Lookup centroids for sel1 (elements from qs bytes 2-3)
-    {
-        const uint32_t flo = __byte_perm(CR03, CR47, sel1);
-        const uint32_t fhi = __byte_perm(CR8B, CRCF, sel1);
-        const uint32_t msb = (sel1 >> 3) & 0x01010101u;
-        const uint32_t psel = 0x03020100u | (msb << 2);
-        c1 = (int)__byte_perm(flo, fhi, psel);
-    }
+    c0 = tq4_cents4_reg(sel0, CR03, CR47, CR8B, CRCF);
+    c1 = tq4_cents4_reg(sel1, CR03, CR47, CR8B, CRCF);
 }
 
 // ============================================================================
