@@ -23,6 +23,23 @@ bool ggml_cuda_basalt_opt_in(int cc, const char * name);
 // log levels may hide ggml's info lines, llama-server's among them). printf-style; `name` the mechanism.
 void ggml_cuda_basalt_log_once(const char * name, const char * fmt, ...);
 
+// Round L (the prefill ledger's rows, 2026-12-14): one opt-in switch a row, named in GGML_CUDA_BASALT_ON and decided
+// only through ggml_cuda_basalt_sw_on (one owner). Its decision is on stderr when a CUDA backend starts (ON, or OFF
+// with the reason it cannot run here), whatever GGML_CUDA_BASALT_LOG says; its uses are counted, with a line at the
+// 1st, 2nd, 4th, 8th ... use (a server's log shows the count without a clean exit) and the totals at exit.
+enum ggml_cuda_basalt_sw {
+    GGML_CUDA_BASALT_SW_Q8PROMPT, // row 1: the int8 projections of a prompt on Basalt's per-32 Q8 GEMM
+    GGML_CUDA_BASALT_SW_COUNT,
+};
+
+bool ggml_cuda_basalt_sw_on(int cc, ggml_cuda_basalt_sw sw);
+
+// a use of the switch: `items` what it ran on (the columns of a product, ...)
+void ggml_cuda_basalt_sw_use(ggml_cuda_basalt_sw sw, int64_t items);
+
+// the decisions of the switches named in GGML_CUDA_BASALT_ON, once per device (ggml_backend_cuda_init)
+void ggml_cuda_basalt_sw_announce(int device);
+
 bool ggml_cuda_basalt_wgemm_supported(const ggml_tensor * op, int cc);
 
 void ggml_cuda_basalt_wgemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

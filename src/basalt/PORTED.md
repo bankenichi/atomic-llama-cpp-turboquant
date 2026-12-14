@@ -589,6 +589,21 @@ indexer's pools) and for the ubatch of a batch over all the cells at all of them
 span more than N cells (`n_kv_bound`) in ubatches of `n_ubatch x N / cells` tokens, on Basalt's 256-token grid: the
 chunk sized by the budget, with cells x tokens as the fork's bytes.
 
+Round L, the prefill ledger's rows (2026-12-14): one opt-in switch a row, a name in `GGML_CUDA_BASALT_ON` decided only
+through `ggml_cuda_basalt_sw_on` (`ggml/src/ggml-cuda/basalt-wgemm.cu`). When a CUDA backend starts it prints the
+decision of each switch the variable names (ON, or OFF with the reason), and each use is counted: a line at the 1st,
+2nd, 4th ... use and the totals at exit. Glue.
+
+- Row 1, the dense projections (`q8prompt`): Basalt's prompt path runs a Q8_0 matrix on its per-32 Q8 GEMM
+  (`src/prefill/q8_gemm.cu`, already ported in round K0 and unused until now; `models/qwen4exp/prefill/projection.cpp`,
+  `dense_proj`'s native branch: the FP16 rows rounded per 32 values, the products on the int8 tensor cores). The pack's
+  I8 projections ran on `dense_sk`'s tensor-core form at prompt widths, or on Basalt's i8 GEMM with one activation
+  scale a token (`i8prompt`, opt-in for its KLD). The glue (`basalt_q8_prompt` in
+  `ggml/src/ggml-cuda/basalt-dense.cu`) runs them on `q8::gemm` at dense_sk's precision: the activations through
+  `q8::quantize`, the codes read in place, the weight's block scales written per call as the row's scale. The FP16
+  plane holds the scale times 2^12 and the activation scales carry 2^-12, so FP16's 11 bits cover row scales from
+  1.5e-8 to 16.
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -596,7 +611,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -693,5 +708,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-memory.h`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache.h`, `src/llama-memory-hybrid.cpp`, `src/llama-memory-hybrid-idx.cpp` | `llama_memory_i`, `n_kv_bound`, the full context's constructor, the hybrids, the full kpool context | `n_kv_bound(`, `set_reserve_cells(`, `get_reserve_cells()` | the memory bounds a graph's cells and reserves for N cells (`--ubatch-fit-cells`) |
 | `src/llama-context.cpp`, `src/llama-context.h`, `src/llama-cparams.h`, `include/llama.h`, `src/llama-ext.h` | the constructor, `sched_reserve`, `decode`, `lm_prefix`, `~llama_context` | `ubatch fit ON: `, `set_reserve_cells(0)`, `init_batch(*balloc, ub_run`, `ubatch_fit_cells`, `llama_ubatch_fit_batches` | the switch's one owner, the reserve at both corners, a batch's smaller ubatches, the layer-major boundary at the batch's ubatch, the counter |
 | `common/arg.cpp`, `common/common.cpp`, `common/common.h`, `tests/CMakeLists.txt` | the options, the cparams, the test list | `--ubatch-fit-cells`, `test-ubatch-fit` | the switch and its CPU test |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_init` | `ggml_cuda_basalt_sw_announce(device)` | round L's switches print their decision at load |
+| `ggml/src/ggml-cuda/basalt-dense.cu` | `ggml_cuda_basalt_dense` | `basalt_q8_prompt(ctx` | row 1: a prompt's I8 projections on Basalt's per-32 Q8 GEMM (`q8prompt`, opt-in) |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

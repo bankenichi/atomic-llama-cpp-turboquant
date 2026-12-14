@@ -5,6 +5,7 @@
 
 #include "basalt-wgemm.cuh"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -59,12 +60,86 @@ bool ggml_cuda_basalt_on(int cc, const char * name) {
 #endif
 }
 
-bool ggml_cuda_basalt_opt_in(int cc, const char * name) {
+// whether GGML_CUDA_BASALT_ON names this mechanism: the variable's one reader
+static bool basalt_named_on(const char * name) {
     static const std::string on = [] {
         const char * e = std::getenv("GGML_CUDA_BASALT_ON");
         return std::string(",") + (e ? e : "") + ",";
     }();
-    return on.find(std::string(",") + name + ",") != std::string::npos && ggml_cuda_basalt_on(cc, name);
+    return on.find(std::string(",") + name + ",") != std::string::npos;
+}
+
+bool ggml_cuda_basalt_opt_in(int cc, const char * name) {
+    return basalt_named_on(name) && ggml_cuda_basalt_on(cc, name);
+}
+
+// Round L's switches (basalt-wgemm.cuh): name, what it runs, and the unit of its uses
+struct basalt_sw_def {
+    const char * name;
+    const char * what;
+    const char * unit;
+};
+
+static const basalt_sw_def k_basalt_sw[GGML_CUDA_BASALT_SW_COUNT] = {
+    { "q8prompt", "the I8 projections of 17 columns or more on Basalt's per-32 Q8 prompt GEMM (prefill/q8_gemm.cu), "
+                  "dense_sk otherwise", "columns" },
+};
+
+static std::atomic<uint64_t> g_basalt_sw_uses[GGML_CUDA_BASALT_SW_COUNT];
+static std::atomic<uint64_t> g_basalt_sw_items[GGML_CUDA_BASALT_SW_COUNT];
+
+static void basalt_sw_totals() {
+    for (int i = 0; i < GGML_CUDA_BASALT_SW_COUNT; ++i) {
+        if (basalt_named_on(k_basalt_sw[i].name)) {
+            fprintf(stderr, "ggml_cuda_basalt: %s: %llu uses in all (%llu %s)\n", k_basalt_sw[i].name,
+                (unsigned long long) g_basalt_sw_uses[i].load(), (unsigned long long) g_basalt_sw_items[i].load(),
+                k_basalt_sw[i].unit);
+        }
+    }
+    fflush(stderr);
+}
+
+bool ggml_cuda_basalt_sw_on(int cc, ggml_cuda_basalt_sw sw) {
+    return ggml_cuda_basalt_opt_in(cc, k_basalt_sw[sw].name);
+}
+
+void ggml_cuda_basalt_sw_use(ggml_cuda_basalt_sw sw, int64_t items) {
+    const uint64_t n = g_basalt_sw_uses[sw].fetch_add(1) + 1;
+    const uint64_t t = g_basalt_sw_items[sw].fetch_add((uint64_t) items) + (uint64_t) items;
+    if ((n & (n - 1)) == 0) {
+        fprintf(stderr, "ggml_cuda_basalt: %s: %llu uses (%llu %s)\n", k_basalt_sw[sw].name, (unsigned long long) n,
+            (unsigned long long) t, k_basalt_sw[sw].unit);
+        fflush(stderr);
+    }
+}
+
+void ggml_cuda_basalt_sw_announce(int device) {
+    static std::mutex mtx;
+    static std::set<int> said;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!said.insert(device).second) {
+        return;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    bool any = false;
+    for (int i = 0; i < GGML_CUDA_BASALT_SW_COUNT; ++i) {
+        const basalt_sw_def & d = k_basalt_sw[i];
+        if (!basalt_named_on(d.name)) {
+            continue;
+        }
+        any = true;
+        if (ggml_cuda_basalt_on(cc, d.name)) {
+            fprintf(stderr, "ggml_cuda_basalt: %s ON on device %d: %s\n", d.name, device, d.what);
+        } else {
+            fprintf(stderr, "ggml_cuda_basalt: %s OFF on device %d: %s\n", d.name, device,
+                ggml_cuda_basalt_named_off(d.name) ? "GGML_CUDA_BASALT_OFF names it" :
+                "Basalt's kernels are not built for this device's compute capability");
+        }
+    }
+    if (any && said.size() == 1) {
+        std::atexit(basalt_sw_totals);
+    }
+    fflush(stderr);
 }
 
 #if !defined(GGML_CUDA_BASALT)

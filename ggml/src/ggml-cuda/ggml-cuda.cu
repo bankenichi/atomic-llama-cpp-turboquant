@@ -5848,6 +5848,9 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         return nullptr;
     }
 
+    // round L's opt-in switches say at load whether they run (basalt-wgemm.cuh)
+    ggml_cuda_basalt_sw_announce(device);
+
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),
         /* .iface   = */ ggml_backend_cuda_interface,

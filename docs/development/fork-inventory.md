@@ -625,6 +625,17 @@ hooks for the port. A new hook and its row go in the same commit.
 - One op for a layer's hyper-connection read (the streams' mix, the RMS norm, the rank-256 down and up products, the inject), run on CUDA by Basalt's `hc_fp8_mix_read` in windows of 512 tokens; the CPU runs the reference. CUDA takes it at the compiled shape (width 2048, 4 streams, rank 256) with the matrices in device memory; elsewhere the probe turns the fused read off and the graph keeps the unfused ops. On by default where the Basalt targets are built.
 - Engagement: `GGML_CUDA_BASALT_LOG=1` prints "hcmix: hc read runs ..." once; `GGML_CUDA_BASALT_OFF=hcmix` keeps the unfused ops.
 
+### basalt-switches — round L's opt-in switches (the prefill ledger's rows)
+- Hook table rows: 4 required.
+- Fork-owned files: `ggml/src/ggml-cuda/basalt-wgemm.cu` / `.cuh` (`ggml_cuda_basalt_sw_on`, `ggml_cuda_basalt_sw_use`, `ggml_cuda_basalt_sw_announce`, the table `k_basalt_sw`).
+- Hook site: `ggml_backend_cuda_init` in `ggml-cuda.cu` (`ggml_cuda_basalt_sw_announce(device)`).
+- A row's switch is a name in `GGML_CUDA_BASALT_ON`, decided only through `ggml_cuda_basalt_sw_on`. When a CUDA backend starts, each switch the variable names prints `ggml_cuda_basalt: NAME ON on device D: ...`, or `OFF` with the reason. Its uses print `ggml_cuda_basalt: NAME: N uses (M unit)` at the 1st, 2nd, 4th ... use, so a server killed without a clean exit still shows them, and `... uses in all` at exit. A job asserts the ON line and a use line.
+
+### q8prompt — a prompt's I8 projections on Basalt's per-32 Q8 GEMM (round L, row 1)
+- Hook table rows: 4 required.
+- Fork-owned files: `ggml/src/ggml-cuda/basalt-dense.cu` (`basalt_q8_prompt_ok`, `basalt_q8_prompt`, the row-scale plane and the 2^-12 activation-scale kernels).
+- Opt-in `GGML_CUDA_BASALT_ON=q8prompt`: an I8 MUL_MAT of 17 columns or more, K a multiple of 64, an even row count, runs on Basalt's `q8::gemm` (`ggml/src/ggml-cuda/basalt/src/prefill/q8_gemm.cu`), the activations rounded per 32 values as dense_sk's q8_1 rows; it takes the shapes before `i8prompt`. Numerics and speed only on the card; the CPU path does not change.
+
 ### basalt-build — the Basalt targets in the build
 - Hook table rows: 11 required, 1 orphan row (design b: `ggml-basalt-prompt-attn` in `ggml/src/ggml-cuda/basalt/CMakeLists.txt`, Basalt's QSA prompt attention compiled and taken by the link check but not linked into ggml-cuda; the orphan row is its `qsa_prompt_attn.cu`).
 - Hook sites: `ggml/src/ggml-cuda/CMakeLists.txt` (`dense_sk.cu` compiled with ggml-cuda; `add_subdirectory(basalt)`; `GGML_CUDA_BASALT_TARGETS` linked and `GGML_CUDA_BASALT` defined where the toolkit and the architectures allow them) · `src/CMakeLists.txt` (`llama-basalt.cpp`, `add_subdirectory(basalt)`, `llama-basalt-port`, `LLAMA_BASALT_CPU_POOL` for the hosted MoE's CPU expert pool, `llama-moe-tier.cpp` for the adaptive tier's ranking) · `tests/CMakeLists.txt` (`test-basalt-view`).
