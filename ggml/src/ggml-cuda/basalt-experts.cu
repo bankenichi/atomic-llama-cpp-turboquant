@@ -83,6 +83,7 @@ struct basalt_experts_match {
     int last = -1; // index of the down product's node
     bool merged = false; // gate and up rows from one merged gate_up tensor (gate == up, the gate-up product)
     bool prompt = false; // a prompt chunk on the FP4 prompt kernels, else a decode window on the grouped kernel
+    bool two = false;    // the prompt chunk's activations as two FP4 terms (GGML_CUDA_BASALT_ON=a4x2prompt)
     bk::NativeExpertLayout L;
 };
 
@@ -133,6 +134,21 @@ static bool basalt_prompt_a4(const ggml_tensor * mm, int cc) {
 // TMA width)
 static bool basalt_prompt_widths(int64_t n_embd, int64_t n_ff) {
     return n_ff == 512 && (n_embd == 512 || n_embd == 2048 || n_embd == 2560) && fp4::tma_fits((int) n_embd, (int) n_ff);
+}
+
+// Opted in with GGML_CUDA_BASALT_ON=a4x2prompt: a product whose graph asks 8-bit activations (or leaves them to the
+// backend) runs on Basalt's FP4 prompt products with each activation row as two FP4 terms under its one token scale,
+// its rounding and the rounding of what that leaves (about 8 bits; fp4::Product::two, the form Basalt's prompt path
+// takes for its other models' experts, e.g. src/models/inkling2/prompt.cpp experts_fp4) at twice the FP4 MMA work
+static bool basalt_prompt_two(const ggml_tensor * mm, int cc) {
+    return basalt_prec_q8(mm) && ggml_cuda_basalt_opt_in(cc, "a4x2prompt");
+}
+
+// The widths the two-term path takes: the token planes' two-term widths (quantize_tokens), H's FP16 two-term widths
+// (quantize_f16), both products on the 256-row tiles (w_rows a multiple of 256)
+static bool basalt_prompt_two_widths(int64_t n_embd, int64_t n_ff) {
+    return (n_ff == 512 || n_ff == 1152 || n_ff == 1536) &&
+           (n_embd == 1536 || n_embd == 2048 || n_embd == 2304 || n_embd == 2816);
 }
 
 // a merged gate_up product's two halves as the GLU reads them: views of `gu` at 0 (gate) and n_ff floats (up)
@@ -341,13 +357,21 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
             BASALT_SKIP("prompt-types", "%s: %s, %s, %s, glu %d, %lld experts", gate->name, ggml_type_name(G->type),
                 ggml_type_name(U->type), ggml_type_name(D->type), (int) gop, (long long) n_e);
         }
-        if (!basalt_prompt_widths(n_embd, n_ff)) {
-            BASALT_SKIP("widths", "%s: %lld x %lld", gate->name, (long long) n_embd, (long long) n_ff);
-        }
-        if (!basalt_prompt_a4(gate, cc) || !basalt_prompt_a4(up, cc) || !basalt_prompt_a4(down, cc)) {
-            BASALT_SKIP("a8", "%s: activation precision asked %d %d %d (GGML_CUDA_BASALT_ON=a4prompt takes FP4 over 8 bits)",
-                gate->name, (int) ggml_prec_get_src(gate, 1), (int) ggml_prec_get_src(up, 1),
-                (int) ggml_prec_get_src(down, 1));
+        // two FP4 terms where opted in over an 8-bit request; else one FP4 term where the request allows 4 bits
+        m.two = basalt_prompt_two(gate, cc) && basalt_prompt_two(up, cc) && basalt_prompt_two(down, cc);
+        if (m.two) {
+            if (!basalt_prompt_two_widths(n_embd, n_ff)) {
+                BASALT_SKIP("widths", "%s: %lld x %lld (two terms)", gate->name, (long long) n_embd, (long long) n_ff);
+            }
+        } else {
+            if (!basalt_prompt_widths(n_embd, n_ff)) {
+                BASALT_SKIP("widths", "%s: %lld x %lld", gate->name, (long long) n_embd, (long long) n_ff);
+            }
+            if (!basalt_prompt_a4(gate, cc) || !basalt_prompt_a4(up, cc) || !basalt_prompt_a4(down, cc)) {
+                BASALT_SKIP("a8", "%s: activation precision asked %d %d %d (GGML_CUDA_BASALT_ON=a4prompt takes FP4 over "
+                    "8 bits, =a4x2prompt two FP4 terms)", gate->name, (int) ggml_prec_get_src(gate, 1),
+                    (int) ggml_prec_get_src(up, 1), (int) ggml_prec_get_src(down, 1));
+            }
         }
     } else if (!ggml_cuda_basalt_on(cc, "experts") || !basalt_prec_q8(gate) || !basalt_prec_q8(up) || !basalt_prec_q8(down)) {
         return false;
@@ -470,6 +494,88 @@ static void basalt_experts_prompt(ggml_backend_cuda_context & ctx, const basalt_
         b.ff         = (int) FF;
         fp4::run_batch(b, stream);
     }
+}
+
+// The same chunk with two FP4 terms an activation row (GGML_CUDA_BASALT_ON=a4x2prompt), as Basalt's prompt path runs
+// a layer's experts that way (src/models/inkling2/prompt.cpp, experts_fp4): the layer's experts in one launch per
+// product (Product::base, the blobs nb[2] apart), the tokens rounded once to two terms, the gate/up product as the
+// tail-scaled SwiGLU into FP16 rows of H by sorted row, H rounded to two terms per expert tile (quantize_f16), the down
+// product written to ggml's (token, slot) rows in FP32 (dst_ids) in place of Basalt's FP16 rows and combine
+static void basalt_experts_prompt_two(ggml_backend_cuda_context & ctx, const basalt_experts_match & m) {
+    const ggml_tensor * G   = m.gate->src[0];
+    const ggml_tensor * x   = m.gate->src[1];
+    const ggml_tensor * ids = m.gate->src[2];
+    const int64_t N  = G->ne[0];
+    const int64_t FF = G->ne[1];
+    const int     E  = (int) G->ne[2];
+    const int     K  = (int) ids->ne[0];
+    const int     T  = (int) ids->ne[1];
+    const int64_t P  = (int64_t) K*T;
+    cudaStream_t stream = ctx.stream();
+
+    const int32_t * idp = (const int32_t *) ids->data;
+    ggml_cuda_pool_alloc<int32_t> ids_rows(ctx.pool());
+    if (ids->nb[1] != (size_t) K*sizeof(int32_t)) {
+        ids_rows.alloc(P);
+        CUDA_CHECK(cudaMemcpy2DAsync(ids_rows.get(), K*sizeof(int32_t), ids->data, ids->nb[1], K*sizeof(int32_t), T,
+            cudaMemcpyDeviceToDevice, stream));
+        idp = ids_rows.get();
+    }
+
+    ggml_cuda_pool_alloc<char>    sort_scratch(ctx.pool(), bk::moe_sort_scratch((int) P, E));
+    ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
+    ggml_cuda_pool_alloc<int32_t> tok(ctx.pool(), P);
+    ggml_cuda_pool_alloc<int32_t> dst(ctx.pool(), P);
+    ggml_cuda_pool_alloc<int32_t> row_expert(ctx.pool(), P);
+    bk::moe_sort(idp, T, K, E, sort_scratch.get(), bounds.get(), tok.get(), dst.get(), row_expert.get(), stream);
+    ggml_cuda_pool_alloc<int32_t> tile_off(ctx.pool(), E + 1);
+    ggml_cuda_pool_alloc<int32_t> blk_off(ctx.pool(), E + 1);
+    fp4::plan_blocks(bounds.get(), E, tile_off.get(), blk_off.get(), stream);
+
+    // the token planes of two terms (2 * N values a row), H in FP16 by sorted row, H's planes of two terms
+    ggml_cuda_pool_alloc<char>     a4x(ctx.pool(), fp4::token_bytes(T, 2*N));
+    ggml_cuda_pool_alloc<float>    gsx(ctx.pool(), T);
+    ggml_cuda_pool_alloc<uint16_t> h16(ctx.pool(), (size_t) P*FF);
+    ggml_cuda_pool_alloc<char>     a4h(ctx.pool(), fp4::a4_bytes(P, 2*FF, E));
+    ggml_cuda_pool_alloc<float>    gsh(ctx.pool(), fp4::scale_count(P, E));
+    fp4::quantize_tokens((const float *) x->data, T, N, N, a4x.get(), gsx.get(), stream, true);
+
+    fp4::Product gu;
+    gu.base     = (const uint8_t *) G->data;
+    gu.stride   = G->nb[2];
+    gu.blk_off  = blk_off.get();
+    gu.blocks   = fp4::max_blocks(P, E);
+    gu.n        = E;
+    gu.w_rows   = 2*FF;
+    gu.w_cols   = N;
+    gu.a4       = a4x.get();
+    gu.gs       = gsx.get();
+    gu.bounds   = bounds.get();
+    gu.ids      = tok.get();
+    gu.tokens   = T;
+    gu.swiglu   = true;
+    gu.tail_off = m.L.bytes - 16; // the NVFP4 scale tail {s_gate, s_up, s_down, 0}
+    gu.dst_f16  = h16.get();
+    gu.ld_dst   = FF;
+    gu.two      = true;
+    fp4::run(gu, stream);
+
+    fp4::quantize_f16(h16.get(), bounds.get(), tile_off.get(), E, a4h.get(), gsh.get(), FF, FF, P, stream);
+
+    fp4::Product d = gu;
+    d.swiglu   = false;
+    d.ids      = nullptr;
+    d.w_off    = m.L.down_off;
+    d.w_rows   = N;
+    d.w_cols   = FF;
+    d.a4       = a4h.get();
+    d.gs       = gsh.get();
+    d.tile_off = tile_off.get();
+    d.dst_f16  = nullptr;
+    d.dst      = (float *) m.down->data;
+    d.dst_ids  = dst.get();
+    d.ld_dst   = N;
+    fp4::run(d, stream);
 }
 
 // ---- prompt chunks on Basalt's MMQ with 8-bit activations (GGML_CUDA_BASALT_ON=mmqprompt; design c) ----
@@ -730,6 +836,15 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context & ctx, ggml_cgraph * 
             (long long) q.m.gate->src[0]->ne[2], (long long) q.m.gate->src[2]->ne[1]);
         basalt_experts_mmq(ctx, q);
         return q.m.last - i + 1;
+    }
+    if (m.prompt && m.two) {
+        ggml_cuda_basalt_log_once("a4x2prompt",
+            "moe_fp4 runs the NVFP4 experts with two FP4 terms an activation row over the graph's 8-bit request "
+            "(GGML_CUDA_BASALT_ON=a4x2prompt), %lld x %lld, %lld experts, %lld tokens",
+            (long long) m.gate->src[0]->ne[0], (long long) m.down->src[0]->ne[0], (long long) m.gate->src[0]->ne[2],
+            (long long) m.gate->src[2]->ne[1]);
+        basalt_experts_prompt_two(ctx, m);
+        return m.last - i + 1;
     }
     if (m.prompt) {
         ggml_cuda_basalt_log_once("fp4prompt",
