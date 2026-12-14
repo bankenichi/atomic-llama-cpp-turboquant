@@ -83,7 +83,7 @@ struct basalt_experts_match {
     int last = -1; // index of the down product's node
     bool merged = false; // gate and up rows from one merged gate_up tensor (gate == up, the gate-up product)
     bool prompt = false; // a prompt chunk on the FP4 prompt kernels, else a decode window on the grouped kernel
-    bool two = false;    // the prompt chunk's activations as two FP4 terms (GGML_CUDA_BASALT_ON=a4x2prompt)
+    bool two = false;    // the prompt chunk's activations as two FP4 terms (on by default over an 8-bit request)
     bk::NativeExpertLayout L;
 };
 
@@ -136,12 +136,19 @@ static bool basalt_prompt_widths(int64_t n_embd, int64_t n_ff) {
     return n_ff == 512 && (n_embd == 512 || n_embd == 2048 || n_embd == 2560) && fp4::tma_fits((int) n_embd, (int) n_ff);
 }
 
-// Opted in with GGML_CUDA_BASALT_ON=a4x2prompt: a product whose graph asks 8-bit activations (or leaves them to the
-// backend) runs on Basalt's FP4 prompt products with each activation row as two FP4 terms under its one token scale,
-// its rounding and the rounding of what that leaves (about 8 bits; fp4::Product::two, the form Basalt's prompt path
-// takes for its other models' experts, e.g. src/models/inkling2/prompt.cpp experts_fp4) at twice the FP4 MMA work
+// On by default: a product whose activations ggml-cuda's MMQ would round to 8 bits (the graph asks for 8, as a .basalt
+// pack's NVFP4 experts do, or GGML_CUDA_MMQ_PREC makes it 8) runs on Basalt's FP4 prompt products with each activation
+// row as two FP4 terms under its one token scale, its rounding and the rounding of what that leaves (about 8 bits;
+// fp4::Product::two, the form Basalt's prompt path takes for its other models' experts, e.g.
+// src/models/inkling2/prompt.cpp experts_fp4) at twice the FP4 MMA work. GGML_CUDA_BASALT_OFF=a4x2prompt keeps
+// ggml-cuda's MMQ; GGML_CUDA_BASALT_ON=a4prompt takes one FP4 term instead.
 static bool basalt_prompt_two(const ggml_tensor * mm, int cc) {
-    return basalt_prec_q8(mm) && ggml_cuda_basalt_opt_in(cc, "a4x2prompt");
+    const ggml_prec p = ggml_prec_get_src(mm, 1);
+    if ((p != GGML_PREC_UNDEFINED && p != GGML_PREC_Q8) || !ggml_cuda_mmq_prec_src1_supported(p) ||
+            ggml_cuda_mmq_get_prec_src1(GGML_TYPE_NVFP4, p, cc) != GGML_PREC_Q8) {
+        return false; // above 8 bits, or 4 bits (the one-term path's)
+    }
+    return !ggml_cuda_basalt_opt_in(cc, "a4prompt") && ggml_cuda_basalt_on(cc, "a4x2prompt");
 }
 
 // The widths the two-term path takes: the token planes' two-term widths (quantize_tokens), H's FP16 two-term widths
@@ -357,7 +364,7 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
             BASALT_SKIP("prompt-types", "%s: %s, %s, %s, glu %d, %lld experts", gate->name, ggml_type_name(G->type),
                 ggml_type_name(U->type), ggml_type_name(D->type), (int) gop, (long long) n_e);
         }
-        // two FP4 terms where opted in over an 8-bit request; else one FP4 term where the request allows 4 bits
+        // two FP4 terms where MMQ would round to 8 bits; else one FP4 term where the request allows 4 bits
         m.two = basalt_prompt_two(gate, cc) && basalt_prompt_two(up, cc) && basalt_prompt_two(down, cc);
         if (m.two) {
             if (!basalt_prompt_two_widths(n_embd, n_ff)) {
@@ -369,7 +376,7 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
             }
             if (!basalt_prompt_a4(gate, cc) || !basalt_prompt_a4(up, cc) || !basalt_prompt_a4(down, cc)) {
                 BASALT_SKIP("a8", "%s: activation precision asked %d %d %d (GGML_CUDA_BASALT_ON=a4prompt takes FP4 over "
-                    "8 bits, =a4x2prompt two FP4 terms)", gate->name, (int) ggml_prec_get_src(gate, 1),
+                    "8 bits; GGML_CUDA_BASALT_OFF=a4x2prompt is set)", gate->name, (int) ggml_prec_get_src(gate, 1),
                     (int) ggml_prec_get_src(up, 1), (int) ggml_prec_get_src(down, 1));
             }
         }
@@ -496,7 +503,7 @@ static void basalt_experts_prompt(ggml_backend_cuda_context & ctx, const basalt_
     }
 }
 
-// The same chunk with two FP4 terms an activation row (GGML_CUDA_BASALT_ON=a4x2prompt), as Basalt's prompt path runs
+// The same chunk with two FP4 terms an activation row (on by default over an 8-bit request), as Basalt's prompt path runs
 // a layer's experts that way (src/models/inkling2/prompt.cpp, experts_fp4): the layer's experts in one launch per
 // product (Product::base, the blobs nb[2] apart), the tokens rounded once to two terms, the gate/up product as the
 // tail-scaled SwiGLU into FP16 rows of H by sorted row, H rounded to two terms per expert tile (quantize_f16), the down
@@ -840,7 +847,7 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context & ctx, ggml_cgraph * 
     if (m.prompt && m.two) {
         ggml_cuda_basalt_log_once("a4x2prompt",
             "moe_fp4 runs the NVFP4 experts with two FP4 terms an activation row over the graph's 8-bit request "
-            "(GGML_CUDA_BASALT_ON=a4x2prompt), %lld x %lld, %lld experts, %lld tokens",
+            "(GGML_CUDA_BASALT_OFF=a4x2prompt keeps MMQ), %lld x %lld, %lld experts, %lld tokens",
             (long long) m.gate->src[0]->ne[0], (long long) m.down->src[0]->ne[0], (long long) m.gate->src[0]->ne[2],
             (long long) m.gate->src[2]->ne[1]);
         basalt_experts_prompt_two(ctx, m);
