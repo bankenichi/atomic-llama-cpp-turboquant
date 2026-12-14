@@ -1055,8 +1055,84 @@ marks it experimental, grammar and pre-sampling probabilities turn it off, and w
 already short): it is the like-for-like setting against Basalt's bench. Chained drafts would be Basalt's one graph a
 chain, but the fork's chain graph exists only for the qwen35 graph (`graph_mtp::build_chain`); on the qwen4exp pack
 the speculative code reports "not supported by this context" and runs the loop (both arms above are the loop). Porting
-the chain to the qwen4exp MTP graph (its hyper-connection streams included) is more than two hours: a ledger row (D2).
+the chain to the qwen4exp MTP graph (its hyper-connection streams included) is ordered work (D2), not a deferral.
 A host-timing split of the verify (`LLAMA_HOST_TIMING`) did not print through the server's log and is not counted.
+
+### Round K3, step 1: the prefill ledger, both engines traced at one head
+
+Both engines on the card at f326b831b's code, one 16k prompt each, CUDA kernels, copies and runtime calls traced
+(`nsys -t cuda`, node-level graph trace). Basalt: its bench (`--kv int8 -p 16384 -r 2`), the second prompt (16,676
+tokens; its engine log reads it in 816 ms, 20,426 tok/s; the window from its first to its last prompt kernel is
+755.0 ms). The fork: the best prefill row with the trunk-only `-ot` (ub 4096, `--moe-stream`, `--moe-host-op`,
+page-locked host weights, q8_0 KV, cache 8,000 MiB), its 16k prompt after two short requests (16,413 tokens, 7,138
+tok/s on the server's timer, kernel window 2,255.6 ms). Every instant of each window is in exactly one row: while
+kernels run it is shared among the running kernels' rows, while only copies run it goes to the copy kind, and the
+rest is GPU idle, split by the CUDA call the host thread is inside (or host code outside any call). Kernels are
+assigned by exact name; nothing is left in a catch-all.
+
+| Row (ms per 16k prompt) | Fork | Basalt | Fork - Basalt | What the fork runs / what Basalt runs |
+|---|---:|---:|---:|---|
+| Routed experts: weight uploads with no kernel running (H2D) | 307.2 | 43.5 | +263.7 | 42.2 GB uploaded a prompt against Basalt's 10.1 GB: every 4,096-token piece uploads its layer's uncached experts again (four times a prompt); Basalt reads the prompt as one 16,896-token chunk and uploads each expert once |
+| Routed experts: cache-to-buffer copies with no kernel running (D2D) | 93.7 | 0.0 | +93.7 | 27.6 GB of device copies (15,212 copies of 1-8 MiB): the cached experts are copied into the layer's buffer every piece; Basalt computes from the cache slots in place |
+| GPU idle | 226.6 | 8.5 | +218.1 | split below |
+| Dense projections (attention, GDN, shared expert, router) | 355.3 | 138.1 | +217.2 | `dense_sk_mma_kernel` 297.7 ms in 902 calls, cuBLAS 32.1, `mul_mat_scale_dense` 17.3 / Basalt's prompt int8 GEMM `gemm_kernel` 126.0 ms in 170 calls (fused projections), `thin_kernel` 12.1 |
+| Routed experts GEMM | 246.1 | 89.5 | +156.6 | the same Basalt FP4 kernel (`gemm_kernel_256`, 201.8 ms, 312 calls) at 4,096-token pieces, plus MMQ 43.1 ms (32.5 of it in the 25-token piece) / one chunk, 160 calls |
+| Attention kernel | 280.6 | 155.7 | +124.9 | `flash_attn_ext_f16` / the QSA union kernel 91.8 + its split-D fallback 60.9 + union 2.7 (P5) |
+| Hyper-connection read and write | 282.9 | 183.3 | +99.6 | Basalt's decode kernels (`combine_stream_encode`, `down_small`, `grouped_up`, `finish_small_down`) in 2,686 launches / Basalt's prompt kernels `hc_read_kernel` 99.9, `gr_up_mix_q_kernel` 55.8, the FP8 down 20.0 in 240 launches |
+| Element-wise ggml ops | 91.0 | 0.0 | +91.0 | type converts 29.2, add/mul 28.3, copies 13.0, gated activations 11.3, norms 4.1, concat 2.3, other 2.8 / fused into Basalt's kernels |
+| Activation rotation and int8 quantize for the projections | 81.1 | 10.8 | +70.3 | `quantize_q8_1` 61.5 ms in 1,291 calls, FWHT 13.0, `quantize_kernel` 6.5 / Basalt writes int8 rows in the producing kernels' epilogues, its own quantize 10.8 |
+| Routed experts glue (route, sort, quantize, combine, host wait) | 77.3 | 12.8 | +64.5 | `k_moe_weighted_reduce_v4` 55.5, quantize 7.2, host wait 6.6, sort and plan 3.4 / Basalt's combine 1.6, bf16 quantize 6.6, route/place 4.6 |
+| PLE block (per-layer embedding) | 69.3 | 14.2 | +55.1 | `im2col_kernel` 68.4 ms (the depthwise causal conv as im2col + mul_mat) / `conv_residual_batch_kernel` 2.0 and its norms and GEMMs |
+| QSA block selection (indexer scores, top-k) | 48.3 | 25.3 | +23.0 | lightning indexer 29.8, radix top-k 18.3 / block scores 15.9, partition 9.4 |
+| GDN (linear attention) | 77.6 | 62.8 | +14.8 | the ported Basalt chain (`gdn_chunk`, `gdn_prepare`, `gdn_out_norm_token`) at 4,096-token pieces / one chunk |
+| D2H copies with no kernel running | 4.8 | 0.0 | +4.8 | |
+| Attention norm, RoPE, KV append | 13.8 | 10.5 | +3.3 | |
+| **Sum = window** | **2,255.6** | **755.0** | **+1,500.6** | |
+
+GPU idle, by what the host thread is doing (the fork's prompt runs as six pieces, 4,096 + 4,096 + 4,096 + 25 + 4,096 +
+4 tokens, because the server breaks the prompt 4 + n_ubatch and 4 tokens before its end for its two context
+checkpoints):
+
+| Idle row | Fork | Basalt |
+|---|---:|---:|
+| Host code outside any CUDA call: at the start of each 4,096-token piece (one 4-31 ms gap each: graph build, scheduling and inputs of the next piece) and between kernels | 110.0 | 5.5 |
+| Host code in the 25-token piece (per-layer expert planning) and the 4-token piece | 26.8 | |
+| Host blocked in `cudaStreamSynchronize` with nothing running on the card (32.9 ms of it in the 25-token piece's 40 per-layer id reads) | 42.4 | 2.4 |
+| Registering and unregistering the checkpoint's host buffer (`cudaHostRegister`, twice a prompt) | 20.1 | |
+| Kernel launches (`cudaLaunchKernel`/`Ex`; 9.7 ms of it in the launch-bound 4-token piece) | 13.4 | 0.3 |
+| Lazy kernel loading inside the prompt (`cuLibraryLoadData`, first piece) | 7.5 | |
+| `cudaMemcpyAsync` and other calls | 6.4 | 0.3 |
+| **Sum** | **226.6** | **8.5** |
+
+By piece, the fork's 4,096-token pieces take 478.9, 479.2, 489.1 and 559.6 ms (attention grows with depth), the
+25-token piece with its checkpoint 222.0 ms (100.1 ms of uploads with no kernel running, 75.0 ms idle) and the
+4-token piece 27.0 ms: the two checkpoint pieces cost 249 ms for 29 tokens. Basalt reads the prompt in one piece,
+takes one checkpoint from a pool it page-locked at load, and has no piece boundaries.
+
+**The benchmark rows against the trace.** The settings are the same; the order of requests is not. The
+benchmark's 16k prompt is the first request after the server loads; the trace's came after two short requests.
+Measured on one build, each variant reading 16k, 16k again, then 64k as its first requests:
+
+| Variant | 16k, first request | 16k, second request | 64k, third request | Card peak |
+|---|---:|---:|---:|---:|
+| Trunk-only `-ot` (layers 0-39) | 5,529 | 6,956 | 5,685 | 14,663 MiB |
+| The old `-ot` (every layer, blk.40 included) | 5,772 | 7,321 | 5,580 | 14,878 MiB |
+
+The first prompt after load costs about 0.6 s more than a later one (lazy kernel loading, first host registrations,
+the cache's first fill); the `-ot` pattern makes no prefill difference beyond the run-to-run spread (its +9 % is a
+decode row: the MTP block's experts on the card). The daily driver gets the cold number for its first prompt and the
+warm number after it. Basalt warms its prompt path at load with two internal prompts (11,086 and 8,705 tokens, 1.8 s,
+its engine log) and its bench reads after that, so the like-for-like benchmark row is the warm one: from here the 16k
+row is the second request (about 7,000-7,300 tok/s at f326b831b, same KLD, 0.0188, since the numerics do not change),
+the first-request number is its own row, and warming the prompt path at load the way Basalt does is a prefill row.
+
+What the ledger orders (fork - Basalt, largest first): expert weight movement (357 ms with no kernel running, plus the
+uploads' bandwidth inside the kernel rows: d2 with lending, one upload an expert a prompt and no D2D gather), GPU idle
+(218 ms: the piece boundaries, the checkpoint pieces, the registrations, the lazy loads), dense projections (217 ms:
+Basalt's prompt int8 GEMM with its fused projections), the routed experts GEMM (157 ms: the same kernel on four times
+the calls), then attention (125 ms, P5), the hyper-connection prompt kernels (100 ms), the element-wise ops and the
+quantize passes (161 ms together: the epilogue fusions), the expert combine (65 ms), the PLE conv (55 ms), QSA
+selection (23 ms) and GDN (15 ms). Four rows are larger than attention.
 
 ### Round K: the avenues ledger
 
