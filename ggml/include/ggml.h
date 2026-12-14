@@ -2693,6 +2693,28 @@ extern "C" {
             const struct ggml_moe_host * mh,
             int                          il);
 
+    // a graph input the host writes while the graph runs (Basalt's PLE rows, gathered once the graph is launched): the
+    // n-th run of the op waits until *flag >= n (or abort != 0), copies slot n % 2 of src into the result and stores n
+    // in *ack. The host writes slot n % 2 only once *ack >= n - 2, then stores n in *flag. The caller owns the memory.
+    struct ggml_host_input {
+        const float    * src;   // [2][slot] mapped host memory, written by the host
+        const uint32_t * flag;  // mapped host memory, written by the host: the last input written
+        const uint32_t * abort; // mapped host memory, non-zero ends the wait (the result is then undefined)
+        uint32_t       * ack;   // [2] mapped host memory, written by the device: the last input copied, and the
+                                //     nanoseconds its wait took (a diagnostic)
+        uint32_t       * count; // device memory, zero at start: the runs of the op
+        int64_t          slot;  // floats in a slot
+    };
+
+    // result: F32 [ne0, ne1], ne0*ne1 <= hi->slot; after: any tensor the op must follow (not read). hi must outlive
+    // the graph. Implemented as a mode of GGML_OP_MOE_HOST.
+    GGML_API struct ggml_tensor * ggml_host_input_copy(
+            struct ggml_context           * ctx,
+            struct ggml_tensor            * after,
+            const struct ggml_host_input  * hi,
+            int64_t                         ne0,
+            int64_t                         ne1);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

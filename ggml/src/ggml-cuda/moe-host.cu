@@ -95,6 +95,54 @@ static __global__ void moe_host_gather_kernel(const int32_t * __restrict__ pub, 
     }
 }
 
+// ggml_host_input_copy: one block. Adapted from Basalt's wait_flag_ge_kernel and copy_from_mapped_kernel
+// (src/kernels/cuda/elementwise.cu), which the verify's PLE side branch runs back to back (record_inputs.cpp,
+// ple_fork). Changes: the run's number is counted in device memory (a CUDA graph replays fixed arguments), the wait
+// takes the abort word, the copy reads the run's slot of two, and the run's number is stored in ack afterwards.
+// n and slot count T elements (float4 when both and the pointers allow it).
+template <typename T>
+static __global__ void host_input_kernel(const T * src, T * dst, const int64_t n, const int64_t slot,
+        const uint32_t * flag, const uint32_t * abort, uint32_t * ack, uint32_t * count) {
+    __shared__ uint32_t s_want;
+    __shared__ uint64_t s_waited;
+    if (threadIdx.x == 0) {
+        const uint32_t want = *count + 1;
+        uint64_t t0;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        int until_abort = 64;
+        for (;;) {
+            if (abort && --until_abort == 0) {
+                if (basalt::kernels::doorbell_load_relaxed(abort)) {
+                    break;
+                }
+                until_abort = 64;
+            }
+            if ((int32_t) (basalt::kernels::doorbell_load_relaxed(flag) - want) >= 0) {
+                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+                break;
+            }
+            basalt::kernels::spin_pause();
+        }
+        uint64_t t1;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
+        *count = want;
+        s_want = want;
+        s_waited = t1 - t0;
+    }
+    __syncthreads();
+    // mapped memory the host wrote after the launch: read through, not from a cached line
+    const T * s = src + (s_want & 1)*slot;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        dst[i] = __ldcv(s + i);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        ack[1] = (uint32_t) (s_waited < 0xffffffffu ? s_waited : 0xffffffffu);
+        __threadfence_system();
+        basalt::kernels::doorbell_store_release(ack, s_want);
+    }
+}
+
 // prefill streaming: a stream query submits the work queued on the stream (WDDM batches submissions); not ready is
 // not an error, so it must not linger as the last error
 static void moe_host_submit(cudaStream_t stream) {
@@ -112,6 +160,9 @@ bool ggml_cuda_moe_host_supported(int cc, const ggml_tensor * op) {
         return false;
     }
     const ggml_moe_host_params p = ggml_get_moe_host_params(op);
+    if (p.mode == GGML_MOE_HOST_INPUT) {
+        return p.hi != nullptr && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+    }
     if (p.mh == nullptr) {
         return false;
     }
@@ -135,6 +186,22 @@ void ggml_cuda_op_moe_host(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_moe_host * mh = p.mh;
     const int il = p.il;
     cudaStream_t stream = ctx.stream();
+
+    if (p.mode == GGML_MOE_HOST_INPUT) {
+        const ggml_host_input * hi = p.hi;
+        const int64_t n = ggml_nelements(dst);
+        const bool vec4 = n % 4 == 0 && hi->slot % 4 == 0 && (uintptr_t) hi->src % 16 == 0 &&
+            (uintptr_t) dst->data % 16 == 0;
+        if (vec4) {
+            host_input_kernel<float4><<<1, 256, 0, stream>>>((const float4 *) hi->src, (float4 *) dst->data, n/4,
+                hi->slot/4, hi->flag, hi->abort, hi->ack, hi->count);
+        } else {
+            host_input_kernel<float><<<1, 256, 0, stream>>>(hi->src, (float *) dst->data, n, hi->slot, hi->flag,
+                hi->abort, hi->ack, hi->count);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     // prefill streaming: the result is a view of src[0], the op only orders the stream with the caller's copy stream
     if (p.mode == GGML_MOE_HOST_STREAM_WAIT_OP) {

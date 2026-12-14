@@ -218,6 +218,7 @@ enum ggml_moe_host_mode {
     GGML_MOE_HOST_GATHER      = 1,
     GGML_MOE_HOST_STREAM_WAIT_OP = 2, // ggml_moe_host_stream_wait
     GGML_MOE_HOST_STREAM_DONE_OP = 3, // ggml_moe_host_stream_done
+    GGML_MOE_HOST_INPUT          = 4, // ggml_host_input_copy (mh is NULL, hi is set)
 };
 
 // op params as int32: [0] mode, [1] layer, [2] aux (the buffer tag of a stream wait, else 0)
@@ -227,6 +228,7 @@ struct ggml_moe_host_params {
     int32_t aux;
     int32_t pad;
     const struct ggml_moe_host * mh;
+    const struct ggml_host_input * hi; // GGML_MOE_HOST_INPUT only
 };
 
 static struct ggml_moe_host_params ggml_get_moe_host_params(const struct ggml_tensor * tensor) {

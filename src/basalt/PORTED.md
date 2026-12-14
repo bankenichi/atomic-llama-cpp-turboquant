@@ -444,6 +444,16 @@ point has no counterpart). The round takes the ranking only if the slot maps it 
 default since its run on the card; `LLAMA_MOE_HOSTED_FAST` turns the three parts off by bit, 0 is the old start;
 ledger row D3).
 
+Round K3, D3, the PLE input, the device's half: Basalt's verify waits for its window's n-gram rows before the PLE layer
+and copies them from mapped memory (`src/models/qwen4exp/decode/verify/record_inputs.cpp`, `ple_fork`: `wait_flag_ge`,
+then `copy_from_mapped`). The two kernels are ported into ggml-cuda as one, behind a new mode of `GGML_OP_MOE_HOST`,
+`ggml_host_input_copy`: a graph input the host writes while the graph runs (the host's half follows in its own commit;
+ledger row D3).
+
+| Fork file | Basalt file | Changes |
+|---|---|---|
+| `ggml/src/ggml-cuda/moe-host.cu` (`host_input_kernel`) | `src/kernels/cuda/elementwise.cu` (`wait_flag_ge_kernel`, `copy_from_mapped_kernel`) | one kernel: the run's number counted in device memory (a CUDA graph replays fixed arguments), the wait takes the abort word, the copy reads the run's slot of two, the run's number and the wait's time are stored for the host afterwards |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -451,7 +461,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `host-timing`, `step-timing` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `host-timing`, `step-timing` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -500,6 +510,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-moe-cache.cpp` | `hosted_begin`, `init_tier`, `tier_window` | `LLAMA_MOE_CACHE_ADAPT`, `tier_window(backend` | Basalt's adaptive tier for the hosted MoE on one cache in place of the LRU's admission of every miss (glue, on by default since its run on the card; `LLAMA_MOE_CACHE_ADAPT=0` keeps the LRU; ledger row D1a) |
 | `src/llama-context.cpp`, `src/llama-moe-cache.cpp` / `.h`, `src/llama-moe-cache-lru.h`, `src/llama-moe-host.cpp` / `.h` | `llama_context::process_ubatch` (the reuse branch), `llama_context::synchronize`; `hosted_begin`, `hosted_scan`, `take_served`, `hosted_wait`, `tier_window`, `tier_rank`; `moe_cache_lru::touch`; `set_residency` | `hosted_reuse()`, `hosted_wait()`, `LLAMA_MOE_HOSTED_FAST`, `layer_dirty`, `ahead_gen` | the hosted MoE's graph start without the node scan of a reused graph, with the residency of the changed layers only, and with the tier's round ranked while the device finishes the last graph (Basalt's `rank_ahead`; glue, on by default since its run on the card, `LLAMA_MOE_HOSTED_FAST=0` is the old start; ledger row D3) |
 | `src/llama-sampler.cpp`, `common/sampling.cpp` | `llama_sampler_chain_backend_apply`, `llama_sampler_chain_greedy_lean`; `common_sampler_sample` | `llama_sampler_chain_greedy_lean`, `LLAMA_SAMPLER_GREEDY_LEAN`, `bid = llama_get_sampled_token_ith` | with backend sampling (`-bs`), a chain that ends in greedy and whose other samplers keep the largest logit (top-k, top-p, min-p, a temperature) computes only the argmax on the device and sends back only the token, as Basalt's verify reads back its tokens; the common sampler returns that token before it sets any logits (glue, on with `-bs` since its run on the card, `LLAMA_SAMPLER_GREEDY_LEAN=0` runs the whole chain; ledger row D3) |
+| `ggml/include/ggml.h`, `ggml/src/ggml-impl.h`, `ggml/src/ggml.c` | `ggml_host_input_copy` | `ggml_host_input_copy`, `GGML_MOE_HOST_INPUT` | the op that waits for a host input and copies it from mapped memory (the port's device half; ledger row D3) |
 | `src/llama-moe-host.cpp` | the host thread's constructor | `LLAMA_MOE_HOST_FULL_SPEED` | Basalt's `keep_full_speed` (`src/platform/system.cpp`, called by its CLI startup, `program/cli/startup.cpp`): the process opts out of Windows' power throttling when the CPU expert pool starts (glue, opt-in: no gain on the card, and Basalt's serve mode returns before the call; ledger row D3) |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `gguf_layout` | `test_moe_blob` over a GGUF model's three expert tensors |
 | `ggml/src/ggml-cuda/batch-copy.cu` | `ggml_cuda_copy_tensor_n` | `ggml_cuda_staged_copy_n` | batched copies through the page-locked staging buffer (`pinned-staging.cu`, glue, off unless `GGML_CUDA_STAGED_COPY_MIB` is set; ledger row P13) |

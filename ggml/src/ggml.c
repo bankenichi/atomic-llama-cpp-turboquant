@@ -6976,6 +6976,28 @@ struct ggml_tensor * ggml_moe_host_stream_done(
     return ggml_moe_host_stream_impl(ctx, a, mh, GGML_MOE_HOST_STREAM_DONE_OP, il, 0);
 }
 
+// ggml_host_input_copy (see ggml.h)
+struct ggml_tensor * ggml_host_input_copy(
+        struct ggml_context          * ctx,
+        struct ggml_tensor           * after,
+        const struct ggml_host_input * hi,
+        int64_t                        ne0,
+        int64_t                        ne1) {
+    GGML_ASSERT(hi != NULL && hi->src != NULL && hi->flag != NULL && hi->ack != NULL && hi->count != NULL);
+    GGML_ASSERT(ne0 > 0 && ne1 > 0 && ne0*ne1 <= hi->slot);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+
+    // layer -1: the hosted MoE's scans match their nodes by layer
+    struct ggml_moe_host_params p = { GGML_MOE_HOST_INPUT, -1, 0, 0, NULL, hi };
+    ggml_set_op_params(result, &p, sizeof(p));
+
+    result->op     = GGML_OP_MOE_HOST;
+    result->src[0] = after;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
