@@ -29,7 +29,7 @@ static constexpr int64_t k_hc_rank    = 256;
 static constexpr int64_t k_hc_window  = 512;
 
 bool ggml_cuda_basalt_hc_mix_supported(const ggml_tensor * op, int cc) {
-    if (op->op != GGML_OP_HC_MIX || !ggml_cuda_basalt_opt_in(cc, "hcmix")) {
+    if (op->op != GGML_OP_HC_MIX || !ggml_cuda_basalt_on(cc, "hcmix")) {
         return false;
     }
     const ggml_tensor * r      = op->src[0];

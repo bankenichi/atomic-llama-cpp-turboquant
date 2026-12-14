@@ -12,8 +12,8 @@
 // reads of 512 (a token's outputs do not depend on the window it is in). The row scales are read in BF16 (copies made
 // once per matrix, exact when the scales are BF16 values, as a Basalt pack's are). Basalt's read keeps a scratch of
 // two slots on each device (about 41 MiB, allocated with the first matrix it registers, outside ggml's buffers).
-// Opt-in: GGML_CUDA_BASALT_ON=hcmix, only where Basalt's targets are built (GGML_CUDA_BASALT) and on a device they
-// are built for.
+// On by default where Basalt's targets are built (GGML_CUDA_BASALT) and on a device they are built for;
+// GGML_CUDA_BASALT_OFF=hcmix keeps the unfused ops (the probe then turns the fused read off).
 
 #include "common.cuh"
 

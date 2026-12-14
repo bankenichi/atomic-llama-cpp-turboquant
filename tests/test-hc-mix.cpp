@@ -6,7 +6,7 @@
 // to Basalt's own bounds against its CPU reference (largest difference 3e-2 and RMS 1e-2 of the token's largest value),
 // the written streams to 2e-6 of their largest value and the inject coefficients to 1e-4 of their magnitude.
 //
-// With a GPU backend that takes the op (ggml-cuda with GGML_CUDA_BASALT_ON=hcmix: Basalt's read of verify windows),
+// With a GPU backend that takes the op (ggml-cuda unless GGML_CUDA_BASALT_OFF=hcmix: Basalt's read of verify windows),
 // the GPU result is compared with the CPU op's under Basalt's bounds (inject 1e-5), for windows of 1 to 520 tokens
 // (two of the read's 512-token slices), with and without the write and the inject matrix, and every token of a
 // 16-token window has to come out bit for bit as it does alone. Without such a backend that part is skipped.
@@ -441,7 +441,7 @@ int main() {
             }
         }
         if (!taken) {
-            printf("gpu: skipped (%s does not take the op; ggml-cuda takes it with GGML_CUDA_BASALT_ON=hcmix)\n",
+            printf("gpu: skipped (%s does not take the op; ggml-cuda takes it unless GGML_CUDA_BASALT_OFF=hcmix)\n",
                     ggml_backend_dev_name(gdev));
         } else {
             printf("gpu vs cpu op: mixed max %.3g rms %.3g (bounds 3e-2, 1e-2), streams %.3g (2e-6), inject %.3g (1e-5)\n",
