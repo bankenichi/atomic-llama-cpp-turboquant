@@ -27,3 +27,4 @@ spec-auto	common/speculative-auto.h,common/speculative-auto.cpp	speculative-auto
 basalt-loader	src/llama-basalt.h,src/llama-basalt.cpp	llama-basalt\.h	required	
 factored-experts	src/llama-factored.h	llama-factored\.h	required	
 staged-copy	ggml/src/ggml-cuda/pinned-staging.cu,ggml/src/ggml-cuda/pinned-staging.cuh	pinned-staging	required	included by batch-copy.cu
+stream-plan	ggml/src/ggml-cuda/stream-plan.cu,ggml/src/ggml-cuda/stream-plan.hpp	stream-plan	required	included by ggml-cuda.cu and tests/test-stream-plan.cpp

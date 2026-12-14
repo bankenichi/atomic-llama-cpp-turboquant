@@ -345,7 +345,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp` and `staged-copy`
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy` and `stream-plan`
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
 | File | Function or place | Identifier | What it does |
@@ -375,6 +375,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_graph_optimize` | `ggml_cuda_basalt_gdn_add_alloc_deps` | keeps the chain's inputs allocated until its last node |
 | `ggml/src/ggml-cuda/common.cuh` | `struct ggml_backend_cuda_context` | `basalt_gdn` | the chain recorded for the graph being evaluated |
 | `tests/test-backend-ops.cpp` | `struct test_gdn_prompt`, `make_test_cases_eval` | `GDN_PROMPT` | the chain against the CPU |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_graph_compute` | `ggml_cuda_stream_plan_log` | the multi-stream plan of each distinct graph, built and checked against the allocator's placement before launch (`stream-plan.hpp` / `.cu`, glue, off unless `GGML_CUDA_STREAM_PLAN=1`; logs only in this step; design a) |
 | `ggml/src/ggml-cuda/batch-copy.cu` | `ggml_cuda_copy_tensor_n` | `ggml_cuda_staged_copy_n` | batched copies through the page-locked staging buffer (`pinned-staging.cu`, glue, off unless `GGML_CUDA_STAGED_COPY_MIB` is set; ledger row P13) |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

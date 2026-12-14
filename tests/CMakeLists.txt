@@ -674,3 +674,7 @@ llama_build_and_test(test-moe-host.cpp LABEL behavior LINK ggml)
 
 # a pack's int8 rows as I8 (Basalt's dense_sk) against their Q8_0 form and a double reference (exits 0 without a GPU)
 llama_build_and_test(test-basalt-dense.cpp LABEL behavior LINK ggml)
+
+# the multi-stream plan's region search and allocator-safety check (ggml-cuda/stream-plan.hpp is CUDA-free), on the CPU
+llama_build_and_test(test-stream-plan.cpp LABEL "main behavior" LINK ggml)
+target_include_directories(test-stream-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)

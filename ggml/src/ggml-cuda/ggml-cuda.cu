@@ -84,6 +84,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/stream-plan.hpp"
 #include "ggml.h"
 
 #include <algorithm>
@@ -4134,6 +4135,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    // fork (stream-plan.hpp, off unless GGML_CUDA_STREAM_PLAN=1): the multi-stream plan of this graph, checked against
+    // the allocator's placement before any launch; this step only logs it (Basalt port round K, design a)
+    ggml_cuda_stream_plan_log(cgraph);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

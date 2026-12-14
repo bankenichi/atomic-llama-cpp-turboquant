@@ -1021,6 +1021,14 @@ test of it, and compute-sanitizer racecheck on the card. More events per graph c
 itself: 20 ms of launches today). Windows' WDDM batches submissions, so a side stream may start later than on Linux.
 Outputs do not change (the same kernels in the same order per stream), so KLD must be identical, not only within noise.
 
+**Status.** Step 1 is in (`ggml/src/ggml-cuda/stream-plan.hpp`, `stream-plan.cu`, hook in
+`ggml_backend_cuda_graph_compute`): with `GGML_CUDA_STREAM_PLAN=1` the backend builds the region plan (point 1; a
+region is a node whose output feeds 2 to 4 branches that meet at one join, every node between them in a branch, side
+branches of at most 16 nodes and 64 MiB outputs), applies the safety rule of point 2 and logs one line per distinct
+graph; it launches nothing differently. `tests/test-stream-plan.cpp` checks on the CPU the region search, the
+data-dependency edges, a reuse conflict (a main-stream node placed over the bytes a side node still reads), a
+side-side write conflict and the fix of both. Next: the launch on several streams (points 1 and 3), on the card.
+
 **Measurements** (deferred rows): `GGML_CUDA_GRAPH_OPT=1` alone on the pack; the plan on and off: wall, kernel sum,
 launches per ubatch, the idle breakdown of P9, prefill at 16k and 64k, KLD identical. CPU test: plan construction and
 the overlap check on synthetic graphs (a listed overlap must be refused or edged; disjoint branches must stay parallel).
@@ -1222,7 +1230,8 @@ excluded):
 | The GPU gate on the merge-loss fix branch, its first run: `test-backend-ops -b CUDA0 -o MUL_MAT,MUL_MAT_ID,GET_ROWS,SET_ROWS,TURBO_WHT,GATED_DELTA_NET_REPLAY --required-support docs/development/fork-gpu-support.tsv` (includes every TQ3_1S / TQ4_1S case: MUL_MAT at 1 to 129 columns, the Gemma-4 grid, broadcast, permuted, a view of the rows, F32 and BF16 accumulation requests; MUL_MAT_ID; GET_ROWS), then the TQ MUL_MAT cases again with `GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32` and `=bf16`, and a regression subset (MUL_MAT, MUL_MAT_ID, GET_ROWS for every type) | the fix branch's dispatch has only compiled; the gate is named in `AGENTS.md` | 10 |
 | `GGML_CUDA_STAGED_COPY_MIB=128` against unset, best prefill row: the checkpoint copy times in a trace (3 per prompt), 16k and 64k prefill, and a checkpoint restore (a second request reusing the prompt gives the same tokens with and without) | P13 | 10 |
 | `GGML_CUDA_GRAPH_OPT=1` on the pack's prompt and decode graphs: does it fire, launches, wall, KLD at 4,096 tokens | scheduler step (b) | 15 |
-| The scheduler step's code (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD | scheduler step (d) | 25 |
+| `GGML_CUDA_STREAM_PLAN=1` on the pack's prompt and decode graphs (one short run): the plan's log lines (regions, side nodes, edges, conflicts the rule fixed) | design a, step 1 | 3 |
+| The scheduler step's launch (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD identical | design a, step 2 | 25 |
 | One load with `GGML_CUDA_REGISTER_HOST=1`: the pinned MiB on the pack | the page-locking note | 3 |
 | The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
 
