@@ -1186,6 +1186,37 @@ default with `hcmix` (step 5). Basalt's bench samples at temperature 0.6 on the 
 Sizes against the 9.8 ms target (unprofiled greedy step 17.0 ms on the new default): the step must lose about 7.2 ms;
 D1a (3.0), D2's excess over Basalt's chain (~2.0) and D3 (~2.4 over Basalt's) hold about 7.4 ms between them.
 
+**The verify's kernels on the card (decode item 2, 2026-12-14).** Both engines node by node under nsys: the fork's head
+b3984c041 on the conv decode row's flags (64k, cache 9,850 MiB, the trunk `-ot`, the profile, three drafts a step,
+`-bs`, 1,200 tokens at 0.6 / seed 1, 274 steps), Basalt v0.7.2's own bench on the same fixture (step 5's trace, 374
+steps). Kernel times a step; the fork's verify runs on one stream with small overlaps (programmatic launches), so its
+per-layer spans below are its critical path; Basalt spreads its kernels over ~30 streams (busy 8.3 ms a step, kernel
+sum 14.9 ms with its drafts).
+
+| Function | Fork: the verify's kernels (launches a step, us a step) | Basalt: kernels (launches a step, us a step; drafts included) |
+|---|---|---|
+| Routed experts on the card | `native_gu_multi` 40 / 1,235, `native_down_sub8` 40 / 682, `swiglu_q8_1_entries_pdl` 40 / 98, `basalt_experts_plan` 40 / 129, the weighted reduce 40 / 50 | `native_gu_multi` 41 / 1,312, `native_down_sub8` 41 / 651, `swiglu_q8_1_entries_pdl` 41 / 104, `dm_route` 82 / 494, `dm_combine4` 41 / 960 (the combine, the host share's wait in it) |
+| The host's share of the misses | `moe_host_wait` 40 / 863 (9-10 us a layer), `moe_host_publish` 40 / 164, `moe_host_gather` 40 / 73 | in `dm_combine4` above |
+| Hyper-connection reads (two a layer) | `combine_stream_encode`, `down_small`, `finish_small_down`, `grouped_up` 81 each / 1,823 together (19 us a layer) | the same four 55-83 each, `combine_stream_down` 27: 3,884 together |
+| GDN layers' middle (30): qkv, conv, norms, gates, recurrence, z, gated norm, out | 24 kernels a layer: `dense_sk` qkv 21 us, z 12, out 14; `gated_delta_net_rep` 7.4; 20 small ones (row gets, transpose, concat, conv, two L2 norms, the a and b projections, their gates, the gated norm, 3 quantizes); **88 us a layer, 2.65 ms a step** | `k_mid` 31 / 1,263 (41 us a layer: the qkv + z pair, the recurrence, the out projection in one persistent kernel, `mid_chain.cu`); `gdn_commit_lazy` 40 / 1,204 on a side branch |
+| Attention layers' middle (10) | 38 kernels a layer, **122 us a layer, 1.22 ms a step** (`dense_sk` qkv 21 us, the indexer, its sort and mask, `flash_attn_ext_f16` 16 us + fixup, rope, KV writes, the FWHTs, out) | `dense_sk` 10 / 225 and 20 / 76, `attn_chunk_v2` 117, `attn_merge_v2` 98, `kv_append` 56, `append` 40, `attn_qk_prepare` 20, block scores and top-k 26 |
+| Shared expert (40) | 13 kernels a layer on the main stream after the routed experts: two `dense_sk` (gate, up) and their two quantizes, the SwiGLU, `mul_mat_vec_q` down + its scale, the gate's `mul_mat_vec_f`, sigmoid, two adds; **25 us a layer (18 in attention layers), 0.94 ms a step** | `native_q8p_chain` 49 / 317, `native_i8row_gemv` 49 / 388, `sigmoid_scale_rows` 41 / 44, on their own stream beside the experts (`sh_fork`, `record_layer.cpp`) |
+| Router and the experts' plan (40) | `mul_mat_f` router, `topk_moe`, publish, quantize, plan: **19 us a layer, 0.77 ms a step** | `route` 41 / 127, `bf16_f32_mmvf_pair` 41 / 407 |
+| LM head | `dense_sk` (31,040 blocks) 1 / 570 | `gemv_kernel` 1 / 617 |
+| PLE input | `host_input_kernel` 1 / 389 (the device's wait on the host's gather; 0.095 ms on the host timer unprofiled) | `wait_flag_ge` 1 / 129, `ple_win_*` 12 |
+| Drafts | 1,180 us of kernels for three (D2) | in the totals above |
+
+A layer's span in the fork: GDN 208 us (experts to the reduce 60, shared expert 25, two hc reads 19, middle 88, router
+and plan 19), attention 242 us (middle 122). The rows, largest first by what Basalt's schedule removes from the
+critical path:
+
+| Row | Fork now | Basalt's way | Estimate a step | State |
+|---|---|---|---:|---|
+| V1 | the GDN middle, 24 kernels, 88 us a layer | one persistent kernel, 41 us (`mid_chain.cu` with `dense_tc.cu`, `gdn_window.cu`, `hc_fused.cu`'s device code), the state committed lazily beside the next layer (`gdn_commit_lazy`) | up to 1.4 ms | next after V2 |
+| V2 | the shared expert after the routed experts on the main stream, 25 us a layer | its own stream, forked after the router, joined at the combine | up to 0.9 ms | in progress |
+| V3 | the attention middle, 122 us a layer | the QSA decode kernels (`qsa_dec_fused`, `attn_chunk_v2` + `attn_merge_v2`) | to be sized against Basalt's spans | open |
+| V4 | router and plan, 19 us a layer | `route` + the pair projection, ~13 us | ~0.25 ms | open |
+
 Owed comparisons:
 
 - **KV cache layouts** (with P5): Basalt's `--kv int8` (int8 codes, one FP16 scale per 64 values) against the fork's
