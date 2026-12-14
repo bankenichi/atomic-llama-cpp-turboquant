@@ -1465,3 +1465,6 @@ synchronizations) and the change for P9's largest part, and design e's chain gra
 - Round 1 (profiles, MTP draft vocabulary): [`reviews/2026-12-basalt-port--claude-sonnet-5.5.md`](reviews/2026-12-basalt-port--claude-sonnet-5.5.md).
 - Round A (native load, hosted MoE op, prefill streaming): [`reviews/2026-12-basalt-port-round-a--claude-sonnet-5.5.md`](reviews/2026-12-basalt-port-round-a--claude-sonnet-5.5.md).
   What was done with each finding is listed in the commits that follow it.
+- Round K, the work without the card (designs c, d, b, e's rule, a's additions; commits a3b15af19 and 18b087c9a to
+  4aba93b40): [`reviews/2026-12-basalt-port-round-k-cpu--claude-sonnet-5.5.md`](reviews/2026-12-basalt-port-round-k-cpu--claude-sonnet-5.5.md).
+  No blockers, 3 should-fix, 11 minor, 6 notes. What was done with each finding is listed below it as the fixes land.
