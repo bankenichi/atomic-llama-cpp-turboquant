@@ -424,7 +424,10 @@ pinned type) and sends the split's queue in one launch. With a client that promi
 inputs again (llama does, before `set_inputs`), the scheduler also skips the wait after the launch and records an event
 that is waited for before another backend's split, a reset, an allocation or the next `set_inputs` instead
 (glue, on by default since its run on the card, `GGML_SCHED_HOST_UPLOAD_BATCH=0` or `=1` turns it off or keeps the
-wait; ledger row D3).
+wait; ledger row D3). Round K3, prefill row 5 (ledger row P14): with `GGML_SCHED_HOST_UPLOAD_BATCH=3` every async host
+read of a split is deferred that way, the large inputs too (a prompt piece's masks, which no batch takes), and the
+split backend is not drained before the uploads, which queue on its stream behind its earlier work, as Basalt's prompt
+queues its inputs with no wait (glue, opt-in, `defer_all` in `ggml_backend_sched_compute_splits`).
 
 | Fork file | Basalt file | Changes |
 |---|---|---|

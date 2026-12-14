@@ -2417,7 +2417,11 @@ static bool ggml_backend_sched_queue_host_upload(ggml_backend_sched_t sched, int
 
 // fork: GGML_SCHED_HOST_UPLOAD_BATCH: 0 one copy call each, 1 the small host inputs of a split in one launch, 2 (the
 // default since its run on the card) that launch not waited for when the client defers the wait
-// (ggml_backend_sched_set_deferred_host_uploads)
+// (ggml_backend_sched_set_deferred_host_uploads), 3 (round K3 prefill row 5, P14, opt-in) every async host read of a
+// split not waited for, the large inputs too, and the split backend not drained before its inputs are uploaded: the
+// copies are queued in order on the split backend's stream behind its earlier work, and the host memory they read is
+// written again only by the client (after ggml_backend_sched_wait_host_uploads) or by another backend's split (which
+// waits for the event first)
 static int ggml_backend_sched_host_upload_level() {
     static const int level = [] {
         const char * e = getenv("GGML_SCHED_HOST_UPLOAD_BATCH");
@@ -2635,7 +2639,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // split is computed, instead of one blocking copy each.
         const bool split_events = sched->events[split_backend_id][sched->cur_copy] != NULL;
         const bool upload_async = !split_events && split_backend->iface.set_tensor_async != NULL && !ggml_backend_is_meta(split_backend);
-        bool split_backend_synced = false;
+        // fork (P14): GGML_SCHED_HOST_UPLOAD_BATCH=3, see ggml_backend_sched_host_upload_level
+        const bool defer_all    = sched->host_upload_deferred && ggml_backend_sched_host_upload_level() >= 3;
+        bool split_backend_synced = defer_all;
         int  n_uploads            = 0;
 
         auto sync_split_backend = [&]() {
@@ -2682,9 +2688,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         // fork: the small host inputs queued above, in one launch; waited for below like the copies they replace, or,
         // when every host read of the split is in it and the client waits before writing inputs, by an event later
+        // (with GGML_SCHED_HOST_UPLOAD_BATCH=3, every async host read of the split, batched or not)
         const int  n_batched = sched->n_host_upload;
         const bool batched   = ggml_backend_sched_flush_host_uploads(sched, split_backend_id);
-        if (batched && sched->host_upload_deferred && n_batched == n_uploads + n_host_reads) {
+        if (sched->host_upload_deferred && (defer_all ? n_uploads + n_host_reads > 0 : batched && n_batched == n_uploads + n_host_reads)) {
             if (sched->host_upload_event[split_backend_id] == NULL) {
                 sched->host_upload_event[split_backend_id] = ggml_backend_event_new(ggml_backend_get_device(split_backend));
             }

@@ -1225,7 +1225,7 @@ trace at the start of K2 unless the row says otherwise:
 | P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |
 | P12 | The server's checkpoint pieces: llama-server cuts a prompt so that context checkpoints land `4 + n_ubatch` and 4 tokens before its end (upstream PR 20288), so the 16k fixture runs as 4,096 x3, **29**, 4,092, **4** tokens. The 29-token piece is below the stream size and takes the per-layer path: 40 rounds of router, id copy, a wait, and its routed experts (2.7 GiB) copied on the compute stream with nothing beside them: 173 ms (85 ms of copies, 51 ms of kernels, 38 ms idle). The 4-token piece takes the hosted op, with the last checkpoint: 54 ms (13 ms of kernels) | ~225 ms | none (no checkpoints) | **change plan written** ("P12 to P14" below): Basalt's routed-only staging for pieces below 2,048 tokens. Not coded: its ring reuse and copies ahead need a run on the card to be shown safe. One deferred run with `--ctx-checkpoints 0` sizes the whole checkpoint cost |
 | P13 | The checkpoints' state copies: 3 per prompt, each registering the host span with the driver (`batch-copy.cu`, `cudaHostRegister` 7 ms) and waiting for its copies | ~30 ms | none | **done, opt-in, not measured** (`GGML_CUDA_STAGED_COPY_MIB=N`: a page-locked staging buffer per device, allocated once; "P12 to P14" below) |
-| P14 | Inputs at each ubatch start: two 32 MiB host-to-device copies, each followed by a blocking wait while the compute stream has nothing queued. Corrected from the trace's memory kinds: the source is page-locked (the CPU compute buffer is the CUDA host buffer type), each copy takes about 1 ms beside the ring's copies; what costs is the wait after each (1.5 to 14 ms) and the launches that start only after it | ~50 ms | | **change plan written** ("P12 to P14" below): the copy queued on the compute stream without the wait needs the allocator rule of the scheduler design; it goes with that step |
+| P14 | Inputs at each ubatch start: two 32 MiB host-to-device copies, each followed by a blocking wait while the compute stream has nothing queued. Corrected from the trace's memory kinds: the source is page-locked (the CPU compute buffer is the CUDA host buffer type), each copy takes about 1 ms beside the ring's copies; what costs is the wait after each (1.5 to 14 ms) and the launches that start only after it | ~50 ms | none (inputs queued with no wait) | **coded, opt-in, run owed** (prefill row 5, 2026-12-14; `GGML_SCHED_HOST_UPLOAD_BATCH=3`): the large inputs join the deferral the batched small ones have (D3), an event after the uploads instead of the wait, and no drain before them. The allocator rule the plan asked for is the deferral's own: a later CPU split that could reuse the source waits for the event first ("P12 to P14" below) |
 
 Where the trace's GPU idle goes, by call site (the same 16k trace after step 4, CPU-side analysis of the CUDA runtime
 records): the blocking waits after the input uploads (P14), the checkpoint copies (P13) and the waits on the ring's
@@ -2137,6 +2137,17 @@ region can be reused by a later CPU split of the same graph before the queued co
 `cpy_tensor_async` accepts a source in a CUDA host buffer, records an event after the copy, and the scheduler waits on
 that event before it computes anything else on the input's backend (the allocator-safety rule of the scheduler design,
 checked when the plan is built). It belongs to the scheduler step and is written there.
+
+*Coded (2026-12-14, prefill row 5), opt-in.* The rule above already exists for the batched small inputs (D3): with a
+client that waits before it writes the inputs again, a split whose host reads all went into the batch records an event
+instead of waiting, and the scheduler waits for that event before another backend's split (the only split that can
+reuse the source region), a reset, an allocation or the next `set_inputs`. The 32 MiB masks are too large for the batch
+(64 KiB at most), so their split still waited, and the upload path also drained the split backend before the first
+copy. `GGML_SCHED_HOST_UPLOAD_BATCH=3` (`defer_all` in `ggml_backend_sched_compute_splits`) extends the event to every
+async host read of the split, batched or not, and skips the drain: the copies queue on the split backend's stream behind
+its earlier work, and the copy into a device region a kernel still reads is ordered after that kernel by the stream.
+The source is CUDA-pinned (the CPU compute buffer), so the copies stay asynchronous. The run on the card owes the KLD
+against level 2 (expected 0, a race would show here) and 16k / 64k prefill, level 2 against level 3, ABAB.
 
 ### Round K: GPU runs deferred while the card is in use
 
