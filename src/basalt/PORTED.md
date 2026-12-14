@@ -403,6 +403,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `common/common.h`, `common/arg.cpp` | `common_params_speculative_draft`, flags | `draft_cum`, `--spec-draft-cum` | the switch, off by default |
 | `tests/CMakeLists.txt` | file | `test-draft-cum` | the rule's CPU test |
 | `tests/CMakeLists.txt` | file | `test-basalt-mmq-prompt` | the MMQ prompt walk's CPU test (decision, plan, scales) |
+| `tests/CMakeLists.txt` | file | `test-moe-cache-loan` | the loan rules' CPU test on the MoE cache's residency table (trades, refill, the loan's size; design d) |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `gguf_layout` | `test_moe_blob` over a GGUF model's three expert tensors |
 | `ggml/src/ggml-cuda/batch-copy.cu` | `ggml_cuda_copy_tensor_n` | `ggml_cuda_staged_copy_n` | batched copies through the page-locked staging buffer (`pinned-staging.cu`, glue, off unless `GGML_CUDA_STAGED_COPY_MIB` is set; ledger row P13) |
 

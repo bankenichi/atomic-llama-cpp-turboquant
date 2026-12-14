@@ -920,7 +920,7 @@ trace at the start of K2 unless the row says otherwise:
 | P5 | Attention (QSA) | ~340 ms | ~190 ms | **not tried yet** (Qwen4 chain step, with the KV layout comparison below; design b) |
 | P6 | Dense BF16 and its input converts | ~130 ms | ~8 ms | **not tried yet** (Qwen4 chain step: the converts, 74 ms) |
 | P7 | Hyper-connections and norms | ~410 ms | ~165 ms | **not tried yet** (Qwen4 chain step) |
-| P8 | Expert copies: 42.4 GB against 10.5 GB; time with no kernel running (after step 4) | 223 ms | | **not tried yet** (step 3, the chunking with slot lending; design d) |
+| P8 | Expert copies per 16k prompt (after step 4): 44.8 GB against 10.5 GB. Bus time at the fork's measured rate of 34.7 GB/s (44.8 GB in 1,292 ms of copies, of which 1,069 ms run under kernels and 223 ms do not; this row gave only the 223 ms before) | 1,292 ms | ~300 ms at the fork's rate (Basalt's own trace: 9.1 GiB in 413 ms, 23.7 GB/s) | **critical path** (design d): the copies alone are above the ~990 ms target, so once the kernels fall below ~1.3 s they bound the prompt. Cache side coded (the loan rules, opt-in `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the ring's lend, not measured); the chunk's buffers in lent slots (design d steps 2 and 3) not tried yet |
 | P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step; design a) |
 | P10 | Launches (after step 4) | 19,850 | 6,643 | tracked per step (fused chains remove launches) |
 | P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |
@@ -1171,6 +1171,37 @@ schedulers double the graph reserve work; a lent region must never be written by
 **Measurements.** Prefill at 16k and 64k with ubatch 16k lent against 4,096, VRAM peak (14,995 MiB ceiling), the first
 decode tokens after a prompt (refill cost), KLD unchanged.
 
+**Why it is on the critical path.** The fork's trace after step 4 copies 44.8 GB of experts per 16k prompt in 1,292 ms
+of bus time (34.7 GB/s, faster than the 23.7 GB/s Basalt's own trace shows, so the 1.8 s estimated at Basalt's rate is
+1.3 s here). Today 1,069 ms of it runs under 2.5 s of kernels; once the kernels shrink toward the ~990 ms target the
+copies alone are above it. Basalt's one chunk copies each expert once (10.5 GB, about 300 ms at the fork's rate).
+
+**Status (2026-12-13, without the card): the cache side.**
+
+- *Ported.* Basalt's loan rules (`src/basalt/src/models/qwen4exp/serve/loan_moves`, unchanged): the trades before a
+  loan, the split of a loan that does not cover the next one, the order and the batches of a loan's return.
+- *Glue.* The residency table (`moe_cache_lru`) moved to `src/llama-moe-cache-lru.h` so that CPU tests drive it, with:
+  `trade_before_lend` (Basalt's `plan_routed_trades` one layer at a time, the decayed CRF as the recent routing; every
+  expert has its host copy); `lend` recording the entries it takes; `refill` (the entries back in their slots, the most
+  used first, skipping an expert that entered another slot during the loan and a slot filled again); `loan_first`
+  (Basalt's `loan_plan` without its auto mode: the largest chunk on the 256-token grid whose slots leave the cache its
+  floor, or none) and `slots_for_bytes`.
+- *Wired, opt-in.* `LLAMA_MOE_CACHE_LOAN_REFILL=1` puts the trades and the refill around the ring that `--moe-stream`
+  already lends (two layers of slots): the hot experts' bytes move slot to slot on the compute stream ahead of the fence
+  the ring's copies wait for; after the prompt the lent slots are refilled through the hosted MoE's admitter in batches
+  of 64 (a slot is readable once its batch is done), or on the compute stream without it. At exit:
+  `llama_moe_cache: loans: N experts traded out of the lent slots, M refilled after (G GiB)`.
+- *Not yet.* Steps (2) and (3), the CUDA buffer over the lent range and the prompt scheduler's compute buffer in it,
+  need the card; `loan_first` has no caller until then. With the pack's blobs the lent slots are one region; with a
+  GGUF model's separate banks they are one range per bank, which step (2) has to take (ggml-alloc's chunked buffers,
+  or the loan only for blob layouts).
+- *Tests.* `tests/test-moe-cache-loan.cpp` (CPU): a loan's entries and their refill in order, the two skips, the trades
+  and their refill (every expert stays cached), no trade with nothing below the loan or nothing in it, the loan's size
+  on the 256-token grid, the return batches.
+- *Risks.* The trades cost up to two layers' worth of small device copies per lend (one per tensor or blob and per
+  scale bank); the refill's batches fill the admitter's queue, so the first decode graphs after a prompt skip their own
+  admissions (their misses stay on the host) until the refill lands.
+
 #### e. The drafter
 
 **Basalt.** The pack carries the drafter: `mtp/dense`, `mtp/dense.index`, `mtp/experts`, `mtp/draft_vocab`
@@ -1306,23 +1337,23 @@ excluded):
 | What a draft costs on the pack's MTP head, conv fixture, no `--spec-draft-cum`: tokens accepted per step, drafts per step, draft time per draft and per chain, launches and host syncs per chain (one nsys trace of 64 decode steps), default loop against `LLAMA_MTP_CHAIN=1` (with `--spec-draft-p-min 0`) | design e, the chain cost (D3) | 10 |
 | The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
 | `test-backend-ops -b CUDA0 -o MOE_BLOB` without and with `GGML_CUDA_BASALT_ON=mmqprompt` (the 8-bit prompt cases, the GGUF layout among them), then on the pack with `GGML_CUDA_BASALT_LOG=1`: expert ms per ubatch (default MMQ, `mmqprompt`, `a4prompt`), 16k and 64k prefill, KLD at 4,096 tokens (must stay at the floor), one column each | design c (P1) | 20 |
+| `LLAMA_MOE_CACHE_LOAN_REFILL=1` against unset on the best prefill row (`--moe-stream`, `--moe-host-op`): a 16k prompt then 64 decode tokens, twice; the exit log's loan line, decode tok/s of the first 16 tokens after the prompt and of the next 48, the hosted MoE's hit rate after the prompt, the prompt's wall (the trades' cost), outputs identical at temperature 0 | design d, the cache side (P8) | 10 |
 
 ### Round K: where the work without the card stands (hand-off, 2026-12-13)
 
 Done without the card, each opt-in with its row in the table above: the staged batched copies (P13,
 `GGML_CUDA_STAGED_COPY_MIB`), the stream plan's first step (design a, `GGML_CUDA_STREAM_PLAN=1`, log only) and the draft
-rule (design e, `--spec-draft-cum`), the 8-bit NVFP4 prompt experts on Basalt's MMQ (design c, `mmqprompt`).
+rule (design e, `--spec-draft-cum`), the 8-bit NVFP4 prompt experts on Basalt's MMQ (design c, `mmqprompt`), and
+the loan rules on the MoE cache's residency table (design d's cache side, `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the
+ring's lend; the P8 row now gives the copies' whole bus time, 1,292 ms per 16k prompt, and d is on the critical path).
+Design d's steps 2 and 3 (the chunk's buffers in the lent slots) need the card.
 Design e's chain cost (D3) is written ("What a draft costs" in design e) with its
 run in the table above; its code (the chain graph kept across drafts, then the device-side stop) waits for that run.
 Next, in this order:
 
-1. **Design d, the cache side.** The lending and refill rule in the MoE cache's residency table with CPU tests, and the
-   P8 row corrected against the fork trace's copy rate: 42.4 GB of copies per 16k prompt is about 1.8 s of bus time at
-   the rate Basalt's own trace shows, hidden today behind 2.5 s of kernels but the floor once they shrink toward the
-   ~990 ms target, so d is on the critical path.
-2. **Design b.** The mode-4 reader port (compile only), and a row in the owed table for the fork's turbo4 cache (already
+1. **Design b.** The mode-4 reader port (compile only), and a row in the owed table for the fork's turbo4 cache (already
    rotated 4-bit): whether the mode-4 reader can take it, or what differs.
-3. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
+2. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
    scheduler allocation and reserve, llama-side batch preparation, the streamer thread), with the run that measures it
    in the table above and a change for the largest part once known; step 2 becomes P14 and the 53 ms of stream
    synchronizations; the side-branch launch is written only if the stream-plan log on the card shows regions whose size

@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-cache-lru.h"
 #include "llama-moe-host.h"
 #include "llama-moe-profile.h"
 
@@ -46,355 +47,6 @@
 #endif
 
 namespace {
-
-// ClassLRU: one LRU list per frequency class, over the experts of a group of layers
-// slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
-// CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
-// class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
-// victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
-struct moe_cache_lru {
-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
-    static constexpr float crf_half_life = 128.0f; // tokens
-
-    int32_t n_expert = 0;
-    int32_t n_slots  = 0;
-    int32_t empty    = 0; // slot of the experts that are not cached
-
-    // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
-    // the experts computed on the CPU read zero slots after the cached ones on the device
-    std::vector<int32_t *> slot_map;
-    std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
-
-    // one LRU list per class, the head is the least recently used end
-    std::vector<int32_t> prev;    // [n_slots] -1 at the ends
-    std::vector<int32_t> next;    // [n_slots]
-    int32_t head[n_class];
-    int32_t tail[n_class];
-    std::vector<int8_t>  list_of; // [n_slots] class list of the slot
-    int32_t n_filled = 0;         // slots that hold an expert
-    int32_t lent0    = 0;         // prefill streaming: slots [lent0, lent0 + n_lent) are lent out (see lend)
-    int32_t n_lent   = 0;
-
-    std::vector<float>   crf;      // [n_layer*n_expert]
-    std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
-    std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
-
-    // for the learned profile (--moe-cache-profile-save): tokens of the layer's lookups and tokens that selected the
-    // expert, so a share is per token as in a ranking and in steady_crf (a lookup of T tokens advances the clock by T)
-    std::vector<int64_t> n_tok;    // [n_layer]
-    std::vector<int64_t> n_picked; // [n_layer*n_expert]
-
-    std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
-    uint32_t seen_gen = 0;
-    std::vector<int32_t> uniq;  // the distinct selected experts
-    std::vector<int32_t> misses;
-    std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
-
-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
-        GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
-        this->n_expert = n_expert;
-        this->n_slots  = n_slots;
-        this->empty    = n_slots;
-        slot_map.assign(n_layer, nullptr);
-        key_of.assign(n_slots, -1);
-        prev.resize(n_slots);
-        next.resize(n_slots);
-        for (int32_t s = 0; s < n_slots; ++s) {
-            prev[s] = s - 1;
-            next[s] = s + 1 < n_slots ? s + 1 : -1;
-        }
-        for (int c = 0; c < n_class; ++c) {
-            head[c] = -1;
-            tail[c] = -1;
-        }
-        head[0] = 0;
-        tail[0] = n_slots - 1;
-        list_of.assign(n_slots, 0);
-        crf.assign((size_t) n_layer*n_expert, 0.0f);
-        last_use.assign((size_t) n_layer*n_expert, -1);
-        clock.assign(n_layer, 0);
-        n_tok.assign(n_layer, 0);
-        n_picked.assign((size_t) n_layer*n_expert, 0);
-        seen.assign(n_expert, 0);
-    }
-
-    // the CRF that an expert selected with probability p by each lookup converges to
-    static float steady_crf(float p) {
-        return p/(1.0f - std::exp2(-1.0f/crf_half_life));
-    }
-
-    // a warm start: put key in the next empty slot with the CRF its profile frequency p predicts, as if used at clock 0
-    // call in order of increasing p, so the most used experts end at the most recently used end of their lists
-    int32_t place(int32_t key, float p) {
-        GGML_ASSERT(n_filled < n_slots);
-        const int32_t s = n_filled++;
-        GGML_ASSERT(key_of[s] < 0);
-        crf[key]      = std::max(1.0f, steady_crf(p));
-        last_use[key] = 0;
-        key_of[s]     = key;
-        slot_map[key_layer(key)][key_expert(key)] = s;
-        move(s, class_of(key));
-        return s;
-    }
-
-    // move slot s to the most recently used end of list c
-    void move(int32_t s, int c) {
-        const int from = list_of[s];
-        if (from == c && s == tail[from]) {
-            return;
-        }
-        if (prev[s] >= 0) {
-            next[prev[s]] = next[s];
-        } else {
-            head[from] = next[s];
-        }
-        if (next[s] >= 0) {
-            prev[next[s]] = prev[s];
-        } else {
-            tail[from] = prev[s];
-        }
-
-        prev[s] = tail[c];
-        next[s] = -1;
-        if (tail[c] >= 0) {
-            next[tail[c]] = s;
-        } else {
-            head[c] = s;
-        }
-        tail[c] = s;
-        list_of[s] = c;
-    }
-
-    // take slot s out of its list, so that victim() never picks it
-    void unlink(int32_t s) {
-        const int from = list_of[s];
-        if (prev[s] >= 0) {
-            next[prev[s]] = next[s];
-        } else {
-            head[from] = next[s];
-        }
-        if (next[s] >= 0) {
-            prev[next[s]] = prev[s];
-        } else {
-            tail[from] = prev[s];
-        }
-        prev[s] = -1;
-        next[s] = -1;
-    }
-
-    // prefill streaming: lend slots [s0, s1) out of the cache; their experts leave it and victim() skips the slots
-    void lend(int32_t s0, int32_t s1) {
-        GGML_ASSERT(n_lent == 0 && 0 <= s0 && s0 <= s1 && s1 <= n_slots);
-        for (int32_t s = s0; s < s1; ++s) {
-            if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
-                key_of[s] = -1;
-                n_filled--;
-            }
-            unlink(s);
-        }
-        lent0  = s0;
-        n_lent = s1 - s0;
-    }
-
-    // the lent slots come back empty, at the least recently used end of list 0, so the next misses fill them first
-    void give_back() {
-        for (int32_t s = lent0 + n_lent - 1; s >= lent0; --s) {
-            prev[s] = -1;
-            next[s] = head[0];
-            if (head[0] >= 0) {
-                prev[head[0]] = s;
-            } else {
-                tail[0] = s;
-            }
-            head[0]    = s;
-            list_of[s] = 0;
-        }
-        n_lent = 0;
-    }
-
-    // key = index of an expert of a layer in crf and last_use
-    int32_t make_key(int32_t il, int32_t e) const { return il*n_expert + e; }
-    int32_t key_layer (int32_t key) const { return key / n_expert; }
-    int32_t key_expert(int32_t key) const { return key % n_expert; }
-
-    // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
-    int class_of(int32_t key) const {
-        return std::min(n_class - 1, (int) std::log2(crf[key]));
-    }
-
-    // the CRF of a key, decayed by the time since its last use
-    float decayed_crf(int32_t il, int32_t key) const {
-        return crf[key]*std::exp2(-(clock[il] - last_use[key])/crf_half_life);
-    }
-
-    // an unused key gets 1 because crf[key] is 0 prior to first use
-    void use(int32_t il, int32_t key) {
-        crf[key]      = decayed_crf(il, key) + 1.0f;
-        last_use[key] = clock[il];
-    }
-
-    // the experts selected by this plan() must not be evicted, nor the slots this plan() filled already
-    bool is_selected(int32_t il, int32_t key) const {
-        if (key < 0) {
-            return false; // unused slot
-        }
-        if (key_layer(key) != il) {
-            return false; // seen is per expert index, an expert of another layer can have the same index
-        }
-        return seen[key_expert(key)] == seen_gen;
-    }
-
-    // the least recently used slot of list c that this plan() does not select, -1 if none
-    int32_t candidate(int c, int32_t il) const {
-        for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s])) {
-                return s;
-            }
-        }
-        return -1;
-    }
-
-    int32_t victim(int32_t il) const {
-        int32_t res = -1;
-        double res_score = -1.0;
-        for (int c = 0; c < n_class; ++c) {
-            const int32_t s = candidate(c, il);
-            if (s < 0) {
-                continue;
-            }
-            const int32_t key = key_of[s];
-            if (key < 0) {
-                return s; // unused slot
-            }
-            const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
-            if (score > res_score) {
-                res       = s;
-                res_score = score;
-            }
-        }
-        if (res < 0) {
-            GGML_ABORT("no MoE cache victim");
-        }
-        return res;
-    }
-
-    struct fill {
-        int32_t expert;
-        int32_t slot;
-    };
-
-    // give a slot to each expert selected by ids (n_tokens tokens) in layer il
-    // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
-    // a zero slot is used at most once per token, a miss that does not get one is cached instead
-    // returns false if the ids select more distinct experts than there are slots
-    template <typename F>
-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
-        fills.clear();
-        cpu.clear();
-        n_hit = 0;
-
-        if (++seen_gen == 0) {
-            std::fill(seen.begin(), seen.end(), 0);
-            seen_gen = 1;
-        }
-        uniq.clear();
-        for (size_t i = 0; i < n_ids; ++i) {
-            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
-            if (seen[ids[i]] != seen_gen) {
-                seen[ids[i]] = seen_gen;
-                uniq.push_back(ids[i]);
-            }
-        }
-        if (uniq.size() > (size_t) (n_slots - n_lent)) {
-            return false;
-        }
-
-        int32_t * slots = slot_map[il];
-
-        // update the CRF of all selected experts and promote hits before choosing victims for misses
-        misses.clear();
-        n_tok[il] += n_tokens;
-        for (size_t i = 0; i < n_ids; ++i) {
-            n_picked[make_key(il, ids[i])]++;
-        }
-        for (int32_t e : uniq) {
-            const int32_t key = make_key(il, e);
-            use(il, key);
-            if (slots[e] < n_slots) {
-                move(slots[e], class_of(key));
-                n_hit++;
-            } else {
-                misses.push_back(e);
-            }
-        }
-
-        // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
-        // all misses are used at the same clock, so their CRF compare without decay
-        const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
-        if (n_c > 0) {
-            std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
-                const float crf_a = crf[make_key(il, a)];
-                const float crf_b = crf[make_key(il, b)];
-                return crf_a != crf_b ? crf_a < crf_b : a < b;
-            });
-            GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
-            token_zero.assign(n_tokens, 0);
-            size_t n_keep = n_c;
-            for (size_t i = 0; i < n_keep; ) {
-                const int32_t e = misses[i];
-                uint64_t used = 0;
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            used |= token_zero[it];
-                        }
-                    }
-                }
-                int32_t z = 0;
-                while (z < 64 && (used >> z & 1)) {
-                    z++;
-                }
-                if (z >= n_zero) {
-                    std::swap(misses[i], misses[--n_keep]);
-                    continue;
-                }
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            token_zero[it] |= 1ull << z;
-                        }
-                    }
-                }
-                slots[e] = n_slots + z;
-                cpu.push_back({ e, n_slots + z });
-                i++;
-            }
-            misses.erase(misses.begin(), misses.begin() + n_keep);
-        }
-
-        // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
-        // so consecutive experts often get consecutive slots and one upload
-        std::sort(misses.begin(), misses.end());
-        for (int32_t e : misses) {
-            const int32_t s = victim(il);
-            if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
-            } else {
-                n_filled++;
-            }
-            const int32_t key = make_key(il, e);
-            key_of[s] = key;
-            slots[e]  = s;
-            move(s, class_of(key));
-            fills.push_back({ e, s });
-        }
-        clock[il] += n_tokens;
-        return true;
-    }
-};
 
 using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
 
@@ -1444,6 +1096,15 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, llama_moe_cache_scales> stream_scales; // host experts -> their scales for the ring view, on the device
     size_t n_stream_lends = 0;
 
+    // design d, opt-in until its run on the card (LLAMA_MOE_CACHE_LOAN_REFILL=1): before the ring's lend, the experts
+    // their layers used lately trade places out of the lent slots, and after the prompt the slots are refilled with the
+    // experts the lend took (Basalt's loan rules, moe_cache_lru::trade_before_lend and refill)
+    bool loan_refill = false;
+    std::vector<llama_moe_loan::RoutedTrade> loan_trades;
+    size_t n_loan_traded     = 0;
+    size_t n_loan_refilled   = 0;
+    size_t loan_refill_bytes = 0;
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
             const char * profile_path, const char * profile_save_path, bool host_op, bool stream_on) :
             n_expert_used(model.hparams.n_expert_used_max()), n_expert_model((int32_t) model.hparams.n_expert),
@@ -2228,6 +1889,82 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // design d: the bytes of slot from (its expert's tensors and scales) copied to slot to, on the compute stream
+    void copy_slot(ggml_backend_t backend, const group & g, int32_t from, int32_t to) {
+        ggml_context * ctx = ctx_views.get();
+        const auto copy = [&](ggml_tensor * t, int64_t ne0, int64_t ne1, size_t nb1, size_t nb2) {
+            ggml_reset(ctx);
+            ggml_tensor * src = ggml_view_3d(ctx, t, ne0, ne1, 1, nb1, nb2, from*nb2);
+            ggml_tensor * dst = ggml_view_3d(ctx, t, ne0, ne1, 1, nb1, nb2, to*nb2);
+            ggml_backend_view_init(src);
+            ggml_backend_view_init(dst);
+            ggml_backend_tensor_copy_async(backend, backend, src, dst);
+        };
+        if (g.blob.on) {
+            const ggml_tensor * b = g.blob_bank;
+            copy(g.blob_bank, b->ne[0], b->ne[1], b->nb[1], b->nb[2]);
+        } else {
+            for (ggml_tensor * bank : g.banks) {
+                copy(bank, bank->ne[0], bank->ne[1], bank->nb[1], bank->nb[2]);
+            }
+        }
+        for (const llama_moe_cache_scales & sb : g.scale_banks) {
+            for (ggml_tensor * s : sb) {
+                if (s != nullptr) {
+                    // F32 [rows, slots]: one column of rows per slot
+                    copy(s, s->ne[0], 1, s->nb[1], s->nb[1]);
+                }
+            }
+        }
+    }
+
+    // design d (LLAMA_MOE_CACHE_LOAN_REFILL=1): before a lend of [first, n_slots), the experts there that their layers
+    // used lately trade places with less-used ones below (moe_cache_lru::trade_before_lend); their bytes move slot to
+    // slot on the compute stream, ahead of the fence that the ring's copies wait for
+    void trade_loan(group & g, int32_t first) {
+        ggml_backend_t backend = devices[g.id].backend;
+        g.lru.trade_before_lend(first, loan_trades);
+        for (const llama_moe_loan::RoutedTrade & t : loan_trades) {
+            copy_slot(backend, g, t.from, t.to);
+        }
+        n_loan_traded += loan_trades.size();
+    }
+
+    // design d (LLAMA_MOE_CACHE_LOAN_REFILL=1): after a lend comes back, the experts it took go back into their slots
+    // (moe_cache_lru::refill), uploaded in Basalt's batches of a loan's return: through the admitter when the hosted MoE
+    // runs (a slot is readable once its batch is done), else on the compute stream ahead of the next graph
+    void refill_loan(group & g) {
+        const std::vector<llama_moe_loan::LentEntry> back = g.lru.refill();
+        ggml_backend_t backend = devices[g.id].backend;
+        std::vector<llama_moe_loan::LentEntry> part;
+        std::vector<moe_cache_admitter::job> jobs;
+        for (size_t i = 0; i < back.size(); ) {
+            const size_t end = llama_moe_loan::loan_return_batch_end(i, back.size());
+            // the batch by layer and expert, so that consecutive experts in consecutive slots go up together
+            part.assign(back.begin() + i, back.begin() + end);
+            std::sort(part.begin(), part.end());
+            jobs.clear();
+            for (size_t j = 0; j < part.size(); ) {
+                const int32_t il = g.lru.key_layer(part[j].first);
+                fills.clear();
+                for (; j < part.size() && g.lru.key_layer(part[j].first) == il; ++j) {
+                    fills.push_back({ g.lru.key_expert(part[j].first), part[j].second });
+                }
+                loan_refill_bytes += upload_fills(backend, layers[il], g, admit ? &jobs : nullptr);
+            }
+            if (admit && !jobs.empty()) {
+                const uint64_t k = admit->submit(std::move(jobs));
+                for (const auto & x : part) {
+                    g.slot_batch[x.second] = k;
+                }
+                g.pending = k;
+            }
+            i = end;
+        }
+        fills.clear();
+        n_loan_refilled += back.size();
+    }
+
     // stops the hosted MoE's server thread and frees its mailbox; it synchronizes the backend, so the context calls this
     // while its backends are alive (the cache itself outlives them)
     void hosted_end() {
@@ -2256,6 +1993,10 @@ struct llama_moe_cache::impl {
                 (unsigned long long) admit->n_drains, n_hosted_graphs ? (double) n_res_held/n_hosted_graphs : 0.0,
                 n_admit_skipped, n_hosted_graphs);
             admit.reset(); // finishes the batches before the banks go
+        }
+        if (loan_refill) {
+            LLAMA_LOG_INFO("llama_moe_cache: loans: %zu experts traded out of the lent slots, %zu refilled after "
+                "(%.2f GiB)\n", n_loan_traded, n_loan_refilled, loan_refill_bytes/1073741824.0);
         }
         for (const auto & [p, n] : host_locked) {
             basalt::platform::unlock_resident(p, n);
@@ -2581,6 +2322,11 @@ struct llama_moe_cache::impl {
             basalt::prefill::Prefill::kStreamAllMinDefault, basalt::prefill::Prefill::kStreamAllMinCap);
         stream_desc.stream      = stream_hook;
         stream_desc.stream_user = this;
+        if (const char * e = getenv("LLAMA_MOE_CACHE_LOAN_REFILL"); e != nullptr && strcmp(e, "1") == 0) {
+            loan_refill = true;
+            LLAMA_LOG_INFO("%s: prefill streaming: before a ring's lend the experts used lately trade places out of its "
+                "slots, and after the prompt its slots are refilled (LLAMA_MOE_CACHE_LOAN_REFILL)\n", __func__);
+        }
         stream_ticket.assign(layers.size(), 0);
         stream_buf.assign(layers.size(), 0);
         stream_waited.assign(layers.size(), 0);
@@ -2745,6 +2491,9 @@ struct llama_moe_cache::impl {
                 for (group & g : groups) {
                     if (g.lru.n_lent > 0) {
                         g.lru.give_back();
+                        if (loan_refill) {
+                            refill_loan(g);
+                        }
                     }
                 }
             }
@@ -2759,6 +2508,9 @@ struct llama_moe_cache::impl {
                 // streamer's stream are not ordered after the admitter's: the batch finishes first (it only blocks
                 // when one is pending, after the decode graph that queued it)
                 admit_wait(g);
+                if (loan_refill) {
+                    trade_loan(g, stream_ring0(g));
+                }
                 g.lru.lend(stream_ring0(g), g.n_slots);
                 n_stream_lends++;
                 fence = true;

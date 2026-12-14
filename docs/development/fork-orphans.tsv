@@ -30,3 +30,5 @@ staged-copy	ggml/src/ggml-cuda/pinned-staging.cu,ggml/src/ggml-cuda/pinned-stagi
 stream-plan	ggml/src/ggml-cuda/stream-plan.cu,ggml/src/ggml-cuda/stream-plan.hpp	stream-plan	required	included by ggml-cuda.cu and tests/test-stream-plan.cpp
 draft-cum	src/basalt/include/basalt/core/draft_cum.hpp	draft_cum\.hpp	required	included by common/speculative.cpp and tests/test-draft-cum.cpp
 basalt-experts	ggml/src/ggml-cuda/basalt-mmq-prompt.h	basalt-mmq-prompt\.h	required	included by basalt-experts.cu and tests/test-basalt-mmq-prompt.cpp
+moe-stream	src/llama-moe-cache-lru.h	llama-moe-cache-lru\.h	required	included by src/llama-moe-cache.cpp and tests/test-moe-cache-loan.cpp
+moe-stream	src/basalt/src/models/qwen4exp/serve/loan_moves.hpp	loan_moves\.hpp	required	included by src/llama-moe-cache-lru.h

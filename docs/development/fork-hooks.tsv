@@ -472,3 +472,6 @@ draft-cum	common/arg.cpp	(file)	--spec-draft-cum	1	required	the flag
 draft-cum	tests/CMakeLists.txt	(file)	test-draft-cum	1	required	the rule's CPU test
 basalt-experts	tests/CMakeLists.txt	(file)	test-basalt-mmq-prompt	1	required	the CPU test of the MMQ prompt walk's decision, plan and scales (GGML_CUDA_BASALT_ON=mmqprompt; Basalt port design c, 2026-12-13)
 basalt-experts	tests/test-backend-ops.cpp	make_test_cases_eval	\bgguf_layout\b	1	required	test_moe_blob over a GGUF model's three expert tensors (the MMQ prompt walk's third layout)
+moe-stream	tests/CMakeLists.txt	(file)	test-moe-cache-loan	1	required	the CPU test of the ring's loan rules: the trades before a lend, the refill after it, the loan's size (Basalt port design d, 2026-12-13)
+moe-stream	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_LOAN_REFILL	1	required	the opt-in trade-and-refill around the ring's lend (design d)
+moe-stream	src/basalt/CMakeLists.txt	(file)	serve/loan_moves\.cpp	1	required	Basalt's loan rules compiled into llama-basalt-port

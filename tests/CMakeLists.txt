@@ -687,3 +687,7 @@ target_include_directories(test-draft-cum PRIVATE ${PROJECT_SOURCE_DIR}/src/basa
 # CUDA-free), on the CPU
 llama_build_and_test(test-basalt-mmq-prompt.cpp LABEL "main behavior" LINK ggml)
 target_include_directories(test-basalt-mmq-prompt PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+
+# the MoE cache's residency table lending its last slots to a prompt and refilling them (src/llama-moe-cache-lru.h, with
+# Basalt's loan rules from src/basalt), on the CPU
+llama_build_and_test(test-moe-cache-loan.cpp LABEL "main behavior" LINK ggml llama-basalt-port)
