@@ -715,6 +715,7 @@ elastic-kv	src/llama-context.cpp	(file)	\belastic_peer\b	2	required	a draft cont
 elastic-kv	include/llama.h	(file)	\bllama_elastic_(yield|settle)\s*\(	2	required	
 elastic-kv	ggml/src/ggml-cuda/moe-host.cu	(file)	\? s : miss_slot;	1	required	a hosted miss reads a slot that keeps its memory, not slot 0 (the elastic KV takes the first slots)
 elastic-kv	src/llama-moe-cache.cpp	(file)	miss_slot = pimpl->groups\[pimpl->layers\[il\]\.ig\]\.n_slots - 1	1	required	the group's last slot, backed under every shrink (the floor is a suffix of the slots)
+elastic-kv	src/llama-context.cpp	(file)	peer = params\.ctx_other != nullptr \? params\.ctx_other->elastic_kv	1	required	an MTP draft joins the target's manager through the caller's ctx_other (an MTP context drops cparams.ctx_other)
 prompt-warmup	tools/server/server-context.cpp	(file)	\bwarm_prompt_path\(	2	required	Basalt's warm_prompt_path: two internal prompts at load (--prompt-warmup)
 prompt-warmup	tools/server/server-context.cpp	(file)	\bllama_moe_usage_(save|restore)\(ctx_tgt\)	2	required	the warm-up leaves the expert-cache usage counts as they were
 prompt-warmup	common/arg.cpp	(file)	"--prompt-warmup"	1	required	

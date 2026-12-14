@@ -630,8 +630,10 @@ llama_context::llama_context(
             }
             // a draft context (cparams.ctx_other) on the target's card whose caches hold as many cells as the target's
             // (an MTP head's own KV and indexer): they join the target's manager, so they grow, are trimmed and take the
-            // MoE cache's slots with the target's cells (one manager per card, as Basalt's one KV budget)
-            const std::shared_ptr<llama_elastic_kv> peer = cparams.ctx_other != nullptr ? cparams.ctx_other->elastic_kv : nullptr;
+            // MoE cache's slots with the target's cells (one manager per card, as Basalt's one KV budget). The caller's
+            // ctx_other, not cparams': an MTP context drops cparams.ctx_other (it owns the target's positions), and alone
+            // its KV had no cache to take VRAM from, so its grow was refused and the draft turned off
+            const std::shared_ptr<llama_elastic_kv> peer = params.ctx_other != nullptr ? params.ctx_other->elastic_kv : nullptr;
             bool join = peer != nullptr && !ereq->caches.empty();
             for (llama_kv_cache * kv : ereq->caches) {
                 join = join && (int64_t) kv->get_size() >= peer->max_cells &&
