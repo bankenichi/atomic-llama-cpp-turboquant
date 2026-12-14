@@ -2166,6 +2166,8 @@ private:
         const int64_t n_batch = llama_n_batch(ctx_tgt);
         const int32_t n_vocab = llama_vocab_n_tokens(vocab);
         llama_moe_usage_save(ctx_tgt);
+        // at load, before start_loop(): update_slots' yields run their work in place
+        queue_tasks.set_yield_inline(true);
         int64_t read_n[2] = { 0, 0 };
         bool ok = true;
         int k = 0;
@@ -2205,6 +2207,7 @@ private:
             }
             slot.prompt_clear();
         }
+        queue_tasks.set_yield_inline(false);
         // the slot's cells back to what the start gave it (Basalt's kv_release to cells0)
         llama_elastic_trim(ctx_tgt, 0);
         llama_moe_usage_restore(ctx_tgt);

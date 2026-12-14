@@ -42,6 +42,9 @@ private:
     };
     worker_t worker;
 
+    // --prompt-warmup reads its prompts before start_loop(): no worker, no tasks to serve, the work runs in place
+    bool yield_inline = false;
+
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
@@ -107,6 +110,12 @@ public:
     //
     // tasks declined by callback_new_task are put back in the queue once this returns
     void yield_to_queue(std::function<void()> && work);
+
+    // before start_loop() only (the prompt warm-up at load): yield_to_queue runs its work in place
+    void set_yield_inline(bool on) {
+        GGML_ASSERT(!on || !worker.thread.joinable());
+        yield_inline = on;
+    }
 
     // for metrics
     size_t queue_tasks_deferred_size() {

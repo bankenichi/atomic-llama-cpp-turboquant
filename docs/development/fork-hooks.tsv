@@ -726,4 +726,6 @@ prompt-warmup	src/llama-moe-cache.cpp	(file)	::usage_(save|restore)\(	2	required
 prompt-warmup	tools/server/server-context.cpp	(file)	\bllama_elastic_room_wanted\(ctx_tgt, n\)	2	required	Basalt's rule: a warm-up pass only when its cells fit beside the cache as it is
 prompt-warmup	include/llama.h	(file)	\bllama_elastic_room_wanted\s*\(	1	required	
 prompt-warmup	src/llama-context.cpp	(file)	\belastic_room_wanted\(	2	required	
+prompt-warmup	tools/server/server-queue.cpp	(file)	if \(yield_inline\)	1	required	the warm-up runs before start_loop(): yield_to_queue runs its work in place
+prompt-warmup	tools/server/server-context.cpp	(file)	queue_tasks\.set_yield_inline\((true|false)\)	2	required	
 host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_compute_splits	\bdefer_all\b	3	required	GGML_SCHED_HOST_UPLOAD_BATCH=3 (P14): every async host read of a split deferred and no drain before the uploads

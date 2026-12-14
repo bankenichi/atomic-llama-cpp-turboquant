@@ -225,6 +225,10 @@ void server_queue::worker_stop() {
 }
 
 void server_queue::yield_to_queue(std::function<void()> && work) {
+    if (yield_inline) {
+        work(); // before start_loop() (the prompt warm-up): nothing to serve meanwhile
+        return;
+    }
     GGML_ASSERT(worker.thread.joinable() && "yield_to_queue() requires start_loop() to be running");
 
     QUE_DBG("%s", "yielding to queue\n");
