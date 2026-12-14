@@ -15,6 +15,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 
 using basalt::core::Json;
@@ -28,6 +29,18 @@ constexpr size_t kQ8Block      = 32;
 constexpr size_t kQ8Bytes      = 34;
 constexpr size_t kQ2Block      = 64;
 constexpr size_t kQ2Bytes      = 18;
+
+// "PACK#dflash2" names the pack's DFlash 2 block drafter (llama-basalt.h)
+const char * const kPartDflash2 = "#dflash2";
+
+// a model path -> the pack's file and the part of it ("" for the model itself)
+std::pair<std::string, std::string> split_part(const std::string & path) {
+    const size_t n = std::strlen(kPartDflash2);
+    if (path.size() > n && path.compare(path.size() - n, n, kPartDflash2) == 0) {
+        return {path.substr(0, path.size() - n), "dflash2"};
+    }
+    return {path, ""};
+}
 
 // mtp/dense names -> the names on the MTP block (empty: placed by plan_mtp itself)
 const std::map<std::string, std::string> & mtp_names() {
@@ -73,7 +86,8 @@ const std::vector<std::pair<std::string, std::string>> & mtp_hc_names() {
 }
 
 struct builder {
-    std::string path;
+    std::string path; // the pack's file
+    std::string part; // "" for the model, "dflash2" for its DFlash 2 block drafter
     ModelFile   file;
     llama_basalt_view view;
 
@@ -665,44 +679,301 @@ struct builder {
 
         // the draft head: the output head's rows of the draft vocabulary
         if (file.find("mtp/draft_vocab") != nullptr) {
-            const std::vector<uint8_t> raw = read("mtp/draft_vocab");
-            const Json & hd = member(meta, "head_i8", "meta");
-            const int64_t n_in  = num(hd, "in", "head_i8");
-            const int64_t n_out = num(hd, "out", "head_i8");
-            if (raw.size() % 4 != 0 || raw.empty()) {
-                fail("mtp/draft_vocab is not a list of int32 ids");
-            }
-            const int64_t K = (int64_t) raw.size() / 4;
-            std::unordered_set<int32_t> seen;
-            for (int64_t k = 0; k < K; ++k) {
-                int32_t id;
-                std::memcpy(&id, raw.data() + 4*k, 4);
-                if (id < 0 || id >= n_out || !seen.insert(id).second) {
-                    fail("mtp/draft_vocab: ids repeat or fall outside the vocabulary");
-                }
-            }
-            const size_t ids_abs    = at("mtp/draft_vocab", 0, raw.size());
-            const size_t codes_abs  = at("head_i8", 0, (uint64_t) n_out*n_in);
-            const size_t scales_abs = at("head_i8", (uint64_t) num(hd, "scales_offset", "head_i8"), 4*(uint64_t) n_out);
-            add_derived(blk + "nextn.draft_head.weight", GGML_TYPE_Q8_0, {n_in, K},
-                [ids_abs, codes_abs, K, n_in](const uint8_t * pack, uint8_t * dst) {
-                    const size_t row = (size_t) n_in/kQ8Block*kQ8Bytes;
-                    for (int64_t k = 0; k < K; ++k) {
-                        int32_t id;
-                        std::memcpy(&id, pack + ids_abs + 4*k, 4);
-                        int8_rows_to_q8_0((const int8_t *) (pack + codes_abs) + (size_t) id*n_in, 1, (size_t) n_in, dst + k*row);
-                    }
-                });
-            add_derived(blk + "nextn.draft_head.scale", GGML_TYPE_F32, {K},
-                [ids_abs, scales_abs, K](const uint8_t * pack, uint8_t * dst) {
-                    for (int64_t k = 0; k < K; ++k) {
-                        int32_t id;
-                        std::memcpy(&id, pack + ids_abs + 4*k, 4);
-                        std::memcpy(dst + 4*k, pack + scales_abs + 4*(size_t) id, 4);
-                    }
-                });
+            const int64_t K = add_draft_head(blk + "nextn.draft_head.weight", blk + "nextn.draft_head.scale");
             add_in_place(blk + "nextn.draft_head_ids.weight", GGML_TYPE_I32, {K}, "mtp/draft_vocab", 0);
         }
+    }
+
+    // the output head's rows of the draft vocabulary (mtp/draft_vocab) as Q8_0 rows of block scale 1, and their FP32
+    // row scales: the draft head of the MTP block and of the DFlash 2 drafter. Returns the vocabulary's size.
+    int64_t add_draft_head(const std::string & w_name, const std::string & s_name) {
+        const std::vector<uint8_t> raw = read("mtp/draft_vocab");
+        const Json & hd = member(file.meta(), "head_i8", "meta");
+        const int64_t n_in  = num(hd, "in", "head_i8");
+        const int64_t n_out = num(hd, "out", "head_i8");
+        if (raw.size() % 4 != 0 || raw.empty()) {
+            fail("mtp/draft_vocab is not a list of int32 ids");
+        }
+        const int64_t K = (int64_t) raw.size() / 4;
+        std::unordered_set<int32_t> seen;
+        for (int64_t k = 0; k < K; ++k) {
+            int32_t id;
+            std::memcpy(&id, raw.data() + 4*k, 4);
+            if (id < 0 || id >= n_out || !seen.insert(id).second) {
+                fail("mtp/draft_vocab: ids repeat or fall outside the vocabulary");
+            }
+        }
+        const size_t ids_abs    = at("mtp/draft_vocab", 0, raw.size());
+        const size_t codes_abs  = at("head_i8", 0, (uint64_t) n_out*n_in);
+        const size_t scales_abs = at("head_i8", (uint64_t) num(hd, "scales_offset", "head_i8"), 4*(uint64_t) n_out);
+        add_derived(w_name, GGML_TYPE_Q8_0, {n_in, K},
+            [ids_abs, codes_abs, K, n_in](const uint8_t * pack, uint8_t * dst) {
+                const size_t row = (size_t) n_in/kQ8Block*kQ8Bytes;
+                for (int64_t k = 0; k < K; ++k) {
+                    int32_t id;
+                    std::memcpy(&id, pack + ids_abs + 4*k, 4);
+                    int8_rows_to_q8_0((const int8_t *) (pack + codes_abs) + (size_t) id*n_in, 1, (size_t) n_in, dst + k*row);
+                }
+            });
+        add_derived(s_name, GGML_TYPE_F32, {K},
+            [ids_abs, scales_abs, K](const uint8_t * pack, uint8_t * dst) {
+                for (int64_t k = 0; k < K; ++k) {
+                    int32_t id;
+                    std::memcpy(&id, pack + ids_abs + 4*k, 4);
+                    std::memcpy(dst + 4*k, pack + scales_abs + 4*(size_t) id, 4);
+                }
+            });
+        return K;
+    }
+
+    // ---- the DFlash 2 block drafter ("PACK#dflash2"): the dflash2 section and the head's rows of the draft vocabulary,
+    // as the dflash model the drafter's converted GGUF holds (the same tensors, types and keys)
+
+    // a dflash2 section name -> the dflash model's; widen: BF16 in the pack, F32 in the model (the norms, the conv bases)
+    static bool dflash2_name(const std::string & pn, int64_t n_dl, std::string & gn, bool & widen) {
+        static const std::map<std::string, std::pair<const char *, bool>> top = {
+            {"candidate_selector.hidden_projection.weight", {"selector_hidden.weight",      false}},
+            {"candidate_selector.predecessor_codebook",     {"selector_predecessor.weight", false}},
+            {"candidate_selector.successor_codebook",       {"selector_successor.weight",   false}},
+            {"fc.weight",                                   {"fc.weight",                   false}},
+            {"hidden_norm.weight",                          {"enc.output_norm.weight",      true}},
+            {"norm.weight",                                 {"output_norm.weight",          true}},
+        };
+        static const std::map<std::string, std::pair<const char *, bool>> per_layer = {
+            {"attention_conv.base_kernel",              {"attn_conv_base",        true}},
+            {"attention_conv.kernel_projection.weight", {"attn_conv_proj.weight", false}},
+            {"input_layernorm.weight",                  {"attn_norm.weight",      true}},
+            {"post_attention_layernorm.weight",         {"ffn_norm.weight",       true}},
+            {"mlp.down_proj.weight",                    {"ffn_down.weight",       false}},
+            {"mlp.gate_proj.weight",                    {"ffn_gate.weight",       false}},
+            {"mlp.up_proj.weight",                      {"ffn_up.weight",         false}},
+            {"mlp_conv.base_kernel",                    {"ffn_conv_base",         true}},
+            {"mlp_conv.kernel_projection.weight",       {"ffn_conv_proj.weight",  false}},
+            {"self_attn.k_norm.weight",                 {"attn_k_norm.weight",    true}},
+            {"self_attn.q_norm.weight",                 {"attn_q_norm.weight",    true}},
+            {"self_attn.k_proj.weight",                 {"attn_k.weight",         false}},
+            {"self_attn.v_proj.weight",                 {"attn_v.weight",         false}},
+            {"self_attn.q_proj.weight",                 {"attn_q.weight",         false}},
+            {"self_attn.o_proj.weight",                 {"attn_output.weight",    false}},
+        };
+        if (const auto it = top.find(pn); it != top.end()) {
+            gn    = it->second.first;
+            widen = it->second.second;
+            return true;
+        }
+        const std::string pre = "layers.";
+        if (pn.compare(0, pre.size(), pre) != 0) {
+            return false;
+        }
+        const size_t dot = pn.find('.', pre.size());
+        if (dot == std::string::npos || dot == pre.size()) {
+            return false;
+        }
+        const std::string l = pn.substr(pre.size(), dot - pre.size());
+        if (!std::all_of(l.begin(), l.end(), [](char c) { return c >= '0' && c <= '9'; }) || l.size() > 4 ||
+                std::stoll(l) >= n_dl) {
+            return false;
+        }
+        const auto it = per_layer.find(pn.substr(dot + 1));
+        if (it == per_layer.end()) {
+            return false;
+        }
+        gn    = "blk." + l + "." + it->second.first;
+        widen = it->second.second;
+        return true;
+    }
+
+    void plan_dflash2() {
+        const Json & d = member(file.meta(), "dflash2", "meta");
+        const Json & fmt = member(d, "format", "dflash2");
+        if (!fmt.is_string() || fmt.s != "tensors") {
+            fail(format("meta.dflash2.format is '%s'; this build reads the 'tensors' format", fmt.s.c_str()));
+        }
+        const int64_t n_dl = num(d, "layers", "dflash2");
+        const Json & ts = member(d, "tensors", "dflash2");
+        if (!ts.is_object()) {
+            fail("meta.dflash2.tensors is not an object");
+        }
+        for (const auto & [pn, t] : ts.members) {
+            const std::string where = "dflash2.tensors." + pn;
+            std::string gn;
+            bool widen = false;
+            if (!dflash2_name(pn, n_dl, gn, widen)) {
+                fail(format("%s: a tensor this build does not place", where.c_str()));
+            }
+            const Json & type_name = member(t, "type", where);
+            const ggml_type type = type_name.is_string() ? type_of(type_name.s) : GGML_TYPE_COUNT;
+            if (type == GGML_TYPE_COUNT) {
+                fail(format("%s: type '%s' is not known to this build", where.c_str(), type_name.s.c_str()));
+            }
+            const Json & shape = member(t, "shape", where);
+            if (!shape.is_array() || shape.items.empty() || shape.items.size() != shape.count) {
+                fail(format("%s: bad shape", where.c_str()));
+            }
+            std::vector<int64_t> ne; // the torch shape reversed
+            for (auto it = shape.items.rbegin(); it != shape.items.rend(); ++it) {
+                ne.push_back(num(*it, where + ".shape"));
+            }
+            const uint64_t off = (uint64_t) num(t, "offset", where);
+            if ((int64_t) tensor_bytes(type, ne, where) != num(t, "bytes", where)) {
+                fail(format("%s: %lld bytes, %s takes %zu", where.c_str(), (long long) num(t, "bytes", where),
+                    ggml_type_name(type), tensor_bytes(type, ne, where)));
+            }
+            if (!widen) {
+                add_in_place(gn, type, ne, "dflash2", off);
+                continue;
+            }
+            if (type != GGML_TYPE_BF16) {
+                fail(format("%s: %s, this build widens BF16 to F32 here", where.c_str(), ggml_type_name(type)));
+            }
+            const size_t n   = tensor_bytes(type, ne, where) / 2;
+            const size_t abs = at("dflash2", off, 2*(uint64_t) n);
+            add_derived(gn, GGML_TYPE_F32, ne, [abs, n](const uint8_t * pack, uint8_t * dst) {
+                for (size_t i = 0; i < n; ++i) {
+                    uint16_t h;
+                    std::memcpy(&h, pack + abs + 2*i, 2);
+                    const uint32_t w = (uint32_t) h << 16;
+                    std::memcpy(dst + 4*i, &w, 4);
+                }
+            });
+        }
+
+        // the head: the target's int8 rows of the draft vocabulary, and d2t, the vocabulary's ids as I64
+        const int64_t K = add_draft_head("output.weight", "output.scale");
+        const size_t ids_abs = at("mtp/draft_vocab", 0, 4*(uint64_t) K);
+        add_derived("d2t", GGML_TYPE_I64, {K}, [ids_abs, K](const uint8_t * pack, uint8_t * dst) {
+            for (int64_t k = 0; k < K; ++k) {
+                int32_t id;
+                std::memcpy(&id, pack + ids_abs + 4*k, 4);
+                const int64_t v = id;
+                std::memcpy(dst + 8*k, &v, 8);
+            }
+        });
+    }
+
+    // meta.name, else the file's stem
+    std::string pack_name() const {
+        const Json * mn = file.meta().get("name");
+        if (mn != nullptr && mn->is_string()) {
+            return mn->s;
+        }
+        std::string stem = path.substr(path.find_last_of("/\\") + 1);
+        const size_t dot = stem.rfind(".basalt");
+        return dot == std::string::npos ? stem : stem.substr(0, dot);
+    }
+
+    static Json j_int(int64_t v) {
+        Json j;
+        j.type = Json::Type::Int;
+        j.neg  = v < 0;
+        j.u    = (uint64_t) (v < 0 ? -v : v);
+        return j;
+    }
+
+    static Json j_float(double v) {
+        Json j;
+        j.type = Json::Type::Float;
+        j.f    = v;
+        return j;
+    }
+
+    static Json j_bool(bool v) {
+        Json j;
+        j.type = Json::Type::Bool;
+        j.b    = v;
+        return j;
+    }
+
+    static Json j_str(const std::string & v) {
+        Json j;
+        j.type = Json::Type::String;
+        j.s    = v;
+        return j;
+    }
+
+    static Json j_arr(std::vector<Json> items) {
+        Json j;
+        j.type  = Json::Type::Array;
+        j.count = items.size();
+        j.items = std::move(items);
+        return j;
+    }
+
+    // the drafter's KV: the dflash keys from meta.dflash2 (the target layers one later: Basalt taps layer L's output
+    // as layer L + 1's block input, the fork names the layer whose input it reads), the target's tokenizer keys and the
+    // mask token
+    void write_kv_dflash2(gguf_context * ctx) {
+        const Json & d = member(file.meta(), "dflash2", "meta");
+        const std::string w = "dflash2";
+        std::map<std::string, Json> kv;
+        for (const auto & [key, v] : gguf_kv().members) {
+            if (key.compare(0, 10, "tokenizer.") == 0 || key == "general.type" || key == "general.quantization_version") {
+                kv[key] = v;
+            }
+        }
+        const int64_t n_dl     = num(d, "layers", w);
+        const int64_t head_dim = num(d, "head_dim", w);
+        const int64_t n_embd_t = kv_int(arch + ".embedding_length");
+        int64_t conv_kernel = 0;
+        {
+            const Json & bk = member(member(member(d, "tensors", w), "layers.0.attention_conv.base_kernel", w + ".tensors"),
+                "shape", w + ".tensors.layers.0.attention_conv.base_kernel");
+            if (!bk.is_array() || bk.items.size() != 3) {
+                fail("dflash2: the conv base kernel is not [side, kernel, n_embd]");
+            }
+            conv_kernel = num(bk.items[1], "dflash2 conv kernel");
+            if (num(bk.items[2], "dflash2 conv n_embd") != n_embd_t) {
+                fail(format("dflash2: the drafter's width is not the target's %lld", (long long) n_embd_t));
+            }
+        }
+        const Json & tl = member(d, "target_layers", w);
+        if (!tl.is_array() || tl.items.empty() || tl.items.size() != tl.count) {
+            fail("dflash2: target_layers is not a list");
+        }
+        std::vector<Json> taps;
+        for (const Json & x : tl.items) {
+            const int64_t l = num(x, "dflash2.target_layers");
+            if (l < 0 || l + 1 >= n_layer) {
+                fail(format("dflash2: target layer %lld lies outside the target's %lld layers", (long long) l, (long long) n_layer));
+            }
+            taps.push_back(j_int(l + 1));
+        }
+        const std::string a = "dflash.";
+        kv["general.architecture"]                   = j_str("dflash");
+        kv["general.file_type"]                      = j_int(LLAMA_FTYPE_MOSTLY_Q8_0);
+        kv["general.name"]                           = j_str(pack_name() + " DFlash2");
+        kv[a + "block_count"]                        = j_int(n_dl);
+        kv[a + "context_length"]                     = j_int(kv_int(arch + ".context_length"));
+        kv[a + "embedding_length"]                   = j_int(n_embd_t);
+        kv[a + "feed_forward_length"]                = j_int(num(d, "ff", w));
+        kv[a + "attention.head_count"]               = j_int(num(d, "heads", w));
+        kv[a + "attention.head_count_kv"]            = j_int(num(d, "kv_heads", w));
+        kv[a + "rope.freq_base"]                     = j_float(member(d, "rope_theta", w).num());
+        kv[a + "attention.layer_norm_rms_epsilon"]   = j_float(member(d, "eps", w).num());
+        kv[a + "attention.key_length"]               = j_int(head_dim);
+        kv[a + "attention.value_length"]             = j_int(head_dim);
+        kv[a + "rope.dimension_count"]               = j_int(head_dim);
+        kv[a + "block_size"]                         = j_int(num(d, "block", w));
+        kv[a + "conv_kernel_size"]                   = j_int(conv_kernel);
+        kv[a + "conv_group_size"]                    = j_int(num(d, "conv_group", w));
+        kv[a + "selector_rank"]                      = j_int(num(d, "rank", w));
+        kv[a + "selector_top_k"]                     = j_int(num(d, "top_k", w));
+        kv[a + "logit_scale"]                        = j_float(1.0);
+        kv[a + "target_layers"]                      = j_arr(taps);
+        kv[a + "attention.sliding_window"]           = j_int(num(d, "window", w));
+        kv[a + "attention.sliding_window_pattern"]   = j_arr(std::vector<Json>((size_t) n_dl, j_bool(true)));
+        kv[a + "attention.causal"]                   = j_bool(member(d, "causal", w).b);
+        kv[a + "rope.dimension_sections"]            = j_arr({j_int(head_dim/2), j_int(0), j_int(0), j_int(0)});
+        kv[a + "tap_block_input"]                    = j_bool(true);
+        kv["tokenizer.ggml.mask_token_id"]           = j_int(num(d, "mask_token_id", w));
+        // the drafter takes no chat template (the target's server does)
+        view.has_chat_template = true;
+
+        for (const auto & [key, v] : kv) {
+            set_kv(ctx, key, v);
+        }
+        gguf_set_val_str(ctx, "basalt.source_pack", path.substr(path.find_last_of("/\\") + 1).c_str());
+        gguf_set_val_str(ctx, "basalt.loader", "native .basalt load (llama-basalt.cpp), the DFlash 2 drafter");
     }
 
     // ---- the KV (basalt_to_gguf.py write_kv, with kv_type_of)
@@ -862,19 +1133,7 @@ struct builder {
             ft.u    = LLAMA_FTYPE_MOSTLY_NVFP4;
             kv["general.file_type"] = ft;
         }
-        {
-            Json name;
-            name.type = Json::Type::String;
-            const Json * mn = file.meta().get("name");
-            if (mn != nullptr && mn->is_string()) {
-                name.s = mn->s;
-            } else {
-                std::string stem = path.substr(path.find_last_of("/\\") + 1);
-                const size_t dot = stem.rfind(".basalt");
-                name.s = dot == std::string::npos ? stem : stem.substr(0, dot);
-            }
-            kv["general.name"] = name;
-        }
+        kv["general.name"] = j_str(pack_name());
         view.has_chat_template = kv.count("tokenizer.chat_template") > 0;
 
         for (const auto & [key, v] : kv) {
@@ -926,7 +1185,11 @@ struct builder {
         n_ff_exp = kv_int(arch + ".expert_feed_forward_length");
         has_mtp  = file.find("mtp/dense") != nullptr;
 
-        plan();
+        if (part == "dflash2") {
+            plan_dflash2();
+        } else {
+            plan();
+        }
 
         // the derived region: each tensor on its own pages
         size_t cur = 0;
@@ -942,7 +1205,11 @@ struct builder {
 
         // the metadata: KV and tensor infos
         view.meta.reset(gguf_init_empty());
-        write_kv(view.meta.get());
+        if (part == "dflash2") {
+            write_kv_dflash2(view.meta.get());
+        } else {
+            write_kv(view.meta.get());
+        }
         ggml_init_params params = {
             /*.mem_size   =*/ ggml_tensor_overhead()*(view.tensors.size() + 1),
             /*.mem_buffer =*/ nullptr,
@@ -979,7 +1246,7 @@ struct builder {
 } // namespace
 
 bool llama_basalt_is_pack(const std::string & path) {
-    FILE * f = ggml_fopen(path.c_str(), "rb");
+    FILE * f = ggml_fopen(split_part(path).first.c_str(), "rb");
     if (f == nullptr) {
         return false;
     }
@@ -992,9 +1259,10 @@ bool llama_basalt_is_pack(const std::string & path) {
 
 llama_basalt_view llama_basalt_open(const std::string & path) {
     builder b;
-    b.path = path;
+    std::tie(b.path, b.part) = split_part(path);
     b.build();
-    LLAMA_LOG_INFO("%s: %s: %zu tensors, %.2f MiB of them derived at load\n", __func__, path.c_str(),
-        b.view.tensors.size(), b.view.derived_size/1024.0/1024.0);
+    LLAMA_LOG_INFO("%s: %s%s: %zu tensors, %.2f MiB of them derived at load\n", __func__, b.path.c_str(),
+        b.part.empty() ? "" : (", its " + b.part + " drafter").c_str(), b.view.tensors.size(),
+        b.view.derived_size/1024.0/1024.0);
     return std::move(b.view);
 }

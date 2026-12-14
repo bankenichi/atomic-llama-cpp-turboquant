@@ -834,3 +834,4 @@ vram-budget	src/llama-context.cpp	(file)	elastic_kv->guard\(	1	required	the runt
 vram-budget	src/llama-elastic.cpp	(file)	\bLLAMA_ELASTIC_GUARD_HYST_MIB\b	1	required	the guard's hysteresis
 vram-budget	tools/server/server-context.cpp	(file)	llama_vram_settle_final\(ctx_tgt, ctx_dft\)	1	required	the server settles after its warm-ups, both contexts
 vram-budget	include/llama.h	(file)	\bllama_vram_settle_final\b	1	required	the API
+dflash2-pack-load	src/llama-model-loader.cpp	(file)	new llama_file\(basalt->path\.c_str\(\)	1	required	a pack part's path (PACK#dflash2, the block drafter) opens the pack's file

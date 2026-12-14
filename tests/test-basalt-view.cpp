@@ -1,7 +1,7 @@
 // The view of a .basalt pack (src/llama-basalt.cpp) against the GGUF that a separate pack-to-GGUF converter made from
 // the same pack: every KV and every tensor's bytes must be equal, except the keys that record the conversion itself.
 //
-// usage: test-basalt-view PACK GGUF
+// usage: test-basalt-view PACK GGUF, or test-basalt-view PACK#dflash2 DRAFTER_GGUF for the pack's DFlash 2 drafter
 // Reads both files through mappings (no copy of either); exits 0 when they agree.
 #include "llama-basalt.h"
 #include "llama-mmap.h"
@@ -21,10 +21,11 @@
 namespace {
 
 // keys the converter takes from its arguments (--name, --source-url, --chat-template) or its donor GGUF (the chat
-// template) or adds about itself, and the key the native load adds about itself
+// template) or adds about itself, and the key the native load adds about itself; for the DFlash 2 drafter
+// ("PACK#dflash2" against the drafter's GGUF), the keys its converter adds about its source and the pack's name
 const std::set<std::string> kConversionKeys = {
     "general.name", "tokenizer.chat_template", "general.source.url", "basalt.section_sha256", "basalt.converter",
-    "basalt.loader",
+    "basalt.loader", "dflash.pack_cfg", "dflash.pack_source", "basalt.dflash2_draft_vocab", "basalt.source_pack",
 };
 
 size_t gguf_type_size(gguf_type t) {
@@ -127,7 +128,7 @@ int main(int argc, char ** argv) {
     }
 
     // ---- tensors
-    llama_file f_pack(pack_path.c_str(), "rb");
+    llama_file f_pack(view.path.c_str(), "rb"); // the pack's file, without a "#part"
     llama_file f_ref(gguf_path.c_str(), "rb");
     llama_mmap m_pack(&f_pack, 0);
     llama_mmap m_ref(&f_ref, 0);

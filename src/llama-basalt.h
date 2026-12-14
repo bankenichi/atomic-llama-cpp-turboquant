@@ -25,6 +25,11 @@
 // Derived, into a region built in memory: the int8 rows as Q8_0 blocks of scale 1 (dense_i8, head_i8 and the draft
 // head), the BF16 row scales of the E4M3 matrices widened to F32, the per-expert NVFP4 scales from the blob tails,
 // the MTP block's eh_proj ([fc_embedding | fc_hidden] along the input) and its Q2_0 experts from their planes.
+//
+// "PACK#dflash2" loads the pack's DFlash 2 block drafter instead, as the dflash model of its converted GGUF: the
+// dflash2 section's tensors in place (the BF16 norms and conv bases widened to F32), the head as the output head's
+// int8 rows of the draft vocabulary (Q8_0 of block scale 1, the FP32 row scales), d2t as the vocabulary's ids, and the
+// dflash keys from meta.dflash2 with the target's tokenizer keys.
 
 struct llama_basalt_tensor {
     std::string name;
@@ -40,7 +45,7 @@ struct llama_basalt_tensor {
 };
 
 struct llama_basalt_view {
-    std::string                            path;
+    std::string                            path;             // the pack's file (without a "#part")
     size_t                                 pack_size    = 0;
     size_t                                 derived_size = 0; // at least one page
     gguf_context_ptr                       meta;             // the KV and the tensor infos, no data

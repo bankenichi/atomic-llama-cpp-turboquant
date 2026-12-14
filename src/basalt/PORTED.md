@@ -368,6 +368,17 @@ the whole ring synchronously, so the staging is released at once.
 | `include/basalt/models/qwen4exp/decode/dflash2_vocab.hpp` | `include/basalt/models/qwen4exp/decode/dflash2_vocab.hpp` | none |
 | `tests/test-dflash2-vocab.cpp` (outside `src/basalt`) | `tests/models/qwen4exp/dflash2_vocab_test.cpp` | none |
 
+Round L, the DFlash2 drafter loaded from the pack (`-md PACK#dflash2`). Basalt reads its block drafter from the pack's
+`dflash2` section and scores through the target's `head_i8` rows of `mtp/draft_vocab` (`Dflash2Drafter::bind`); the
+fork took the drafter from a converted GGUF. The pack's view (`src/llama-basalt.cpp`, `plan_dflash2`,
+`write_kv_dflash2`) now builds that GGUF's dflash model from the pack: the section's tensors in place (the BF16 norms
+and conv bases widened to F32), `output.weight` / `output.scale` as the head's int8 rows of the draft vocabulary (Q8_0
+of block scale 1, the FP32 row scales, as the MTP block's draft head), `d2t` as the vocabulary's ids, the dflash keys
+from `meta.dflash2` (the target layers one later: Basalt names the layer whose output it taps, the fork the layer
+whose block input it reads) and the target's tokenizer keys with the mask token. `test-basalt-view PACK#dflash2 GGUF`
+checks every tensor and key against the converted drafter (84 of 84 tensors equal; the keys its converter adds about
+its source excepted). The fork's code, no Basalt file.
+
 Round K, design d, the residency-table side of a prompt's loan of expert-cache slots: which experts trade places
 before a loan takes the cache's last slots, which entries a loan gives back, and the order and batches in which the
 lent slots are refilled after the prompt. Basalt keeps these rules in plain functions over tables (no engine state);
@@ -687,7 +698,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt`, `vram-budget`, `draft-ctx-rows` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt`, `vram-budget`, `draft-ctx-rows`, `dflash2-pack-load` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -727,6 +738,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/models/dflash.cpp` | `llama_model_dflash::graph_base::build_logits` | `llm_graph_input_draft_ctx_rows`, `ctx_slot` | the drafter's logits score the context rows beside the listed ones (`--spec-draft-ctx-rows`) |
 | `src/llama-graph.h` / `.cpp`, `src/llama-context.cpp` / `.h`, `src/llama-ext.h` | `llm_graph_params`, `llm_graph_input_draft_ctx_rows`, `llama_context::graph_params`, `draft_ctx_rows_*` | `draft_ctx_rows`, `llama_draft_ctx_rows_*` | the ring (Basalt's `Dflash2CtxRows`) in the draft context, its graph form and the API |
 | `common/speculative.cpp`, `common/common.h`, `common/arg.cpp`, `tests/CMakeLists.txt` | `common_speculative_impl_draft_dflash`, flags | `llama_draft_ctx_rows_note_prompt`, `llama_draft_ctx_rows_note`, `draft_ctx_rows`, `--spec-draft-ctx-rows`, `test-dflash2-vocab` | the prompt and each anchor are noted, the switch with its ON/OFF line and use counters, Basalt's test |
+| `src/llama-model-loader.cpp` | constructor | `new llama_file(basalt->path.c_str()` | a pack part's path (`PACK#dflash2`) opens the pack's file (round L, the DFlash2 drafter from the pack) |
 | `src/models/qwen35.cpp`, `src/llama-context.cpp`, `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-ext.h` | `graph_mtp::build_chain`, the chain's readback, `allow_reuse`, the API | `mtp_chain_top`, `mtp_chain_top_k`, `llama_set_mtp_chain_top_k` | the chained draft also outputs each step's top 10 logits when the driver asks for them (design e, (1): the host-side cut) |
 | `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the constructor, `draft_chain`, the draft loop | `chain_cut`, `draft_stops` | with p_min or `--spec-draft-cum`, the chain is cut on the host by the loop's own stop rule, now shared by both |
 | `tests/CMakeLists.txt`, `tests/test-llama-archs.cpp` | file, `mtp_arch` | `test-mtp-chain`, `LLM_ARCH_QWEN35` | the chain against one decode per draft on a random Qwen3.5 MTP model, on the CPU |

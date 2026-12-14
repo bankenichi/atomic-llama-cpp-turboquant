@@ -588,7 +588,8 @@ llama_model_loader::llama_model_loader(
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
-        files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));                   // BASALT_IDX_PACK
+        // the pack's file: fname may name a part of it ("PACK#dflash2", its block drafter)
+        files.emplace_back(new llama_file(basalt->path.c_str(), "rb", use_direct_io));            // BASALT_IDX_PACK
         files.emplace_back(new llama_file(llama_file::in_memory_t{}, basalt->derived_size));    // BASALT_IDX_DERIVED
         ggml_context * ctx = basalt->ctx_meta.get();
         contexts.emplace_back(std::move(basalt->ctx_meta));
