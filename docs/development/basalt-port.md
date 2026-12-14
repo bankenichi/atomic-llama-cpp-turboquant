@@ -1164,8 +1164,16 @@ loop as a draft-length policy beside `--spec-draft-auto` (the auto tuner decides
 drafts to keep). The device-side early stop (the conditional draft graph) is round C. The n-gram path stays as is (it
 has no probabilities for the rule).
 
-**Ported against glue.** Ported: `draft_cum.hpp` / `.cpp` with its MTP table. Glue: the policy hook in
+**Ported against glue.** Ported: `draft_cum.hpp` with its MTP table (Basalt has no `.cpp` for it). Glue: the policy hook in
 `common/speculative.cpp` and the calibration tool for a GGUF head's table (fork addition).
+
+**Status (2026-12-13).** The rule is in (`draft-cum`): `src/basalt/include/basalt/core/draft_cum.hpp` unchanged but
+for the experiment gate, `--spec-draft-cum` (off by default) in the MTP draft loop of `common/speculative.cpp`: each
+draft's probability goes into the request's window, the draft stops where `DraftCumAdapt::keep` says, and `accept`
+feeds the window's verdict to `observe`. With the flag on, `--spec-draft-p-min` no longer stops MTP drafts; the
+length cap (`--spec-draft-n-max`) still does. `tests/test-draft-cum.cpp` checks the bins, the products and the stop
+index, the threshold's movement, the CPU-bytes scale and the cost-aware rule against values computed by hand. Not
+yet: the calibration of a GGUF head's table, the device-side stop (round C), the cost-aware rule's caller.
 
 **Risks.** The MTP table was tuned for Basalt's drafter on the pack; on another head it proposes too few or too many
 drafts until calibrated. Outputs stay exact (only what is proposed changes).
@@ -1233,12 +1241,14 @@ excluded):
 | `GGML_CUDA_STREAM_PLAN=1` on the pack's prompt and decode graphs (one short run): the plan's log lines (regions, side nodes, edges, conflicts the rule fixed) | design a, step 1 | 3 |
 | The scheduler step's launch (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD identical | design a, step 2 | 25 |
 | One load with `GGML_CUDA_REGISTER_HOST=1`: the pinned MiB on the pack | the page-locking note | 3 |
+| `--spec-draft-cum` on the conv fixture with the pack's MTP head, beside the default (`--spec-draft-p-min`) and `--spec-draft-auto`, one column each: tokens accepted per step, drafts per step, decode tok/s, outputs identical at temperature 0 | design e, the rule (D2) | 10 |
 | The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
 
 ## Not yet ported
 
 - **Round B:** the VRAM budget (`--vram-reserve-mib`), the adaptive tier with heat swaps and its bus budget, elastic KV.
-- **Round C:** the draft window and rule, vision lending, parked conversations.
+- **Round C:** the draft window and the device-side stop of the draft rule (the host-side rule is in: `--spec-draft-cum`),
+  vision lending, parked conversations.
 
 ## Reviews
 

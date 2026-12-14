@@ -358,6 +358,10 @@ struct common_params_speculative_draft {
     // measured acceptance and times (common/speculative-auto.h), between n_min and min(auto_max, n_max). Off by
     // default: the length then depends on timing, and greedy texts can change at near-ties when it does.
     bool    auto_len = false;
+    // Basalt's cumulative draft rule (--spec-draft-cum, MTP drafts): keep draft j while the product of the bin
+    // table's acceptance rates of drafts 0..j stays at or above a per-request threshold (src/basalt/include/basalt/
+    // core/draft_cum.hpp). Off by default; with it, p_min does not stop MTP drafts.
+    bool    draft_cum = false;
     int32_t auto_max = 6;
 
     // stop drafting once the sequence is this long (0 = never). Measured when a deep verify batch ran on the

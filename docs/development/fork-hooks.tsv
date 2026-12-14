@@ -465,3 +465,8 @@ qwen4exp	src/models/qwen4exp.cpp	(file)	\bLLM_TENSOR_NEXTN_DRAFT_HEAD_IDS\b	1	re
 staged-copy	ggml/src/ggml-cuda/batch-copy.cu	ggml_cuda_copy_tensor_n	\bggml_cuda_staged_copy_n\b	1	required	batched copies the mapped-memory kernel does not take go through a page-locked staging buffer (GGML_CUDA_STAGED_COPY_MIB; Basalt port P13, 2026-12-13)
 stream-plan	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_graph_compute	\bggml_cuda_stream_plan_log\b	1	required	the multi-stream plan, built and checked before launch (GGML_CUDA_STREAM_PLAN; Basalt port design a, 2026-12-13)
 stream-plan	tests/CMakeLists.txt	(file)	test-stream-plan	1	required	the CPU test of the plan's region search and safety check
+draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum_adapt\[seq_id\]\.keep\(	1	required	the stop rule in the MTP draft loop: Basalt's cumulative draft rule with --spec-draft-cum (basalt/core/draft_cum.hpp; Basalt port design e, 2026-12-13)
+draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum_adapt\[seq_id\]\.observe\(	1	required	each verified window moves the request's threshold
+draft-cum	common/common.h	common_params_speculative_draft	\bdraft_cum\b	1	required	the switch, off by default
+draft-cum	common/arg.cpp	(file)	--spec-draft-cum	1	required	the flag
+draft-cum	tests/CMakeLists.txt	(file)	test-draft-cum	1	required	the rule's CPU test

@@ -4427,6 +4427,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
+        {"--spec-draft-cum"},
+        {"--no-spec-draft-cum"},
+        string_format("MTP drafts: Basalt's cumulative rule picks how many drafts a window keeps (the product of the drafts' "
+                      "acceptance rates by probability bin against a per-request threshold) instead of --spec-draft-p-min "
+                      "(default: %s)", params.speculative.draft.draft_cum ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.draft_cum = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CUM"));
+    add_opt(common_arg(
         {"--spec-draft-auto"},
         {"--no-spec-draft-auto"},
         string_format("pick the draft length of every verify window from measured acceptance and times, at most "

@@ -678,3 +678,7 @@ llama_build_and_test(test-basalt-dense.cpp LABEL behavior LINK ggml)
 # the multi-stream plan's region search and allocator-safety check (ggml-cuda/stream-plan.hpp is CUDA-free), on the CPU
 llama_build_and_test(test-stream-plan.cpp LABEL "main behavior" LINK ggml)
 target_include_directories(test-stream-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+
+# Basalt's draft-length rules (basalt/core/draft_cum.hpp, header-only) against values computed by hand from its source
+llama_build_and_test(test-draft-cum.cpp LABEL "main behavior" LINK ggml)
+target_include_directories(test-draft-cum PRIVATE ${PROJECT_SOURCE_DIR}/src/basalt/include)

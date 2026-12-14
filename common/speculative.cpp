@@ -24,6 +24,7 @@
 #endif
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
+#include "../src/basalt/include/basalt/core/draft_cum.hpp" // Basalt's cumulative draft rule (--spec-draft-cum)
 
 #include <algorithm>
 #include <cerrno>
@@ -3318,6 +3319,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // call to pair with, so it's stashed here until that next call fires.
     std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
 
+    // --spec-draft-cum: Basalt's per-request threshold and the probabilities of the window's drafts, per sequence
+    std::vector<basalt::core::DraftCumAdapt> cum_adapt;
+    std::vector<std::vector<float>>          cum_probs;
+
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
 
@@ -3628,6 +3633,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        if (params.draft_cum && seq_id >= 0 && (size_t) seq_id < cum_adapt.size()) {
+            // a new request starts from the base threshold
+            cum_adapt[seq_id] = basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp);
+            cum_probs[seq_id].clear();
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -4013,6 +4023,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
         std::vector<char> catchup_in_batch(n_seq, 0);
+        if (params.draft_cum) {
+            if (cum_adapt.size() != (size_t) n_seq) {
+                cum_adapt.assign(n_seq, basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp));
+                cum_probs.assign(n_seq, {});
+            }
+            for (auto & v : cum_probs) {
+                v.clear();
+            }
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -4144,8 +4163,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens; with --spec-draft-cum, Basalt's cumulative rule
+                // decides instead: draft j stays while the product of the bins' acceptance rates of drafts 0..j
+                // stays at or above the request's threshold
+                bool stop_draft = cur_p->data[0].p < params.p_min;
+                if (params.draft_cum) {
+                    auto & probs = cum_probs[seq_id];
+                    probs.push_back(cur_p->data[0].p);
+                    stop_draft = !cum_adapt[seq_id].keep(probs.data(), (int) probs.size() - 1);
+                    if (stop_draft) {
+                        probs.pop_back();
+                    }
+                }
+                if (stop_draft) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -4221,6 +4251,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (params.draft_cum && (size_t) seq_id < cum_adapt.size() && !cum_probs[seq_id].empty()) {
+            // the window's verdict moves the request's threshold (DraftCumAdapt::observe)
+            auto & probs = cum_probs[seq_id];
+            cum_adapt[seq_id].observe(probs.data(), (int) probs.size(), std::min<int>(n_accepted, (int) probs.size()));
+            probs.clear();
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
