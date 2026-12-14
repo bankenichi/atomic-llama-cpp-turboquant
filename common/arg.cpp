@@ -3072,6 +3072,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_FIT_PARAMS}).set_env("LLAMA_ARG_FIT_ESTIMATE"));
     add_opt(common_arg(
+        {"--n-outputs-max"}, "N",
+        "the most outputs (logit rows) a batch reserves for (default: 0, n_batch); a server reserves n_parallel x "
+        "(draft tokens + 1), so give that to estimate a server's compute buffers",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--n-outputs-max must be 0 or more");
+            }
+            params.n_outputs_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_FIT_PARAMS}));
+    add_opt(common_arg(
         { "-fitt", "--fit-target" }, "MiB0,MiB1,MiB2,...",
         string_format("target margin per device for --fit, comma-separated list of values, "
             "single value is broadcast across all devices, default: %zu", params.fit_params_target[0]/(1024*1024)),
