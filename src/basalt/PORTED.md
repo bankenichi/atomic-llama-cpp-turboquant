@@ -551,6 +551,15 @@ Round K3, prefill row 4a, the streamed experts read in place: Basalt's prompt co
 
 Round K3, prefill row 4b, the layer-major prompt order: Basalt's prompt runs every piece of a chunk through one layer before the next (`stream_all`, `src/models/qwen4exp/prefill/prefill.cpp`), so each layer's experts cross the link once a chunk, and its residual rows for the chunk sit in device memory between layers. The fork's ubatches ran each piece through all layers, so a layer's experts were streamed once a piece. With `LLAMA_PROMPT_LAYER_MAJOR=g` and `--moe-stream`, a batch of P pieces runs the layers in groups of g: group 0 applies each piece's memory slot and saves its placement (`replay_save` on the KV, recurrent, hybrid and indexed-hybrid memory contexts); later groups return to it (`replay_seek`) and read the residual rows of the previous group from a boundary tensor of [width, n_ubatch, P] F32 lent from the streamed cache group's slots below the ring (`lm_begin`, `src/llama-moe-cache.cpp`); the last group runs in `decode`'s own loop with the outputs. The ring holds 2g entries and the groups alternate halves, so a group's experts are uploaded once and every piece after the group's first reuses its tickets. The models' builders take a layer range (`il_begin`, `il_end`; `qwen4exp`, `qwen35moe`) and expand their unused inputs (`lm_expand_inputs`). Off for PLE models, taps, embeddings, the MTP chain, non-causal attention, several sequences in a piece, a first piece below the stream threshold and a KV with a host tail; if the memory cannot save its placement the batch runs piece by piece. Glue, opt-in (`LLAMA_PROMPT_LAYER_MAJOR` unset keeps the piece order); prefill row 4b, run owed.
 
+Round B, the card budget and the elastic KV: Basalt's virtual memory layer, which reserves an address range and maps
+and unmaps physical memory under it through the runtime's driver entry points. ggml-cuda compiles it unless
+`GGML_CUDA_NO_VMM` is set.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/core/vmm.hpp` | `include/basalt/core/vmm.hpp` | none |
+| `src/core/vmm.cpp` | `src/core/vmm.cpp` | none |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
