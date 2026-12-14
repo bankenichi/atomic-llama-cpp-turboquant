@@ -983,6 +983,8 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    // fork: process_ubatch waits for the batched upload of the last graph's inputs before it writes them again
+    ggml_backend_sched_set_deferred_host_uploads(sched.get(), true);
 
     sched_params_cur = params;
 }
@@ -2567,6 +2569,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
+
+        // fork: the last graph's batched upload may still read them (ggml_backend_sched_set_deferred_host_uploads)
+        ggml_backend_sched_wait_host_uploads(sched.get());
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         if (host_on && !host_one) {

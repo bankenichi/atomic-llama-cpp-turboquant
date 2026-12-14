@@ -484,6 +484,23 @@ spec-prefetch	src/models/qwen4exp.cpp	(file)	llama_model_qwen4exp::prefetch_next
 spec-prefetch	src/models/qwen4exp.cpp	llm_graph_input_qwen4exp_ple::set_input	take_unread\(idx\)	1	required	the verify skips rows already under way
 spec-prefetch	common/speculative.cpp	(file)	LLAMA_SPEC_PREFETCH	1	required	on by default since its run on the card
 spec-prefetch	common/speculative.cpp	(file)	prefetch_verify_rows\(dparams	3	required	the anchor at the first step, each draft at the next, the last at the end, and the chain
+host-upload	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	host-upload\.cuh	1	required	include of the batched host-input upload (Basalt port D3, 2026-12-14)
+host-upload	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	"ggml_backend_host_upload_batch"	1	required	the entry point the scheduler finds by name
+host-upload	ggml/src/ggml-backend.cpp	(file)	\bggml_backend_host_upload_batch_t\b	3	required	the entry point's type, the scheduler's table and its lookup
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_new	"ggml_backend_host_upload_batch"	1	required	each backend's entry point and host buffer type
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_copy_input	\bggml_backend_sched_queue_host_upload\b	1	required	a small host input of the fast path joins the split's batch
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_compute_splits	\bggml_backend_sched_queue_host_upload\b	1	required	a small user input joins the split's batch
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_compute_splits	\bggml_backend_sched_flush_host_uploads\b	1	required	the split's batch in one launch
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_compute_splits	\bhost_upload_pending\b	2	required	a batch not waited for: the event, and the wait before another backend's split
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_reset	\bggml_backend_sched_wait_host_uploads_impl\b	1	required	the wait before the buffers can be reallocated
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_alloc_graph	\bggml_backend_sched_wait_host_uploads_impl\b	1	required	the wait before a new allocation
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_synchronize	\bhost_upload_pending = -1\b	1	required	a synchronization ends the batch not waited for
+host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_free	\bhost_upload_event\b	1	required	the events are freed
+host-upload	ggml/src/ggml-backend.cpp	(file)	GGML_SCHED_HOST_UPLOAD_BATCH	1	required	the switch: 0 off, 1 waited for, 2 (default) not waited for
+host-upload	ggml/include/ggml-backend.h	(file)	\bggml_backend_sched_set_deferred_host_uploads\b	1	required	the client's promise to wait before it writes the inputs again
+host-upload	ggml/include/ggml-backend.h	(file)	\bggml_backend_sched_wait_host_uploads\b	1	required	the wait
+host-upload	src/llama-context.cpp	llama_context::sched_new	\bggml_backend_sched_set_deferred_host_uploads\b	1	required	llama's scheduler defers the wait
+host-upload	src/llama-context.cpp	llama_context::process_ubatch	\bggml_backend_sched_wait_host_uploads\b	1	required	and waits before set_inputs
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\]\.offer\(	1	required	the stop rule in the MTP draft loop and the chain's cut: Basalt's cumulative draft rule with --spec-draft-cum (basalt/core/draft_cum.hpp through common_mtp_cum_seq; Basalt port design e, 2026-12-13)
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\]\.accept\(n_accepted, is_other\)	1	required	each verified window moves the request's threshold, unless it was another drafter's (review of round K, S3)
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum_discard\((0|seq_id)\);	2	required	a window dropped before verification (fewer than n_min drafts, loop and chain) is not observed (review of round K, S3)

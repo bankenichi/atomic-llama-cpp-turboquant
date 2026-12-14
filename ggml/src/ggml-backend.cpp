@@ -1217,6 +1217,14 @@ struct ggml_backend_sched_split {
 #define GGML_SCHED_MAX_PREFETCH_SLOTS 8
 #endif
 
+// fork: a backend's "ggml_backend_host_upload_batch" (found by name in its registry): n copies of nbytes[i] from host
+// memory of its device's host buffer type (src) into its own memory (dst), queued on the backend; false if nothing was
+// queued. The scheduler sends it the inputs of a split up to GGML_SCHED_HOST_UPLOAD_MAX bytes each: a larger input goes
+// faster by DMA, with set_tensor_async.
+typedef bool (*ggml_backend_host_upload_batch_t)(ggml_backend_t backend, int n, void * const * dst, const void * const * src,
+                                                 const size_t * nbytes);
+#define GGML_SCHED_HOST_UPLOAD_MAX (64*1024)
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -1305,6 +1313,21 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // fork (Basalt port, round K3 D3): the small inputs of a split that are in the host buffer type of the split
+    // backend's device are queued here and copied by one launch of the backend's ggml_backend_host_upload_batch
+    // (ggml-cuda: host-upload.cuh), not with one set_tensor_async call each. GGML_SCHED_HOST_UPLOAD_BATCH=0 turns it off.
+    ggml_backend_host_upload_batch_t host_upload_batch[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_buffer_type_t       host_upload_buft [GGML_SCHED_MAX_BACKENDS];
+    struct ggml_tensor * host_upload_src[GGML_SCHED_MAX_SPLIT_INPUTS];
+    struct ggml_tensor * host_upload_dst[GGML_SCHED_MAX_SPLIT_INPUTS];
+    int n_host_upload;
+    // with GGML_SCHED_HOST_UPLOAD_BATCH=2 (the default) and a client that waits before it writes the inputs again
+    // (ggml_backend_sched_set_deferred_host_uploads), a split whose host reads are all in the batch is not waited for:
+    // an event after the launch is, before the host memory is written again (ggml_backend_sched_wait_host_uploads)
+    bool                 host_upload_deferred;
+    int                  host_upload_pending;   // the backend whose event marks the last batch not waited for, -1 none
+    ggml_backend_event_t host_upload_event[GGML_SCHED_MAX_BACKENDS];
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2371,6 +2394,72 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// fork: queues the copy of a small input in the host buffer type of the split backend's device for the split's one
+// ggml_backend_host_upload_batch launch (ggml_backend_sched_flush_host_uploads); false if the input does not qualify
+static bool ggml_backend_sched_queue_host_upload(ggml_backend_sched_t sched, int split_backend_id, struct ggml_tensor * input,
+        struct ggml_tensor * input_cpy) {
+    if (sched->host_upload_batch[split_backend_id] == NULL || sched->n_host_upload >= GGML_SCHED_MAX_SPLIT_INPUTS) {
+        return false;
+    }
+    const ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+    const size_t nbytes = ggml_nbytes(input);
+    if (input_buf == NULL || ggml_backend_buffer_get_type(input_buf) != sched->host_upload_buft[split_backend_id] ||
+            input_cpy->buffer == NULL || input_cpy->data == NULL ||
+            ggml_backend_buffer_get_type(input_cpy->buffer) != ggml_backend_get_default_buffer_type(sched->backends[split_backend_id]) ||
+            nbytes == 0 || nbytes > GGML_SCHED_HOST_UPLOAD_MAX || !ggml_is_contiguous(input) || !ggml_are_same_layout(input, input_cpy)) {
+        return false;
+    }
+    sched->host_upload_src[sched->n_host_upload] = input;
+    sched->host_upload_dst[sched->n_host_upload] = input_cpy;
+    sched->n_host_upload++;
+    return true;
+}
+
+// fork: GGML_SCHED_HOST_UPLOAD_BATCH: 0 one copy call each, 1 the small host inputs of a split in one launch, 2 (the
+// default since its run on the card) that launch not waited for when the client defers the wait
+// (ggml_backend_sched_set_deferred_host_uploads)
+static int ggml_backend_sched_host_upload_level() {
+    static const int level = [] {
+        const char * e = getenv("GGML_SCHED_HOST_UPLOAD_BATCH");
+        return e != NULL ? atoi(e) : 2;
+    }();
+    return level;
+}
+
+// fork: waits for the last batch of host reads that was not waited for (see host_upload_deferred)
+static void ggml_backend_sched_wait_host_uploads_impl(ggml_backend_sched_t sched) {
+    if (sched->host_upload_pending >= 0) {
+        ggml_backend_event_synchronize(sched->host_upload_event[sched->host_upload_pending]);
+        sched->host_upload_pending = -1;
+    }
+}
+
+// fork: the queued copies of the split in one launch, or one set_tensor_async each if the backend declines; true if
+// they went in one launch
+static bool ggml_backend_sched_flush_host_uploads(ggml_backend_sched_t sched, int split_backend_id) {
+    const int n = sched->n_host_upload;
+    if (n == 0) {
+        return false;
+    }
+    sched->n_host_upload = 0;
+    ggml_backend_t backend = sched->backends[split_backend_id];
+    void *       dst[GGML_SCHED_MAX_SPLIT_INPUTS];
+    const void * src[GGML_SCHED_MAX_SPLIT_INPUTS];
+    size_t       nbytes[GGML_SCHED_MAX_SPLIT_INPUTS];
+    for (int i = 0; i < n; i++) {
+        dst[i]    = sched->host_upload_dst[i]->data;
+        src[i]    = sched->host_upload_src[i]->data;
+        nbytes[i] = ggml_nbytes(sched->host_upload_src[i]);
+    }
+    if (sched->host_upload_batch[split_backend_id](backend, n, dst, src, nbytes)) {
+        return true;
+    }
+    for (int i = 0; i < n; i++) {
+        ggml_backend_tensor_set_async(backend, sched->host_upload_dst[i], src[i], 0, nbytes[i]);
+    }
+    return false;
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
@@ -2393,7 +2482,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
-        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        if (!ggml_backend_sched_queue_host_upload(sched, split_backend_id, input, input_cpy)) {
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        }
         return true;
     }
 
@@ -2517,6 +2608,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        // fork: another backend's split may write the host memory that a batch not waited for still reads
+        if (sched->host_upload_pending >= 0 && sched->host_upload_pending != split_backend_id) {
+            ggml_backend_sched_wait_host_uploads_impl(sched);
+        }
         int split_prefetch_slot = -1;
         ggml_tensor * prefetch_input_cpy = NULL;
         ggml_backend_buffer_t prefetch_saved_buffer = NULL;
@@ -2562,7 +2657,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
             GGML_ASSERT(ggml_are_same_layout(input, input_cpy) && "cannot copy tensors with different layouts");
             sync_split_backend();
-            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            if (!ggml_backend_sched_queue_host_upload(sched, split_backend_id, input, input_cpy)) {
+                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            }
             n_uploads++;
             return true;
         };
@@ -2570,13 +2667,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
+        int  n_host_reads      = 0;   // fork: the async copies that read host memory, counted for host_upload_deferred
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
                 if (!(input->flags & GGML_TENSOR_FLAG_INPUT) || !upload_host_input(input, input_cpy)) {
-                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+                    if (ggml_backend_sched_copy_input(sched, split, input)) {
+                        host_read_pending = true;
+                        n_host_reads++;
+                    }
                 }
+            }
+        }
+        // fork: the small host inputs queued above, in one launch; waited for below like the copies they replace, or,
+        // when every host read of the split is in it and the client waits before writing inputs, by an event later
+        const int  n_batched = sched->n_host_upload;
+        const bool batched   = ggml_backend_sched_flush_host_uploads(sched, split_backend_id);
+        if (batched && sched->host_upload_deferred && n_batched == n_uploads + n_host_reads) {
+            if (sched->host_upload_event[split_backend_id] == NULL) {
+                sched->host_upload_event[split_backend_id] = ggml_backend_event_new(ggml_backend_get_device(split_backend));
+            }
+            if (sched->host_upload_event[split_backend_id] != NULL) {
+                ggml_backend_event_record(sched->host_upload_event[split_backend_id], split_backend);
+                sched->host_upload_pending = split_backend_id;
+                host_read_pending   = false;
+                n_uploads           = 0;
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
@@ -2679,6 +2795,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    sched->host_upload_pending = -1;
 
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
@@ -2730,6 +2847,20 @@ ggml_backend_sched_t ggml_backend_sched_new(
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
 
+        // fork: the backend's batched upload of small host inputs, see ggml_backend_sched_queue_host_upload
+        const bool host_upload_on = ggml_backend_sched_host_upload_level() >= 1;
+        sched->host_upload_batch[b] = NULL;
+        sched->host_upload_buft[b]  = NULL;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends[b]);
+        ggml_backend_reg_t reg = dev != NULL ? ggml_backend_dev_backend_reg(dev) : NULL;
+        if (host_upload_on && reg != NULL && sched->fast_async_host_input[b]) {
+            sched->host_upload_batch[b] = (ggml_backend_host_upload_batch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_upload_batch");
+            sched->host_upload_buft[b]  = ggml_backend_dev_host_buffer_type(dev);
+            if (sched->host_upload_buft[b] == NULL) {
+                sched->host_upload_batch[b] = NULL;
+            }
+        }
+
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
@@ -2758,7 +2889,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    ggml_backend_sched_wait_host_uploads_impl(sched);
     for (int b = 0; b < sched->n_backends; b++) {
+        ggml_backend_event_free(sched->host_upload_event[b]);
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
         }
@@ -2797,6 +2930,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    // fork: the buffers can be reallocated, and the host memory of a batch not waited for with them
+    ggml_backend_sched_wait_host_uploads_impl(sched);
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
@@ -2844,6 +2979,8 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
 
+    ggml_backend_sched_wait_host_uploads_impl(sched);   // fork: see host_upload_deferred
+
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
@@ -2884,12 +3021,25 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
+    sched->host_upload_pending = -1;   // fork: every backend is done, the batches not waited for too
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
     }
+}
+
+// fork: see host_upload_deferred
+void ggml_backend_sched_set_deferred_host_uploads(ggml_backend_sched_t sched, bool enable) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_wait_host_uploads_impl(sched);
+    sched->host_upload_deferred = enable && ggml_backend_sched_host_upload_level() >= 2;
+}
+
+void ggml_backend_sched_wait_host_uploads(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_wait_host_uploads_impl(sched);
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

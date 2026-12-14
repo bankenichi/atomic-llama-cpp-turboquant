@@ -74,6 +74,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/moe-host.cuh"
+#include "ggml-cuda/host-upload.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -5545,6 +5546,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
+    }
+    // fork: the scheduler's small host inputs of a split in one launch (host-upload.cuh)
+    if (strcmp(name, "ggml_backend_host_upload_batch") == 0) {
+        return (void *)ggml_backend_cuda_host_upload_batch;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;

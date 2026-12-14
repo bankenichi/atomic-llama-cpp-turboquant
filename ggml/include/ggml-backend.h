@@ -383,6 +383,12 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
+    // fork: the client promises to call ggml_backend_sched_wait_host_uploads (or synchronize, reset or allocate a graph)
+    // before it writes the inputs of a computed graph again; the scheduler then does not wait for the batched upload of
+    // a split's small host inputs before it returns (unless GGML_SCHED_HOST_UPLOAD_BATCH is 0 or 1)
+    GGML_API void                 ggml_backend_sched_set_deferred_host_uploads(ggml_backend_sched_t sched, bool enable);
+    GGML_API void                 ggml_backend_sched_wait_host_uploads(ggml_backend_sched_t sched);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
