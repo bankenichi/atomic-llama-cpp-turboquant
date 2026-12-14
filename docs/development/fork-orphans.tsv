@@ -32,3 +32,4 @@ draft-cum	src/basalt/include/basalt/core/draft_cum.hpp	draft_cum\.hpp	required	i
 basalt-experts	ggml/src/ggml-cuda/basalt-mmq-prompt.h	basalt-mmq-prompt\.h	required	included by basalt-experts.cu and tests/test-basalt-mmq-prompt.cpp
 moe-stream	src/llama-moe-cache-lru.h	llama-moe-cache-lru\.h	required	included by src/llama-moe-cache.cpp and tests/test-moe-cache-loan.cpp
 moe-stream	src/basalt/src/models/qwen4exp/serve/loan_moves.hpp	loan_moves\.hpp	required	included by src/llama-moe-cache-lru.h
+basalt-build	ggml/src/ggml-cuda/basalt/src/models/qwen4exp/kernels/qsa_prompt_attn.cu	qsa_prompt_attn\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-prompt-attn)

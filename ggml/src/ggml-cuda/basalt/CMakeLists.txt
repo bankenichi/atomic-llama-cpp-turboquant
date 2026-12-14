@@ -141,11 +141,17 @@ set(_basalt_targets ggml-basalt-core-glue ggml-basalt-kernels ggml-basalt-kernel
     ggml-basalt-prefill-fp8 ggml-basalt-fp8-tma ggml-basalt-window-gemm ggml-basalt-prefill-fp4
     ggml-basalt-prefill-mxfp8 ggml-basalt-prefill-i8 ggml-basalt-prefill-q8)
 
+# Round K, design b, compiled only until its glue and its run on the card: Basalt's QSA prompt attention, whose KV_MODE 4
+# reads q4_0 K and V blocks as exact int8 codes with each block's scale applied in FP32 (Basalt builds it for the
+# arch-specific target, model_qwen4exp_prompt_attn). Not linked into ggml-cuda; the link check below takes it.
+ggml_basalt_target(ggml-basalt-prompt-attn "${_basalt_arch_a}" src/models/qwen4exp/kernels/qsa_prompt_attn.cu)
+set(_basalt_check_targets ${_basalt_targets} ggml-basalt-prompt-attn)
+
 # Link check (not built by default): every object of every target linked whole into one program, so a symbol none of
 # them defines (a part of Basalt's core not brought) fails the link by name. Build: --target ggml-basalt-link-check.
 add_executable(ggml-basalt-link-check EXCLUDE_FROM_ALL glue/link_check.cpp)
-target_link_libraries(ggml-basalt-link-check PRIVATE ${_basalt_targets} CUDA::cudart)
-foreach(_t IN LISTS _basalt_targets)
+target_link_libraries(ggml-basalt-link-check PRIVATE ${_basalt_check_targets} CUDA::cudart)
+foreach(_t IN LISTS _basalt_check_targets)
     if (MSVC)
         target_link_options(ggml-basalt-link-check PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:${_t}>")
     else()

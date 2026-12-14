@@ -581,7 +581,7 @@ hooks for the port. A new hook and its row go in the same commit.
 - Engagement: `GGML_CUDA_BASALT_LOG=1` prints a line when the chain runs; `GGML_CUDA_BASALT_OFF=gdnprompt` keeps ggml-cuda's ops.
 
 ### basalt-build — the Basalt targets in the build
-- Hook table rows: 9 required.
+- Hook table rows: 10 required, 1 orphan row (design b: `ggml-basalt-prompt-attn` in `ggml/src/ggml-cuda/basalt/CMakeLists.txt`, Basalt's QSA prompt attention compiled and taken by the link check but not linked into ggml-cuda; the orphan row is its `qsa_prompt_attn.cu`).
 - Hook sites: `ggml/src/ggml-cuda/CMakeLists.txt` (`dense_sk.cu` compiled with ggml-cuda; `add_subdirectory(basalt)`; `GGML_CUDA_BASALT_TARGETS` linked and `GGML_CUDA_BASALT` defined where the toolkit and the architectures allow them) · `src/CMakeLists.txt` (`llama-basalt.cpp`, `add_subdirectory(basalt)`, `llama-basalt-port`, `LLAMA_BASALT_CPU_POOL` for the hosted MoE's CPU expert pool) · `tests/CMakeLists.txt` (`test-basalt-view`).
 - CI builds the fork with the Basalt targets off; the local CUDA 13 build compiles them (see `docs/development/basalt-port.md`).
 

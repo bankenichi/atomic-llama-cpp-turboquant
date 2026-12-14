@@ -475,3 +475,4 @@ basalt-experts	tests/test-backend-ops.cpp	make_test_cases_eval	\bgguf_layout\b	1
 moe-stream	tests/CMakeLists.txt	(file)	test-moe-cache-loan	1	required	the CPU test of the ring's loan rules: the trades before a lend, the refill after it, the loan's size (Basalt port design d, 2026-12-13)
 moe-stream	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_LOAN_REFILL	1	required	the opt-in trade-and-refill around the ring's lend (design d)
 moe-stream	src/basalt/CMakeLists.txt	(file)	serve/loan_moves\.cpp	1	required	Basalt's loan rules compiled into llama-basalt-port
+basalt-build	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml-basalt-prompt-attn	1	required	design b: Basalt's QSA prompt attention compiled, not linked (the link check takes it)

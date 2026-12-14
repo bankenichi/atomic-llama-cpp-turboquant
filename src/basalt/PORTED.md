@@ -360,6 +360,24 @@ along because `loan_moves.hpp` includes it.
 | `src/models/qwen4exp/serve/loan_moves.hpp` | `src/models/qwen4exp/serve/loan_moves.hpp` | none |
 | `src/models/qwen4exp/serve/loan_moves.cpp` | `src/models/qwen4exp/serve/loan_moves.cpp` | none |
 
+Round K, design b, Basalt's QSA prompt attention (its KV_MODE 4 reads q4_0 K and V blocks), with the headers it
+includes that K0 did not bring. Compiled only, as target `ggml-basalt-prompt-attn` (Basalt's
+`model_qwen4exp_prompt_attn`), not linked into ggml-cuda until its glue and its run on the card; the link check takes it.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `src/models/qwen4exp/kernels/qsa_prompt_attn.cu` | `src/models/qwen4exp/kernels/qsa_prompt_attn.cu` | none |
+| `src/models/qwen4exp/kernels/qsa_prompt_attn_body.inc` | `src/models/qwen4exp/kernels/qsa_prompt_attn_body.inc` | none |
+| `src/models/qwen4exp/kernels/fwht256.cuh` | `src/models/qwen4exp/kernels/fwht256.cuh` | none |
+| `include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp` | `include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp` | `include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/qsa.hpp` | `include/basalt/models/qwen4exp/kernels/qsa.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/kv_q8.hpp` | `include/basalt/models/qwen4exp/kernels/kv_q8.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/kv_q4.hpp` | `include/basalt/models/qwen4exp/kernels/kv_q4.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/kv_k8v5.hpp` | `include/basalt/models/qwen4exp/kernels/kv_k8v5.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/kv_stream.hpp` | `include/basalt/models/qwen4exp/kernels/kv_stream.hpp` | none |
+| `include/basalt/models/qwen4exp/shape.hpp` | `include/basalt/models/qwen4exp/shape.hpp` | none |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call

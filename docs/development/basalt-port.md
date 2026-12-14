@@ -957,6 +957,20 @@ Owed comparisons:
   applied per group afterwards (as Basalt's int8 prompt path does), never staged as FP16 tiles. Whether that needs a
   new cache type (a scale per 64, Basalt's int8 rule at 4 bits) or only a new reader over q4_0 blocks is decided from
   the kernels and written here with the reason. The exact tail stays a separate small pass.
+- **The fork's turbo4 cache against Basalt's mode-4 reader** (design b; answered from the sources, its numbers owed by
+  the table above). turbo4 (`GGML_TYPE_TURBO4_0` with `TURBO4_USE_4BIT`) keeps 128 values in a 68-byte block (an FP16
+  norm, an unused FP16, 64 bytes of 4-bit codes), rotated by a randomized 128-point Hadamard (signs, WHT, signs;
+  `turbo-wht.cu`), and a code is an index into a 16-entry Lloyd-Max codebook times the norm
+  (`TURBO_CENTROIDS_4BIT`, from ±0.011 to ±0.242). The mode-4 reader takes q4_0 blocks (32 values, an FP16 scale,
+  codes on a uniform grid: (code - 8) times the scale) of rows rotated by the plain 256-point Hadamard. Three
+  differences are glue: the block addressing (68 bytes per 128 values against 18 per 32), the scale (one per 128 is
+  four of the reader's 32-value groups with the same scale) and the rotation (the reader leaves it to its caller,
+  which would apply the fork's turbo rotation to q and to the output instead of `fwht256`). The fourth is in the
+  kernel: the reader turns each code into an exact FP16 integer in registers (`i8x2_to_h2`), and turbo4's codes need a
+  16-entry lookup there instead (the centroids rounded to FP16), still without FP16 tiles in shared memory. So the
+  reader can take turbo4 with that one change to the ported kernel; q4_0 comes first because its blocks are
+  bit-identical to what the reader takes (no kernel change), and the table's turbo4 row (KLD against q4_0 at about the
+  same size) decides whether the variant is worth it.
 - **Page-locked host mapping**: how many MiB `GGML_CUDA_REGISTER_HOST=1` locks on the pack (the loader's warning, the
   harness's per-row figure; the Task Manager note is in the page-locking section above).
 
@@ -1074,6 +1088,28 @@ stay batch-invariant.
 
 **Measurements.** The owed table; then the reader on and off: prompt attention ms per ubatch, prefill 16k / 64k,
 decode, KLD.
+
+**Status (2026-12-13, without the card).**
+
+- *Ported, compiled only.* `qsa_prompt_attn.cu`, its body and the headers they include (PORTED.md, design b), as the
+  target `ggml-basalt-prompt-attn` for the arch-specific architectures, like Basalt's `model_qwen4exp_prompt_attn`. Not
+  linked into ggml-cuda; the link check (`ggml-basalt-link-check`) links it whole with no missing symbol. nvcc warns
+  #221-D on the body's float constants, as it does for `common.cuh`.
+- *What the reader does, from the source.* Mode 4 unpacks each q4_0 block's codes to int8 (code - 8) in shared memory
+  and keeps the block's FP16 scale beside them. At the product each pair of codes becomes an exact FP16 value in
+  registers (`i8x2_to_h2`) and goes to the FP16 tensor cores (m16n8k16, FP32 sums). q is split into a high and a low
+  FP16 part (`qh`, `ql`, two products per step) so that it keeps about FP32 precision, and the scale is applied per
+  32-value group in FP32. So there are no FP16 tiles in shared memory, but the products run on the FP16 tensor cores,
+  not the int8 ones. The owner's int8 tensor-core read (the owed comparisons above) would be a different kernel; the
+  table decides whether it is needed.
+- *Glue still to write (its check needs the card).* The launch from `FLASH_ATTN_EXT` for q4_0 K and V at prompt
+  widths: `QsaAttnPools` over the fork's KV cells (the `k_q4`/`v_q4` rows and the page table of cells), the selection
+  (`ids`, `steps`: every cell in causal order while the fork's sparse path is off), q rotated and the output rotated
+  back by the caller (none for the fork's plain q4_0), head size 256 and the query-per-KV-head ratio of the compiled
+  shapes (`kFlash`, `kMoe`; the 35B-A3B runs `kMoe`'s copy), and the exact tail as its own pass merged by the running
+  max and sum.
+- *turbo4.* See the owed comparisons above: the reader can take it with one change in the kernel (a 16-entry
+  lookup in place of the integer conversion) and glue for its blocks, scale and rotation; q4_0 first.
 
 #### c. NVFP4 routed experts at prompt width with 8-bit activations
 
@@ -1338,6 +1374,7 @@ excluded):
 | The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
 | `test-backend-ops -b CUDA0 -o MOE_BLOB` without and with `GGML_CUDA_BASALT_ON=mmqprompt` (the 8-bit prompt cases, the GGUF layout among them), then on the pack with `GGML_CUDA_BASALT_LOG=1`: expert ms per ubatch (default MMQ, `mmqprompt`, `a4prompt`), 16k and 64k prefill, KLD at 4,096 tokens (must stay at the floor), one column each | design c (P1) | 20 |
 | `LLAMA_MOE_CACHE_LOAN_REFILL=1` against unset on the best prefill row (`--moe-stream`, `--moe-host-op`): a 16k prompt then 64 decode tokens, twice; the exit log's loan line, decode tok/s of the first 16 tokens after the prompt and of the next 48, the hosted MoE's hit rate after the prompt, the prompt's wall (the trades' cost), outputs identical at temperature 0 | design d, the cache side (P8) | 10 |
+| The owed KV table on the pack at 16k, one row per cache: F16, q8_0, q4_0 without and with `--kv-tail 1024 --kv-head 128`, turbo4, `-ctk q8_0 -ctv q5_1`: KLD against F16, KV MiB, prefill and decode tok/s; Basalt's `--kv int8` and `--kv q4_0` on its own engine for the same columns | design b, step 1 (P5; decides the q4_0 reader and the turbo4 variant) | 25 |
 
 ### Round K: where the work without the card stands (hand-off, 2026-12-13)
 
@@ -1346,14 +1383,14 @@ Done without the card, each opt-in with its row in the table above: the staged b
 rule (design e, `--spec-draft-cum`), the 8-bit NVFP4 prompt experts on Basalt's MMQ (design c, `mmqprompt`), and
 the loan rules on the MoE cache's residency table (design d's cache side, `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the
 ring's lend; the P8 row now gives the copies' whole bus time, 1,292 ms per 16k prompt, and d is on the critical path).
-Design d's steps 2 and 3 (the chunk's buffers in the lent slots) need the card.
+Design d's steps 2 and 3 (the chunk's buffers in the lent slots) need the card. Basalt's prompt attention compiled (design b,
+its mode-4 reader of q4_0 blocks; not linked), with the answer for the fork's turbo4 cache in the owed comparisons and
+the owed KV table's run in the table above; its glue waits for that run.
 Design e's chain cost (D3) is written ("What a draft costs" in design e) with its
 run in the table above; its code (the chain graph kept across drafts, then the device-side stop) waits for that run.
 Next, in this order:
 
-1. **Design b.** The mode-4 reader port (compile only), and a row in the owed table for the fork's turbo4 cache (already
-   rotated 4-bit): whether the mode-4 reader can take it, or what differs.
-2. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
+1. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
    scheduler allocation and reserve, llama-side batch preparation, the streamer thread), with the run that measures it
    in the table above and a change for the largest part once known; step 2 becomes P14 and the 53 ms of stream
    synchronizations; the side-branch launch is written only if the stream-plan log on the card shows regions whose size
