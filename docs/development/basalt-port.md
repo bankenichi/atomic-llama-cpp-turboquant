@@ -1478,3 +1478,8 @@ synchronizations) and the change for P9's largest part, and design e's chain gra
     for each planned product with the rows it runs. CPU test `test_plan_fits`: n_ff = 192 with adjacent gate and up
     rows, on a card with only MMQ's fallback tiles (rows not a multiple of 128): the first version's check said yes for
     the 384-row product that runs; the fixed one refuses it.
+  - S3 (draft-cum observed another drafter's verdict, and windows dropped before verification): fixed. The window
+    moved into `common_mtp_cum_seq` (`common/speculative-mtp-rule.h`: begin, offer, discard, accept): `accept` with
+    `is_other` closes the window without observing it, and the loop and the chain discard a window whose drafts fell
+    below `n_min`. CPU test `test_window` in `test-draft-cum` (a real `DraftCumAdapt`: the other drafter's verdict and
+    a dropped window leave the threshold where it was; the window's own verdict moves it as before).

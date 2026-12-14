@@ -3321,8 +3321,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
 
     // --spec-draft-cum: Basalt's per-request threshold and the probabilities of the window's drafts, per sequence
-    std::vector<basalt::core::DraftCumAdapt> cum_adapt;
-    std::vector<std::vector<float>>          cum_probs;
+    using cum_seq = common_mtp_cum_seq<basalt::core::DraftCumAdapt>;
+    std::vector<cum_seq> cum;
+    static cum_seq cum_fresh() { return cum_seq(basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp)); }
 
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
@@ -3380,16 +3381,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // the loop's stop rule for a draft of probability p, also the chain's cut: p_min, or with --spec-draft-cum Basalt's
     // cumulative rule over the window's probabilities so far (draft j stays while the product over i <= j holds)
     bool draft_stops(llama_seq_id seq_id, float p) {
-        bool stop_draft = p < params.p_min;
         if (params.draft_cum) {
-            auto & probs = cum_probs[seq_id];
-            probs.push_back(p);
-            stop_draft = !cum_adapt[seq_id].keep(probs.data(), (int) probs.size() - 1);
-            if (stop_draft) {
-                probs.pop_back();
-            }
+            return !cum[seq_id].offer(p);
         }
-        return stop_draft;
+        return p < params.p_min;
     }
 
     // a new draft window for --spec-draft-cum (the loop and the chain)
@@ -3397,12 +3392,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (!params.draft_cum) {
             return;
         }
-        if (cum_adapt.size() != (size_t) n_seq) {
-            cum_adapt.assign(n_seq, basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp));
-            cum_probs.assign(n_seq, {});
+        if (cum.size() != (size_t) n_seq) {
+            cum.assign(n_seq, cum_fresh());
         }
-        for (auto & v : cum_probs) {
-            v.clear();
+        for (auto & c : cum) {
+            c.begin();
+        }
+    }
+
+    // a window's drafts dropped before verification (fewer than n_min): not offered, so not observed (review K, S3)
+    void cum_discard(llama_seq_id seq_id) {
+        if (params.draft_cum && seq_id >= 0 && (size_t) seq_id < cum.size()) {
+            cum[seq_id].discard();
         }
     }
 
@@ -3692,10 +3693,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
-        if (params.draft_cum && seq_id >= 0 && (size_t) seq_id < cum_adapt.size()) {
+        if (params.draft_cum && seq_id >= 0 && (size_t) seq_id < cum.size()) {
             // a new request starts from the base threshold
-            cum_adapt[seq_id] = basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp);
-            cum_probs[seq_id].clear();
+            cum[seq_id] = cum_fresh();
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -4071,6 +4071,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto & dp = dparams[0];
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                cum_discard(0);
             }
             return;
         }
@@ -4286,20 +4287,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                cum_discard(seq_id);
             }
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
 
-        if (params.draft_cum && (size_t) seq_id < cum_adapt.size() && !cum_probs[seq_id].empty()) {
-            // the window's verdict moves the request's threshold (DraftCumAdapt::observe)
-            auto & probs = cum_probs[seq_id];
-            cum_adapt[seq_id].observe(probs.data(), (int) probs.size(), std::min<int>(n_accepted, (int) probs.size()));
-            probs.clear();
+        if (params.draft_cum && (size_t) seq_id < cum.size()) {
+            // the window's verdict moves the request's threshold (DraftCumAdapt::observe), unless the verified window
+            // was another drafter's (review of round K, S3)
+            cum[seq_id].accept(n_accepted, is_other);
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];

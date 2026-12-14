@@ -5,6 +5,7 @@
 // Written by an AI agent (Claude Opus 5.5).
 
 #include "basalt/core/draft_cum.hpp"
+#include "../common/speculative-mtp-rule.h"
 
 #include <cmath>
 #include <cstdio>
@@ -166,6 +167,46 @@ static void test_rule_adapt() {
     CHECK(m.warm[3] == 0);
 }
 
+// The MTP draft loop's per-sequence window (common_mtp_cum_seq, common/speculative-mtp-rule.h), review of round K, S3:
+// a verdict moves the threshold only when it is about this window's drafts. Before the fix the loop observed a verdict
+// given for another drafter's window (is_other) and a window dropped before verification (fewer than n_min drafts).
+static void test_window() {
+    using seq = common_mtp_cum_seq<DraftCumAdapt>;
+    const float p[4] = { 0.995f, 0.97f, 0.85f, 0.85f };
+
+    // offer: drafts 0 to 2 join the window, draft 3 stops it (test_keep's products against 0.35)
+    seq s{ DraftCumAdapt(DraftCumTable::Mtp) };
+    s.begin();
+    CHECK( s.offer(p[0]) && s.offer(p[1]) && s.offer(p[2]));
+    CHECK(!s.offer(p[3]));
+    CHECK(s.probs.size() == 3);
+
+    // a verdict on another drafter's window: nothing observed, the window is closed
+    s.accept(3, /*is_other =*/ true);
+    CHECK(s.adapt.exp == 0.0 && s.adapt.obs == 0.0);
+    CHECK(s.probs.empty());
+
+    // a window dropped before verification, then a verdict (the server's count for the step): nothing observed
+    s.begin();
+    CHECK(s.offer(p[0]) && s.offer(p[1]));
+    s.discard();
+    s.accept(0, false);
+    CHECK(s.adapt.exp == 0.0 && s.adapt.obs == 0.0);
+
+    // this window's verdict: observed as test_adapt's window 1 (both accepted: the threshold falls to 0.25)
+    s.begin();
+    CHECK(s.offer(p[0]) && s.offer(p[1]));
+    s.accept(2, false);
+    CHECK(near(s.adapt.exp, 1.7184, 1e-6));
+    CHECK(near(s.adapt.th(), 0.25, 1e-6));
+    CHECK(s.probs.empty());
+    // a count above the window's drafts counts the window's drafts only
+    s.begin();
+    CHECK(s.offer(p[0]));
+    s.accept(5, false);
+    CHECK(near(s.adapt.obs, 2.0*0.97 + 1.0, 1e-9));
+}
+
 int main() {
     test_bins();
     test_keep();
@@ -173,6 +214,7 @@ int main() {
     test_scale();
     test_rule();
     test_rule_adapt();
+    test_window();
     if (g_failures) {
         std::fprintf(stderr, "test-draft-cum: %d failure(s)\n", g_failures);
         return 1;
