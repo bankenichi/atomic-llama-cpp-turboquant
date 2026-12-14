@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -12390,6 +12391,194 @@ void ggml_compute_forward_dsv4_hc_post(
         case GGML_TYPE_F32:
             {
                 ggml_compute_forward_dsv4_hc_post_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
+// ggml_compute_forward_hc_mix
+//
+// The read in double, rounding where Basalt's hc_fp8_mix rounds: a port of Basalt's CPU reference for it
+// (tests/models/qwen4exp/kernels/hc_fp8_mix_ref_parity.cu, `reference`; Basalt v0.7.2, MIT), generalized from its
+// constants (hc 4, n_embd 2048, rank 256) to the tensors' shapes: the BF16 normalized rows, the E4M3 activations
+// under one scale per 1/16 of a token's values, the E4M3 rank vector under one scale a token. The row scales are
+// used as given (the CUDA form reads them in BF16, exact for a pack whose scales are BF16 values).
+
+namespace {
+
+struct hc_mix_e4m3 {
+    double v[127]; // the non-negative E4M3 values by code
+
+    hc_mix_e4m3() {
+        for (int c = 0; c < 127; ++c) {
+            const int e = c >> 3, m = c & 7;
+            v[c] = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + m / 8.0, e - 7);
+        }
+    }
+
+    // the value of x rounded to E4M3: to nearest, ties to the even code, saturating at 448
+    double round(double x) const {
+        const double a = std::fabs(x);
+        double r;
+        if (a >= 448) {
+            r = 448;
+        } else {
+            const int hi = (int) (std::upper_bound(v, v + 127, a) - v); // v[hi - 1] <= a < v[hi]
+            const int lo = hi - 1;
+            const double dl = a - v[lo], dh = v[hi] - a;
+            r = v[dl < dh ? lo : dh < dl ? hi : (lo % 2 == 0 ? lo : hi)];
+        }
+        return x < 0 ? -r : r;
+    }
+};
+
+// to nearest even with 8 significant bits (BF16), from the exact value
+static double hc_mix_bf16_round(double x) {
+    if (x == 0) {
+        return 0;
+    }
+    int e;
+    const double m = std::frexp(x, &e);
+    return std::ldexp(std::nearbyint(std::ldexp(m, 8)), e - 8);
+}
+
+static double hc_mix_sigmoid(double x) {
+    return 1.0 / (1.0 + std::exp(-x));
+}
+
+} // namespace
+
+static void ggml_compute_forward_hc_mix_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * r      = dst->src[0];
+    const ggml_tensor * bo     = dst->src[1];
+    const ggml_tensor * inj    = dst->src[2];
+    const ggml_tensor * w_norm = dst->src[3];
+    const ggml_tensor * w_down = dst->src[4];
+    const ggml_tensor * s_down = dst->src[5];
+    const ggml_tensor * w_up   = dst->src[6];
+    const ggml_tensor * s_up   = dst->src[7];
+    const ggml_tensor * w_inj  = dst->src[8];
+
+    const int64_t H    = r->ne[0];
+    const int64_t hc   = r->ne[1];
+    const int64_t T    = r->ne[2];
+    const int64_t D    = hc*H;
+    const int64_t LR   = w_down->ne[1];
+    const int64_t Seg  = D/16;
+    const float   eps  = ggml_get_op_params_f32(dst, 0);
+
+    static const hc_mix_e4m3 e4m3;
+
+    const float   * R    = (const float   *) r->data;
+    const float   * BO   = bo  ? (const float *) bo->data  : nullptr;
+    const float   * INJ  = inj ? (const float *) inj->data : nullptr;
+    const float   * WN   = (const float   *) w_norm->data;
+    const uint8_t * WD   = (const uint8_t *) w_down->data;
+    const float   * SD   = (const float   *) s_down->data;
+    const uint8_t * WU   = (const uint8_t *) w_up->data;
+    const float   * SU   = (const float   *) s_up->data;
+    const ggml_bf16_t * WI = w_inj ? (const ggml_bf16_t *) w_inj->data : nullptr;
+
+    float * out_r   = (float *) dst->data;
+    float * out_mix = out_r + T*D;
+    float * out_inj = out_mix + T*H;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    std::vector<double> rp(D), xn(D), xq(D), sc(16), lo(LR);
+
+    for (int64_t t = ith; t < T; t += nth) {
+        // the previous half's write and the stream norms
+        for (int64_t c = 0; c < hc; ++c) {
+            const double gate = BO ? 2*hc_mix_sigmoid(INJ[t*hc + c] / (double) hc) : 0.0;
+            double sum = 0;
+            for (int64_t d = 0; d < H; ++d) {
+                double v = R[(t*hc + c)*H + d];
+                if (BO) {
+                    v += (double) BO[t*H + d] * gate;
+                }
+                rp[c*H + d] = v;
+                sum += v*v;
+            }
+            const double inv = 1.0 / std::sqrt(sum / H + eps);
+            for (int64_t d = 0; d < H; ++d) {
+                xn[c*H + d] = hc_mix_bf16_round(rp[c*H + d] * inv * WN[c*H + d]);
+            }
+        }
+        for (int64_t k = 0; k < D; ++k) {
+            out_r[t*D + k] = (float) rp[k];
+        }
+        // the inject coefficients, raw
+        for (int64_t j = 0; j < hc; ++j) {
+            double a = 0;
+            if (WI) {
+                for (int64_t k = 0; k < D; ++k) {
+                    a += xn[k] * (double) GGML_BF16_TO_FP32(WI[j*D + k]);
+                }
+            }
+            out_inj[t*hc + j] = (float) a;
+        }
+        // the activations in E4M3, one scale a part
+        for (int p = 0; p < 16; ++p) {
+            double mx = 0;
+            for (int64_t k = 0; k < Seg; ++k) {
+                mx = std::max(mx, std::fabs(xn[p*Seg + k]));
+            }
+            sc[p] = mx / 448;
+            for (int64_t k = 0; k < Seg; ++k) {
+                xq[p*Seg + k] = sc[p] > 0 ? e4m3.round(xn[p*Seg + k] / sc[p]) : 0;
+            }
+        }
+        // the down product, its SiLU, the rank vector in E4M3
+        double lmax = 0;
+        for (int64_t row = 0; row < LR; ++row) {
+            double acc = 0;
+            for (int p = 0; p < 16; ++p) {
+                double part = 0;
+                for (int64_t k = p*Seg; k < (p + 1)*Seg; ++k) {
+                    part += xq[k] * (double) ggml_f8_e4m3_to_fp32(WD[row*D + k]);
+                }
+                acc += part * sc[p];
+            }
+            const double z = acc * SD[row] / (double) hc;
+            lo[row] = z * hc_mix_sigmoid(z);
+            lmax = std::max(lmax, std::fabs(lo[row]));
+        }
+        const double ls = lmax / 448;
+        for (int64_t k = 0; k < LR; ++k) {
+            lo[k] = ls > 0 ? e4m3.round(lo[k] / ls) : 0;
+        }
+        // the up product, the gate and the stream mean
+        std::vector<double> mixed(H, 0.0);
+        for (int64_t n = 0; n < D; ++n) {
+            double z = 0;
+            for (int64_t k = 0; k < LR; ++k) {
+                z += lo[k] * (double) ggml_f8_e4m3_to_fp32(WU[n*LR + k]);
+            }
+            z *= ls * SU[n];
+            mixed[n % H] += xn[n] * hc_mix_sigmoid(z) / (double) hc;
+        }
+        for (int64_t d = 0; d < H; ++d) {
+            out_mix[t*H + d] = (float) mixed[d];
+        }
+    }
+}
+
+void ggml_compute_forward_hc_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_hc_mix_f32(params, dst);
             } break;
         default:
             {

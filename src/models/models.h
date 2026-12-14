@@ -3224,6 +3224,36 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // the fused read (ggml_hc_mix, cparams.fused_hc_mix): a half's write stays pending until the next read takes
+        // it, or until something needs the streams themselves (hc_flush)
+        struct hc_pending {
+            ggml_tensor * bo     = nullptr; // [n_embd, T] the block output, null when no write is pending
+            ggml_tensor * inject = nullptr; // [hc, T] its raw inject coefficients (before the 1/hc scale)
+        };
+
+        // whether the read of these weights can run fused on the layer's device (il < 0: the output device)
+        bool hc_mix_fusable(
+              const ggml_tensor * w_norm,
+              const ggml_tensor * w_down,
+              const ggml_tensor * w_up,
+              const ggml_tensor * w_inject,
+              const ggml_tensor * w_down_inject,
+                            int   il) const;
+
+        // the read with the pending write folded in: res_hc becomes the streams after the write, the pending write
+        // is taken; the returned inject is raw
+        hc_mix build_hc_mix_fused(
+                    ggml_tensor *& res_hc,
+                    hc_pending   & pend,
+                    ggml_tensor *  w_norm,
+                    ggml_tensor *  w_down,
+                    ggml_tensor *  w_up,
+                    ggml_tensor *  w_inject,
+                            int    il);
+
+        // apply the pending write to res_hc with the unfused combine
+        void hc_flush(ggml_tensor *& res_hc, hc_pending & pend, int il);
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,

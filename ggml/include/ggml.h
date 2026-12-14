@@ -469,6 +469,8 @@ extern "C" {
 
         GGML_OP_MOE_HOST, // appended last so the existing op numbers do not move
 
+        GGML_OP_HC_MIX, // appended last so the existing op numbers do not move
+
         GGML_OP_COUNT,
     };
 
@@ -2757,6 +2759,37 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // gated low-rank hyper-connection read (Qwen4exp), with the previous half's write folded in; the arithmetic of the
+    // read with 8-bit products of Basalt's hc_fp8_mix (NInfer's FP8 gated-residual chain):
+    //   r [n_embd, hc, T] f32: the residual streams; bo [n_embd, T] f32 and inj [hc, T] f32 (raw): the previous half's
+    //   block output and inject coefficients, or both NULL (no write)
+    //   w_norm [n_embd, hc] f32 (the gain, 1 + w); w_down [hc*n_embd, rank] f8_e4m3 with row scales s_down [rank] f32;
+    //   w_up [rank, hc*n_embd] f8_e4m3 with row scales s_up [hc*n_embd] f32; w_inj [hc*n_embd, hc] bf16, or NULL
+    //
+    //   R'[:, c, t]  = r[:, c, t] + bo[:, t]*2*sigmoid(inj[c, t]/hc)         (r when bo is NULL)
+    //   xn[:, c, t]  = bf16(R'[:, c, t]*rsqrt(mean(R'[:, c, t]^2) + eps)*w_norm[:, c])
+    //   xq           = xn in E4M3 under one scale (amax/448) per 1/16 of the token's hc*n_embd values
+    //   lo[k, t]     = silu(sum over the 16 parts (scale_part*(xq . w_down[k])) * s_down[k]/hc)
+    //   lq           = lo in E4M3 under one scale (amax/448) per token
+    //   g[n, t]      = (lq . w_up[n])*scale_lo*s_up[n]
+    //   mixed[:, t]  = sum_c xn[:, c, t]*sigmoid(g[c*n_embd + :, t]) / hc
+    //   inject[c, t] = w_inj[:, c] . xn[:, :, t]                             (raw; 0 when w_inj is NULL)
+    //
+    // result: f32 [T*(hc*n_embd + n_embd + hc)], three planes: R' [n_embd, hc, T], then mixed [n_embd, T], then
+    // inject [hc, T] (take them with views)
+    GGML_API struct ggml_tensor * ggml_hc_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * bo,
+            struct ggml_tensor  * inj,
+            struct ggml_tensor  * w_norm,
+            struct ggml_tensor  * w_down,
+            struct ggml_tensor  * s_down,
+            struct ggml_tensor  * w_up,
+            struct ggml_tensor  * s_up,
+            struct ggml_tensor  * w_inj,
+            float                 eps);
 
     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
     //

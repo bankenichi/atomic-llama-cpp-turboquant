@@ -472,6 +472,99 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+bool llama_model_qwen4exp::graph::hc_mix_fusable(
+        const ggml_tensor * w_norm,
+        const ggml_tensor * w_down,
+        const ggml_tensor * w_up,
+        const ggml_tensor * w_inject,
+        const ggml_tensor * w_down_inject,
+        int                 il) const {
+    if (!cparams.fused_hc_mix || w_down_inject != nullptr) {
+        return false;
+    }
+    // GPU layers only: the CPU implementation is the reference, a CPU-only run keeps the unfused ops
+    ggml_backend_dev_t dev = il >= 0 ? model.dev_layer(il) : model.dev_output();
+    if (dev == nullptr || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                           ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        return false;
+    }
+    // the op reads 8-bit products with F32 row scales, a BF16 inject matrix, and no adapter or rotation on them
+    if (w_norm->type != GGML_TYPE_F32 || w_down->type != GGML_TYPE_F8_E4M3 || w_up->type != GGML_TYPE_F8_E4M3 ||
+        (w_inject != nullptr && w_inject->type != GGML_TYPE_BF16)) {
+        return false;
+    }
+    for (const ggml_tensor * w : { w_down, w_up }) {
+        const ggml_tensor * s = get_weight_scale(w);
+        if (s == nullptr || s->type != GGML_TYPE_F32 || get_input_scale(w) != nullptr) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * w : { w_down, w_up, w_inject }) {
+        if (w == nullptr) {
+            continue;
+        }
+        if (hdmd != nullptr && hdmd->rot.find(w) != hdmd->rot.end()) {
+            return false;
+        }
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(const_cast<ggml_tensor *>(w)) != nullptr) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+llama_model_qwen4exp::graph::hc_mix
+llama_model_qwen4exp::graph::build_hc_mix_fused(
+        ggml_tensor *& res_hc,
+        hc_pending   & pend,
+        ggml_tensor *  w_norm,
+        ggml_tensor *  w_down,
+        ggml_tensor *  w_up,
+        ggml_tensor *  w_inject,
+        int            il) {
+    const int64_t hc = hparams.dsv4_hc_mult;
+    const int64_t nt = res_hc->ne[2];
+
+    ggml_tensor * bo = pend.bo;
+    if (bo != nullptr && !ggml_is_contiguous(bo)) {
+        bo = ggml_cont(ctx0, bo);
+    }
+    ggml_tensor * inj = pend.inject;
+    if (inj != nullptr && !ggml_is_contiguous(inj)) {
+        inj = ggml_cont(ctx0, inj);
+    }
+    ggml_tensor * r = ggml_is_contiguous(res_hc) ? res_hc : ggml_cont(ctx0, res_hc);
+
+    ggml_tensor * out = ggml_hc_mix(ctx0, r, bo, inj, w_norm,
+            w_down, get_weight_scale(w_down), w_up, get_weight_scale(w_up), w_inject, hparams.f_norm_rms_eps);
+    if (il >= 0) {
+        res->add_fused_node({LLM_FUSED_OP_HC_MIX, out, il});
+    }
+    cb(out, "hc_read", il);
+
+    const size_t es = ggml_element_size(out);
+    res_hc = ggml_view_3d(ctx0, out, n_embd, hc, nt, n_embd*es, n_embd*hc*es, 0);
+    ggml_tensor * mixed  = ggml_view_2d(ctx0, out, n_embd, nt, n_embd*es, nt*hc*n_embd*es);
+    ggml_tensor * inject = ggml_view_2d(ctx0, out, hc, nt, hc*es, nt*(hc*n_embd + n_embd)*es);
+    cb(mixed, "hc_mixed", il);
+
+    pend = {};
+
+    // without an inject matrix the plane is 0, a plain residual add once the write applies
+    return { mixed, inject };
+}
+
+void llama_model_qwen4exp::graph::hc_flush(ggml_tensor *& res_hc, hc_pending & pend, int il) {
+    if (pend.bo == nullptr) {
+        return;
+    }
+    const int64_t hc = hparams.dsv4_hc_mult;
+    res_hc = build_hc_combine(res_hc, pend.bo, ggml_scale(ctx0, pend.inject, 1.0f / (float) hc), il);
+    pend = {};
+}
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -519,25 +612,38 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    // the fused read folds a half's write into the next read; the write is pending in between
+    hc_pending pend;
+
     for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+
         const bool tap_layer = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         if (tap_layer && !cparams.embeddings_layer_inp_block) {
+            hc_flush(res_hc, pend, il - 1);
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
 
         if (hparams.is_ple(il)) {
+            hc_flush(res_hc, pend, il - 1);
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 
-        hc_mix attn_mix = build_hc_mix(res_hc,
-                model.layers[il].hc_attn_norm,
-                model.layers[il].hc_attn_down,
-                model.layers[il].hc_attn_up,
-                model.layers[il].hc_attn_inject,
-                model.layers[il].hc_attn_down_inject,
-                il);
+        const bool fuse_attn = hc_mix_fusable(layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
+                layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+        const bool fuse_ffn  = hc_mix_fusable(layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up,
+                layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+
+        if (!fuse_attn) {
+            hc_flush(res_hc, pend, il - 1);
+        }
+        hc_mix attn_mix = fuse_attn
+            ? build_hc_mix_fused(res_hc, pend, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
+                    layer.hc_attn_inject, il)
+            : build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
+                    layer.hc_attn_inject, layer.hc_attn_down_inject, il);
         ggml_tensor * cur = attn_mix.cur;
 
         if (tap_layer && cparams.embeddings_layer_inp_block) {
@@ -564,26 +670,44 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
         }
 
-        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
-
-        hc_mix ffn_mix = build_hc_mix(res_hc,
-                model.layers[il].hc_ffn_norm,
-                model.layers[il].hc_ffn_down,
-                model.layers[il].hc_ffn_up,
-                model.layers[il].hc_ffn_inject,
-                model.layers[il].hc_ffn_down_inject,
-                il);
+        hc_mix ffn_mix;
+        if (fuse_attn && fuse_ffn) {
+            // the attention half's write goes into the FFN half's read (its inject stays raw)
+            pend = { cur, attn_mix.inject };
+            ffn_mix = build_hc_mix_fused(res_hc, pend, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up,
+                    layer.hc_ffn_inject, il);
+        } else {
+            ggml_tensor * inject = fuse_attn ? ggml_scale(ctx0, attn_mix.inject, 1.0f / (float) hc) : attn_mix.inject;
+            res_hc = build_hc_combine(res_hc, cur, inject, il);
+            ffn_mix = fuse_ffn
+                ? build_hc_mix_fused(res_hc, pend, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up,
+                        layer.hc_ffn_inject, il)
+                : build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up,
+                        layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+        }
         cur = ffn_mix.cur;
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
 
-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        if (fuse_ffn) {
+            // the next read takes this write, unless something needs the streams first
+            pend = { cur, ffn_mix.inject };
+        } else {
+            res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        }
 
         // every hc stream of every token (project mode: h -= |d| (h . v) v per stream)
-        res_hc = build_cvec(res_hc, il, hc);
-        cb(res_hc, "l_last", il);
+        if (pend.bo != nullptr && cvec != nullptr && cvec->tensor_for(il) != nullptr) {
+            hc_flush(res_hc, pend, il);
+        }
+        if (pend.bo == nullptr) {
+            res_hc = build_cvec(res_hc, il, hc);
+            cb(res_hc, "l_last", il);
+        }
     }
+
+    hc_flush(res_hc, pend, n_layer - 1);
 
     // the MTP head reads the hc-wide residual, before the final mixer
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
@@ -597,9 +721,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     }
 
     // the final mixer is the output norm: there is no separate one
-    hc_mix head_mix = build_hc_mix(res_hc,
-            model.hc_head_norm, model.hc_head_down, model.hc_head_up,
-            nullptr, nullptr, -1);
+    hc_mix head_mix = hc_mix_fusable(model.hc_head_norm, model.hc_head_down, model.hc_head_up, nullptr, nullptr, -1)
+        ? build_hc_mix_fused(res_hc, pend, model.hc_head_norm, model.hc_head_down, model.hc_head_up, nullptr, -1)
+        : build_hc_mix(res_hc, model.hc_head_norm, model.hc_head_down, model.hc_head_up, nullptr, nullptr, -1);
     ggml_tensor * cur = head_mix.cur;
 
     cb(cur, "result_norm", -1);

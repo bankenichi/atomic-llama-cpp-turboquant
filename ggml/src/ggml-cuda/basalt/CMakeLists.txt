@@ -137,20 +137,21 @@ ggml_basalt_target(ggml-basalt-prefill-mxfp8 "${_basalt_arch_a}" src/prefill/moe
 ggml_basalt_target(ggml-basalt-prefill-i8 "${_basalt_arch_a}" src/prefill/i8_gemm.cu)
 ggml_basalt_target(ggml-basalt-prefill-q8 "${_basalt_arch_a}" src/prefill/q8_gemm.cu)
 
+# Round K, design f: Basalt's hyper-connection read of verify windows (NInfer's FP8 gated-residual chain; Basalt:
+# model_qwen4exp_hc_fp8_mix, the arch-specific target, linking fp8_tma and, for native_quantize_q8_1, kernels), the
+# CUDA form of GGML_OP_HC_MIX (basalt-hc.cu, opt-in hcmix).
+ggml_basalt_target(ggml-basalt-hc-fp8-mix "${_basalt_arch_a}" src/models/qwen4exp/kernels/hc_fp8_mix.cu)
+target_link_libraries(ggml-basalt-hc-fp8-mix PUBLIC ggml-basalt-fp8-tma ggml-basalt-kernels)
+
 set(_basalt_targets ggml-basalt-core-glue ggml-basalt-kernels ggml-basalt-kernels-tile ggml-basalt-mmq
     ggml-basalt-prefill-fp8 ggml-basalt-fp8-tma ggml-basalt-window-gemm ggml-basalt-prefill-fp4
-    ggml-basalt-prefill-mxfp8 ggml-basalt-prefill-i8 ggml-basalt-prefill-q8)
+    ggml-basalt-prefill-mxfp8 ggml-basalt-prefill-i8 ggml-basalt-prefill-q8 ggml-basalt-hc-fp8-mix)
 
 # Round K, design b, compiled only until its glue and its run on the card: Basalt's QSA prompt attention, whose KV_MODE 4
 # reads q4_0 K and V blocks as exact int8 codes with each block's scale applied in FP32 (Basalt builds it for the
 # arch-specific target, model_qwen4exp_prompt_attn). Not linked into ggml-cuda; the link check below takes it.
 ggml_basalt_target(ggml-basalt-prompt-attn "${_basalt_arch_a}" src/models/qwen4exp/kernels/qsa_prompt_attn.cu)
-# Round K, design f, compiled only until its glue: Basalt's hyper-connection read of verify windows (NInfer's FP8
-# gated-residual chain; Basalt: model_qwen4exp_hc_fp8_mix, the arch-specific target, linking fp8_tma and, for
-# native_quantize_q8_1, kernels).
-ggml_basalt_target(ggml-basalt-hc-fp8-mix "${_basalt_arch_a}" src/models/qwen4exp/kernels/hc_fp8_mix.cu)
-target_link_libraries(ggml-basalt-hc-fp8-mix PUBLIC ggml-basalt-fp8-tma ggml-basalt-kernels)
-set(_basalt_check_targets ${_basalt_targets} ggml-basalt-prompt-attn ggml-basalt-hc-fp8-mix)
+set(_basalt_check_targets ${_basalt_targets} ggml-basalt-prompt-attn)
 
 # Link check (not built by default): every object of every target linked whole into one program, so a symbol none of
 # them defines (a part of Basalt's core not brought) fails the link by name. Build: --target ggml-basalt-link-check.

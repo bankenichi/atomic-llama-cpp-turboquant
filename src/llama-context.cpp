@@ -160,6 +160,12 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_hc_mix_probe = {
+    /*.op               =*/ LLM_FUSED_OP_HC_MIX,
+    /*.name             =*/ "fused hyper-connection read",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
     /*.name             =*/ "fused top-k mask",
@@ -343,6 +349,10 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
+
+    // only the hyper-connection models build the fused read (and only on GPU layers), skip the probe for the others
+    cparams.fused_hc_mix = true;
+    cparams.auto_fhcm    = hparams.dsv4_hc_mult > 0;
 
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
@@ -903,6 +913,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+    }
+
+    // before the HC probes: a layer that takes the fused read builds no HC pre op
+    if (cparams.auto_fhcm) {
+        resolve(llm_fused_op_hc_mix_probe, cparams.fused_hc_mix);
+        cparams.auto_fhcm = false;
     }
 
     if (cparams.auto_fhc) {

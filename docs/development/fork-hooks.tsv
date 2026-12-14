@@ -500,3 +500,22 @@ mtp-nextn	common/speculative.cpp	common_speculative_impl_draft_mtp	\bchain_cut\b
 mtp-nextn	common/speculative.cpp	common_speculative_impl_draft_mtp	\bdraft_stops\(	3	required	one stop rule for the loop and the chain (definition and two calls)
 mtp-nextn	tests/CMakeLists.txt	(file)	test-mtp-chain	1	required	the chain against one decode per draft, on the CPU
 mtp-nextn	tests/test-llama-archs.cpp	(file)	arch == LLM_ARCH_QWEN35 \|\|	1	required	--mtp gives qwen35 an MTP block (the chain test's model)
+basalt-hcmix	ggml/include/ggml.h	(file)	\bGGML_OP_HC_MIX\b	1	required	the fused hyper-connection read as one op (Basalt port design f, 2026-12-13)
+basalt-hcmix	ggml/include/ggml.h	(file)	\bggml_hc_mix\(	1	required	
+basalt-hcmix	ggml/src/ggml.c	ggml_hc_mix	GGML_OP_HC_MIX	1	required	
+basalt-hcmix	ggml/src/ggml.c	(file)	"HC_MIX"	1	required	the op name
+basalt-hcmix	ggml/src/ggml-cpu/ggml-cpu.c	ggml_compute_forward	case GGML_OP_HC_MIX	1	required	
+basalt-hcmix	ggml/src/ggml-cpu/ggml-cpu.c	ggml_get_n_tasks	GGML_OP_HC_MIX	1	required	
+basalt-hcmix	ggml/src/ggml-cpu/ops.cpp	(file)	\bggml_compute_forward_hc_mix_f32\b	1	required	the CPU reference (Basalt's double reference for hc_fp8_mix, generalized)
+basalt-hcmix	ggml/src/ggml-cpu/ops.h	(file)	\bggml_compute_forward_hc_mix\b	1	required	
+basalt-hcmix	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	basalt-hc\.cuh	1	required	include of the hc read glue
+basalt-hcmix	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml_cuda_basalt_hc_mix\(ctx, dst\)	1	required	the op on Basalt's hc_fp8_mix_read
+basalt-hcmix	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op	ggml_cuda_basalt_hc_mix_supported	1	required	CUDA takes the op only with GGML_CUDA_BASALT_ON=hcmix at the compiled shape
+basalt-hcmix	src/llama-graph.h	(file)	\bLLM_FUSED_OP_HC_MIX\b	1	required	
+basalt-hcmix	src/llama-cparams.h	(file)	\bfused_hc_mix\b	1	required	
+basalt-hcmix	src/llama-context.cpp	(file)	\bllm_fused_op_hc_mix_probe\b	2	required	the fused read is probed like the other fused ops
+basalt-hcmix	src/llama-context.cpp	(file)	\bauto_fhcm\b	3	required	
+basalt-hcmix	src/models/models.h	(file)	\bbuild_hc_mix_fused\b	1	required	
+basalt-hcmix	src/models/qwen4exp.cpp	(file)	\bbuild_hc_mix_fused\(	5	required	the main graph's reads take the pending write (definition and four calls)
+basalt-hcmix	src/models/qwen4exp.cpp	(file)	\bhc_flush\(res_hc, pend	4	required	PLE, a control vector, a layer tap and h_nextn apply the pending write first
+basalt-hcmix	tests/CMakeLists.txt	(file)	test-hc-mix	1	required	the op against the unfused ops on the CPU

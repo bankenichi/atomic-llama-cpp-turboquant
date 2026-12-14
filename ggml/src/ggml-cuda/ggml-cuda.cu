@@ -12,6 +12,7 @@
 #include "ggml-cuda/basalt-experts.cuh"
 #include "ggml-cuda/basalt-factor.cuh"
 #include "ggml-cuda/basalt-gdn.cuh"
+#include "ggml-cuda/basalt-hc.cuh"
 #include "ggml-cuda/mul-gathered.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
@@ -3143,6 +3144,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
+        case GGML_OP_HC_MIX:
+            // Basalt's hyper-connection read (basalt-hc.cu); ggml-cuda has no kernel of its own for this op
+            ggml_cuda_basalt_hc_mix(ctx, dst);
+            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -4784,6 +4789,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     switch (op->op) {
         case GGML_OP_MOE_HOST:
             return ggml_cuda_moe_host_supported(ggml_cuda_info().devices[dev_ctx->device].cc, op);
+        case GGML_OP_HC_MIX:
+            return ggml_cuda_basalt_hc_mix_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:

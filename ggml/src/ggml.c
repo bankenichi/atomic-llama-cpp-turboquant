@@ -1203,9 +1203,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_DELTA_NET_REPLAY",
 
     "MOE_HOST",
+
+    "HC_MIX",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1325,9 +1327,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
 
     "moe_host(x)",
+
+    "hc_mix(r, bo, inj, w_norm, w_down, s_down, w_up, s_up, w_inj)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7186,6 +7190,63 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[1] = residual;
     result->src[2] = post;
     result->src[3] = comb;
+
+    return result;
+}
+
+// ggml_hc_mix
+
+struct ggml_tensor * ggml_hc_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * bo,
+        struct ggml_tensor  * inj,
+        struct ggml_tensor  * w_norm,
+        struct ggml_tensor  * w_down,
+        struct ggml_tensor  * s_down,
+        struct ggml_tensor  * w_up,
+        struct ggml_tensor  * s_up,
+        struct ggml_tensor  * w_inj,
+        float                 eps) {
+    const int64_t n_embd = r->ne[0];
+    const int64_t hc     = r->ne[1];
+    const int64_t T      = r->ne[2];
+    const int64_t hc_dim = hc*n_embd;
+    const int64_t rank   = w_down->ne[1];
+
+    GGML_ASSERT(r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && r->ne[3] == 1);
+    GGML_ASSERT((bo == NULL) == (inj == NULL));
+    if (bo) {
+        GGML_ASSERT(bo->type == GGML_TYPE_F32 && ggml_is_contiguous(bo));
+        GGML_ASSERT(bo->ne[0] == n_embd && ggml_nelements(bo) == n_embd*T);
+        GGML_ASSERT(inj->type == GGML_TYPE_F32 && ggml_is_contiguous(inj));
+        GGML_ASSERT(inj->ne[0] == hc && ggml_nelements(inj) == hc*T);
+    }
+    GGML_ASSERT(w_norm->type == GGML_TYPE_F32 && ggml_nelements(w_norm) == hc_dim && ggml_is_contiguous(w_norm));
+    GGML_ASSERT(w_down->type == GGML_TYPE_F8_E4M3 && w_down->ne[0] == hc_dim && ggml_is_contiguous(w_down));
+    GGML_ASSERT(w_up->type == GGML_TYPE_F8_E4M3 && w_up->ne[0] == rank && w_up->ne[1] == hc_dim && ggml_is_contiguous(w_up));
+    GGML_ASSERT(s_down->type == GGML_TYPE_F32 && ggml_nelements(s_down) == rank && ggml_is_contiguous(s_down));
+    GGML_ASSERT(s_up->type == GGML_TYPE_F32 && ggml_nelements(s_up) == hc_dim && ggml_is_contiguous(s_up));
+    if (w_inj) {
+        GGML_ASSERT(w_inj->type == GGML_TYPE_BF16 && w_inj->ne[0] == hc_dim && w_inj->ne[1] == hc && ggml_is_contiguous(w_inj));
+    }
+    // the activations' E4M3 scales: one per 1/16 of a token's values
+    GGML_ASSERT(hc_dim % 16 == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, T*(hc_dim + n_embd + hc));
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_HC_MIX;
+    result->src[0] = r;
+    result->src[1] = bo;
+    result->src[2] = inj;
+    result->src[3] = w_norm;
+    result->src[4] = w_down;
+    result->src[5] = s_down;
+    result->src[6] = w_up;
+    result->src[7] = s_up;
+    result->src[8] = w_inj;
 
     return result;
 }

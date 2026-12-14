@@ -700,3 +700,7 @@ target_include_directories(test-basalt-mmq-prompt PRIVATE ${PROJECT_SOURCE_DIR}/
 # the MoE cache's residency table lending its last slots to a prompt and refilling them (src/llama-moe-cache-lru.h, with
 # Basalt's loan rules from src/basalt), on the CPU
 llama_build_and_test(test-moe-cache-loan.cpp LABEL "main behavior" LINK ggml llama-basalt-port)
+
+# the fused hyper-connection read (ggml_hc_mix) against the unfused ops on the CPU, and a GPU backend that takes it
+# (ggml-cuda with GGML_CUDA_BASALT_ON=hcmix) against the CPU op; the GPU part is skipped without one
+llama_build_and_test(test-hc-mix.cpp LABEL "main behavior" LINK ggml)
