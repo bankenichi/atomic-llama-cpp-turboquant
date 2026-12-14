@@ -38,9 +38,10 @@ struct basalt_mmqp_req {
     ggml_type type_g    = GGML_TYPE_COUNT;
     ggml_type type_u    = GGML_TYPE_COUNT;
     ggml_type type_d    = GGML_TYPE_COUNT;
-    bool      fits      = false;  // Basalt's mmq::fits for each product's type and rows
+    bool      fits      = false;  // Basalt's mmq::fits for each planned product's type and rows (basalt_mmqp_plan_fits)
     size_t    read_past = 0;      // mmq::read_past_bytes of the three matrices, summed (read in place: must be 0)
     bool      scales_ok = false;  // basalt_mmqp_scale_ok for the three products
+    int64_t   piece     = 0;      // tokens a piece of the walk takes under the pool cap (basalt_mmqp_piece_tokens)
 };
 
 enum basalt_mmqp_why {
@@ -54,6 +55,7 @@ enum basalt_mmqp_why {
     BASALT_MMQP_FITS,       // Basalt's MMQ has no tile for a product on this card
     BASALT_MMQP_READ_PAST,  // a matrix would be read past its last row
     BASALT_MMQP_SCALES,     // a weight scale of another form, or an activation scale
+    BASALT_MMQP_POOL,       // even the smallest piece's buffers would pass the pool cap
 };
 
 inline const char * basalt_mmqp_why_name(basalt_mmqp_why w) {
@@ -68,6 +70,7 @@ inline const char * basalt_mmqp_why_name(basalt_mmqp_why w) {
         case BASALT_MMQP_FITS:      return "fits";
         case BASALT_MMQP_READ_PAST: return "read-past";
         case BASALT_MMQP_SCALES:    return "scales";
+        case BASALT_MMQP_POOL:      return "pool";
     }
     return "?";
 }
@@ -107,7 +110,63 @@ inline basalt_mmqp_why basalt_mmqp_choose(const basalt_mmqp_req & r) {
     if (!r.scales_ok) {
         return BASALT_MMQP_SCALES;
     }
+    if (r.piece < 1) {
+        return BASALT_MMQP_POOL;
+    }
     return BASALT_MMQP_OK;
+}
+
+// ---- the walk's pool use (review of round K, S1) ----
+//
+// The walk takes its buffers from ggml-cuda's pool, which keeps the largest size it has handed out (the VMM pool keeps
+// it mapped). For a whole chunk that is about 290 MB at 4,096 tokens of the 35B-A3B's experts and 1.1 GB at 16,384,
+// beside the compute buffer that already holds the products' outputs. So the walk runs in pieces of the chunk's tokens:
+// the whole chunk when its buffers stay under the cap, else halves of it, then quarters, until they do. Each piece is
+// the same walk on its own tokens (the router's rows, the activations and the down rows of those tokens), so the
+// results do not depend on the cut; only the weights are read once more per piece.
+
+// The default cap: a 4,096-token chunk of the 35B-A3B's experts in one piece (about 290 MB). GGML_CUDA_BASALT_MMQP_MIB
+// sets another, 0 for none.
+static constexpr size_t k_basalt_mmqp_pool_cap_default = (size_t) 512 << 20;
+
+// The pool bytes of one piece of P = n_used x tokens (token, expert) rows, as basalt_experts_mmq takes them all at once:
+// the router's rows copied contiguous, moe_sort's scratch (`sort_bytes`), its bounds, the rows' tokens, their ggml
+// rows and their experts, the activations as q8_1 rows (`xq_bytes`: mmq::q8_bytes(P, n_embd)), an identity table, the
+// GU rows (P x 2 n_ff floats), H as q8_1 rows (`hq_bytes`: mmq::q8_bytes(P, n_ff)), the experts' scale tails, H (P x
+// n_ff floats). The q8_1 and sort sizes are Basalt's functions, given by the caller.
+inline size_t basalt_mmqp_pool_bytes(int64_t P, int64_t n_ff, int64_t n_expert, size_t xq_bytes, size_t hq_bytes,
+                                     size_t sort_bytes) {
+    const size_t i32 = sizeof(int32_t);
+    size_t b = 0;
+    b += (size_t) P*i32;                       // the router's rows, contiguous
+    b += sort_bytes;                           // moe_sort's scratch
+    b += (size_t) (n_expert + 1)*i32;          // bounds
+    b += 3*(size_t) P*i32;                     // tokens, ggml rows, experts of the sorted rows
+    b += xq_bytes;                             // the activations, q8_1
+    b += (size_t) P*i32;                       // identity table
+    b += (size_t) P*2*(size_t) n_ff*sizeof(float);  // GU
+    b += hq_bytes;                             // H, q8_1
+    b += (size_t) 4*(size_t) n_expert*sizeof(float);  // scale tails
+    b += (size_t) P*(size_t) n_ff*sizeof(float);    // H
+    return b;
+}
+
+// The tokens of each piece: `tokens` when bytes(tokens) <= cap (or cap is 0), else the first of tokens/2, tokens/4, ...
+// (rounded up) whose bytes stay under the cap; 0 when even a piece of k_basalt_mmqp_min_tokens tokens would not.
+// bytes(t) is the pool bytes of a t-token piece.
+template <typename Bytes>
+inline int64_t basalt_mmqp_piece_tokens(int64_t tokens, size_t cap, Bytes && bytes) {
+    int64_t t = tokens;
+    while (cap != 0 && bytes(t) > cap) {
+        if (t <= k_basalt_mmqp_min_tokens) {
+            return 0;
+        }
+        t = t/2 + (t % 2);
+        if (t < k_basalt_mmqp_min_tokens) {
+            t = k_basalt_mmqp_min_tokens;
+        }
+    }
+    return t;
 }
 
 // One product's weight scale as the graph gives it (ggml_get_src_scale(mm, 0)): none, or F32, contiguous, one value an
@@ -188,4 +247,20 @@ inline int basalt_mmqp_plan(const basalt_mmqp_layout & L, basalt_mmqp_product p[
     }
     p[n++] = { L.type_d, L.down_off, L.n_embd, L.n_ff, L.d_stride, 0, L.n_embd, true };
     return n;
+}
+
+// Basalt's mmq::fits (`fits(type, rows)`) for each product the plan runs, with the rows it runs (review of round K,
+// S2): the tile choice depends on the rows (MMQ's fallback configurations below a multiple of 128), and adjacent gate
+// and up rows run as one [2 n_ff] product, so checking n_ff rows twice, as the first version did, checks another
+// configuration than the one that runs when n_ff is a multiple of 64 but not of 128.
+template <typename Fits>
+inline bool basalt_mmqp_plan_fits(const basalt_mmqp_layout & L, Fits && fits) {
+    basalt_mmqp_product p[3];
+    const int n = basalt_mmqp_plan(L, p);
+    for (int k = 0; k < n; ++k) {
+        if (!fits((int) p[k].type, p[k].w_rows)) {
+            return false;
+        }
+    }
+    return true;
 }

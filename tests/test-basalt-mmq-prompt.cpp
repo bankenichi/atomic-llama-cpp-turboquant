@@ -27,6 +27,7 @@ static basalt_mmqp_req base_req() {
     r.fits      = true;
     r.read_past = 0;
     r.scales_ok = true;
+    r.piece     = 4096;
     return r;
 }
 
@@ -87,12 +88,18 @@ static void test_choose() {
     r = base_req();
     r.scales_ok = false;
     CHECK(basalt_mmqp_choose(r) == BASALT_MMQP_SCALES);
+    // no piece fits under the pool cap (review of round K, S1)
+    r = base_req();
+    r.piece = 0;
+    CHECK(basalt_mmqp_choose(r) == BASALT_MMQP_POOL);
+    r.piece = 17;
+    CHECK(basalt_mmqp_choose(r) == BASALT_MMQP_OK);
 
     // the reasons are checked in this order: an off switch wins over everything
     r = basalt_mmqp_req();
     CHECK(basalt_mmqp_choose(r) == BASALT_MMQP_OFF);
 
-    for (int w = BASALT_MMQP_OK; w <= BASALT_MMQP_SCALES; ++w) {
+    for (int w = BASALT_MMQP_OK; w <= BASALT_MMQP_POOL; ++w) {
         CHECK(basalt_mmqp_why_name((basalt_mmqp_why) w)[0] != '?');
     }
 }
@@ -197,10 +204,93 @@ static void test_plan() {
     CHECK(n == 3);
 }
 
+// Review of round K, S2: Basalt's mmq::fits is asked for the rows each planned product runs. MMQ picks its "fallback"
+// tile configurations when a product's rows are not a multiple of 128, so the [2 n_ff] gate/up product of adjacent
+// rows can need another configuration than an n_ff check finds. The card below has a tile only for the fallback
+// configurations (rows not a multiple of 128): with n_ff = 192 (a multiple of 64, not of 128) and adjacent gate and up
+// rows, the first version's check (n_ff rows for gate and up) said yes while the product that runs has 384 rows.
+static void test_plan_fits() {
+    basalt_mmqp_layout L;
+    L.type_g = L.type_u = L.type_d = GGML_TYPE_NVFP4;
+    L.n_embd = 2112;  // 33 NVFP4 blocks: 2112 rows of down, not a multiple of 128
+    L.n_ff   = 192;
+    const int64_t gate_bytes = L.n_ff*(int64_t) ggml_row_size(GGML_TYPE_NVFP4, L.n_embd);  // 192 x 33 x 36 = 228,096
+    CHECK(gate_bytes == 228096);
+    L.up_off   = gate_bytes;
+    L.down_off = 2*gate_bytes;
+    L.g_stride = L.u_stride = L.d_stride = 3*gate_bytes;  // one blob an expert: gate, up, down rows
+
+    int64_t asked[4] = {};
+    int     n_asked  = 0;
+    auto record = [&](int, int64_t rows) { if (n_asked < 4) { asked[n_asked] = rows; } n_asked++; return true; };
+    CHECK(basalt_mmqp_plan_fits(L, record));
+    CHECK(n_asked == 2 && asked[0] == 384 && asked[1] == 2112);
+
+    auto fallback_only = [](int, int64_t rows) { return rows % 128 != 0; };
+    const bool first_version = fallback_only(0, L.merged ? 2*L.n_ff : L.n_ff) && fallback_only(0, L.n_ff) &&
+                               fallback_only(0, L.n_embd);
+    CHECK(first_version);                                // the check before the fix: yes
+    CHECK(!basalt_mmqp_plan_fits(L, fallback_only));     // the 384-row product has no tile: the walk is refused
+
+    // gate and up apart (two products of 192 rows): the fallback tiles serve them
+    L.u_stride = 2*gate_bytes;
+    n_asked = 0;
+    CHECK(basalt_mmqp_plan_fits(L, record));
+    CHECK(n_asked == 3 && asked[0] == 192 && asked[1] == 192 && asked[2] == 2112);
+    CHECK(basalt_mmqp_plan_fits(L, fallback_only));
+
+    // a merged gate_up: one [2 n_ff] product
+    L.merged = true;
+    n_asked = 0;
+    CHECK(basalt_mmqp_plan_fits(L, record));
+    CHECK(n_asked == 2 && asked[0] == 384);
+}
+
+// Basalt's mmq::q8_bytes: rows of pad512(cols) values, 144 bytes (block_q8_1_mmq) per 128, plus 128 blocks
+static size_t q8_bytes(int64_t rows, int64_t cols) {
+    const int64_t pad = (cols + 511)/512*512;
+    return (size_t) rows*(size_t) pad*144/128 + 128*144;
+}
+
+// moe_sort's scratch: one count per expert per block of 1,024 pairs (kSortPairs)
+static size_t sort_bytes(int64_t pairs, int64_t n_expert) {
+    return (size_t) ((pairs + 1023)/1024)*(size_t) n_expert*sizeof(int32_t);
+}
+
+// Review of round K, S1: the walk's pool bytes, and the pieces it runs in under the cap
+static void test_pieces() {
+    const int64_t K = 8, N = 2048, FF = 512, E = 256;
+    auto bytes = [&](int64_t t) {
+        const int64_t P = K*t;
+        return basalt_mmqp_pool_bytes(P, FF, E, q8_bytes(P, N), q8_bytes(P, FF), sort_bytes(P, E));
+    };
+    // 4,096 tokens of the 35B-A3B's experts, by hand: P = 32,768 rows; router rows 131,072; sort 32 x 256 x 4 = 32,768;
+    // bounds 1,028; tokens, ggml rows, experts 393,216; q8_1 activations 32,768 x 2,304 + 18,432 = 75,515,904;
+    // identity 131,072; GU 134,217,728; q8_1 H 32,768 x 576 + 18,432 = 18,892,800; tails 4,096; H 67,108,864
+    CHECK(bytes(4096) == 296428548u);
+    const size_t cap = k_basalt_mmqp_pool_cap_default;
+    CHECK(cap == 536870912u);
+    CHECK(bytes(4096) <= cap && bytes(8192) > cap);
+
+    CHECK(basalt_mmqp_piece_tokens(4096, cap, bytes) == 4096);    // one piece
+    CHECK(basalt_mmqp_piece_tokens(16384, cap, bytes) == 4096);   // 16,384 > 8,192 > cap: four pieces of 4,096
+    CHECK(basalt_mmqp_piece_tokens(9000, cap, bytes) == 4500);    // two pieces
+    CHECK(basalt_mmqp_piece_tokens(9001, cap, bytes) == 4501);    // halves round up: two pieces, the last one shorter
+    CHECK(basalt_mmqp_piece_tokens(16384, 0, bytes) == 16384);    // no cap
+    CHECK(basalt_mmqp_piece_tokens(100, cap, bytes) == 100);
+    // a cap below even a 17-token piece: none (the chunk stays on ggml-cuda's MMQ)
+    CHECK(bytes(17) > ((size_t) 1 << 20));
+    CHECK(basalt_mmqp_piece_tokens(4096, (size_t) 1 << 20, bytes) == 0);
+    // the halving stops at 17 tokens: a cap between bytes(17) and bytes(18)
+    CHECK(basalt_mmqp_piece_tokens(40, bytes(17), bytes) == 17);
+}
+
 int main() {
     test_choose();
     test_scales();
     test_plan();
+    test_plan_fits();
+    test_pieces();
     if (g_failures) {
         std::fprintf(stderr, "test-basalt-mmq-prompt: %d failure(s)\n", g_failures);
         return 1;

@@ -480,8 +480,18 @@ struct basalt_mmqp_match {
     basalt_experts_match m;
     basalt_mmqp_layout   L;
     const ggml_tensor *  scale[3] = { nullptr, nullptr, nullptr }; // gate, up, down (a merged gate_up's for both halves)
+    int64_t              piece = 0;  // tokens of each piece of the walk (basalt_mmqp_piece_tokens)
 };
 
+}
+
+// The walk's pool cap in bytes: GGML_CUDA_BASALT_MMQP_MIB (0: none), else k_basalt_mmqp_pool_cap_default
+static size_t basalt_mmqp_pool_cap() {
+    static const size_t cap = [] {
+        const char * e = getenv("GGML_CUDA_BASALT_MMQP_MIB");
+        return e ? (size_t) strtoull(e, nullptr, 10) << 20 : k_basalt_mmqp_pool_cap_default;
+    }();
+    return cap;
 }
 
 // ggml-cuda's MMQ would round this product's activations to 8 bits (q8_1): the products the walk takes over
@@ -508,6 +518,20 @@ static bool basalt_mmqp_find(const ggml_cgraph * cgraph, int i, int cc, basalt_m
     const ggml_tensor * D = m.down->src[0];
     const int64_t n_embd = G->ne[0], n_ff = m.merged ? G->ne[1]/2 : G->ne[1], n_e = G->ne[2];
 
+    // where the three matrices are (checked against the tensors' row and expert strides below)
+    basalt_mmqp_layout & L = q.L;
+    L.type_g   = G->type;
+    L.type_u   = U->type;
+    L.type_d   = D->type;
+    L.n_embd   = n_embd;
+    L.n_ff     = n_ff;
+    L.merged   = m.merged;
+    L.up_off   = m.merged ? (int64_t) (n_ff*G->nb[1]) : (int64_t) ((const char *) U->data - (const char *) G->data);
+    L.down_off = (int64_t) ((const char *) D->data - (const char *) G->data);
+    L.g_stride = (int64_t) G->nb[2];
+    L.u_stride = (int64_t) U->nb[2];
+    L.d_stride = (int64_t) D->nb[2];
+
     basalt_mmqp_req r;
     r.opt_in    = true; // the caller asked ggml_cuda_basalt_opt_in(cc, "mmqprompt")
     r.tokens    = m.gate->src[2]->ne[1];
@@ -519,12 +543,21 @@ static bool basalt_mmqp_find(const ggml_cgraph * cgraph, int i, int cc, basalt_m
     r.type_d    = D->type;
     r.scales_ok = basalt_mmqp_scale_of(m.gate, n_e) && basalt_mmqp_scale_of(m.up, n_e) && basalt_mmqp_scale_of(m.down, n_e);
     if (basalt_mmqp_type(G->type) && basalt_mmqp_type(U->type) && basalt_mmqp_type(D->type)) {
-        // mmq::fits takes only the types Basalt's MMQ covers, and says once when a card has no tile
-        r.fits      = mmqp::fits((int) G->type, m.merged ? 2*n_ff : n_ff) && mmqp::fits((int) U->type, n_ff) &&
-                      mmqp::fits((int) D->type, n_embd);
+        // mmq::fits takes only the types Basalt's MMQ covers, and says once when a card has no tile; asked for each
+        // product the plan runs, with its rows
+        r.fits      = basalt_mmqp_plan_fits(L, [](int type, int64_t rows) { return mmqp::fits(type, rows); });
         r.read_past = mmqp::read_past_bytes((int) G->type, n_embd) + mmqp::read_past_bytes((int) U->type, n_embd) +
                       mmqp::read_past_bytes((int) D->type, n_ff);
     }
+    {
+        const int64_t K = m.gate->src[2]->ne[0];
+        r.piece = basalt_mmqp_piece_tokens(r.tokens, basalt_mmqp_pool_cap(), [&](int64_t t) {
+            const int64_t P = K*t;
+            return basalt_mmqp_pool_bytes(P, n_ff, n_e, mmqp::q8_bytes(P, n_embd), mmqp::q8_bytes(P, n_ff),
+                bk::moe_sort_scratch((int) P, (int) n_e));
+        });
+    }
+    q.piece = r.piece;
     const basalt_mmqp_why why = basalt_mmqp_choose(r);
     if (why != BASALT_MMQP_OK) {
         if (diag) {
@@ -549,18 +582,6 @@ static bool basalt_mmqp_find(const ggml_cgraph * cgraph, int i, int cc, basalt_m
         }
         return false;
     }
-    basalt_mmqp_layout & L = q.L;
-    L.type_g   = G->type;
-    L.type_u   = U->type;
-    L.type_d   = D->type;
-    L.n_embd   = n_embd;
-    L.n_ff     = n_ff;
-    L.merged   = m.merged;
-    L.up_off   = m.merged ? (int64_t) (n_ff*G->nb[1]) : (int64_t) ((const char *) U->data - (const char *) G->data);
-    L.down_off = (int64_t) ((const char *) D->data - (const char *) G->data);
-    L.g_stride = (int64_t) G->nb[2];
-    L.u_stride = (int64_t) U->nb[2];
-    L.d_stride = (int64_t) D->nb[2];
     q.scale[0] = ggml_get_src_scale(m.gate, 0);
     q.scale[1] = m.merged ? q.scale[0] : ggml_get_src_scale(m.up, 0);
     q.scale[2] = ggml_get_src_scale(m.down, 0);
@@ -593,7 +614,9 @@ static mmqp::Context & basalt_mmqp_context(int device) {
 // over every expert at once: the pairs sorted by expert (moe_sort), the activations as q8_1 rows in that order
 // (mmq::quantize through the rows' tokens), the gate/up product(s), the tail-scaled SwiGLU (mmq::swiglu, each row's
 // expert given), H as q8_1 rows, the down product into ggml's (token, slot) rows. The grid covers T rows an expert (no
-// expert takes a token twice), as ggml-cuda's MMQ does for MUL_MAT_ID.
+// expert takes a token twice), as ggml-cuda's MMQ does for MUL_MAT_ID. The walk runs in pieces of q.piece tokens
+// (basalt_mmqp_piece_tokens: the whole chunk unless its pool buffers would pass the cap), each the same walk on its
+// own tokens: x row t and down rows t*K .. t*K+K-1 belong to token t alone.
 static void basalt_experts_mmq(ggml_backend_cuda_context & ctx, const basalt_mmqp_match & q) {
     const basalt_experts_match & m = q.m;
     const ggml_tensor * G   = m.gate->src[0];
@@ -604,77 +627,86 @@ static void basalt_experts_mmq(ggml_backend_cuda_context & ctx, const basalt_mmq
     const int     E  = (int) G->ne[2];
     const int     K  = (int) ids->ne[0];
     const int     T  = (int) ids->ne[1];
-    const int64_t P  = (int64_t) K*T;
+    const int     TP = (int) std::min<int64_t>(q.piece, T);
     cudaStream_t stream = ctx.stream();
     mmqp::Context & mctx = basalt_mmqp_context(ctx.device);
 
-    // the router's choices as [T][K] rows (moe_sort's input)
-    const int32_t * idp = (const int32_t *) ids->data;
-    ggml_cuda_pool_alloc<int32_t> ids_rows(ctx.pool());
-    if (ids->nb[1] != (size_t) K*sizeof(int32_t)) {
-        ids_rows.alloc(P);
-        CUDA_CHECK(cudaMemcpy2DAsync(ids_rows.get(), K*sizeof(int32_t), ids->data, ids->nb[1], K*sizeof(int32_t), T,
-            cudaMemcpyDeviceToDevice, stream));
-        idp = ids_rows.get();
+    // the experts' scale tails {s_gate, s_up, s_down, 0}, once for every piece
+    ggml_cuda_pool_alloc<float> tails(ctx.pool());
+    const float * tail = nullptr;
+    if (q.scale[0] || q.scale[1] || q.scale[2]) {
+        tails.alloc((size_t) 4*E);
+        const float * s[3];
+        int64_t       n[3];
+        for (int j = 0; j < 3; ++j) {
+            s[j] = q.scale[j] ? (const float *) q.scale[j]->data : nullptr;
+            n[j] = q.scale[j] ? ggml_nelements(q.scale[j]) : 0;
+        }
+        basalt_mmqp_tails_kernel<<<(E + 255)/256, 256, 0, stream>>>(s[0], n[0], s[1], n[1], s[2], n[2], E,
+            (float4 *) tails.get());
+        CUDA_CHECK(cudaGetLastError());
+        tail = tails.get();
     }
-    ggml_cuda_pool_alloc<char>    sort_scratch(ctx.pool(), bk::moe_sort_scratch((int) P, E));
-    ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
-    ggml_cuda_pool_alloc<int32_t> tok(ctx.pool(), P);
-    ggml_cuda_pool_alloc<int32_t> dst(ctx.pool(), P);
-    ggml_cuda_pool_alloc<int32_t> row_expert(ctx.pool(), P);
-    bk::moe_sort(idp, T, K, E, sort_scratch.get(), bounds.get(), tok.get(), dst.get(), row_expert.get(), stream);
-
-    // the activations as q8_1 rows in expert order, for the gate's type (Basalt's prepare_products)
-    ggml_cuda_pool_alloc<char> xq(ctx.pool(), mmqp::q8_bytes(P, N));
-    mmqp::quantize((const float *) x->data, tok.get(), xq.get(), (int) q.L.type_g, N, N, P, stream);
-    ggml_cuda_pool_alloc<int32_t> ident(ctx.pool(), P);
-    mmqp::iota(ident.get(), P, stream);
 
     basalt_mmqp_product prod[3];
     const int n_prod = basalt_mmqp_plan(q.L, prod);
     const char * w0 = (const char *) G->data;
-    ggml_cuda_pool_alloc<float> gu(ctx.pool(), (size_t) P*2*FF);
-    ggml_cuda_pool_alloc<char>  hq(ctx.pool(), mmqp::q8_bytes(P, FF));
-    for (int k = 0; k < n_prod; ++k) {
-        const basalt_mmqp_product & b = prod[k];
-        if (b.from_h) {
-            // the tail-scaled SwiGLU over the GU rows, then H as q8_1 rows for the down product's type
-            ggml_cuda_pool_alloc<float> tails(ctx.pool());
-            const float * tail = nullptr;
-            if (q.scale[0] || q.scale[1] || q.scale[2]) {
-                tails.alloc((size_t) 4*E);
-                const float * s[3];
-                int64_t       n[3];
-                for (int j = 0; j < 3; ++j) {
-                    s[j] = q.scale[j] ? (const float *) q.scale[j]->data : nullptr;
-                    n[j] = q.scale[j] ? ggml_nelements(q.scale[j]) : 0;
-                }
-                basalt_mmqp_tails_kernel<<<(E + 255)/256, 256, 0, stream>>>(s[0], n[0], s[1], n[1], s[2], n[2], E,
-                    (float4 *) tails.get());
-                CUDA_CHECK(cudaGetLastError());
-                tail = tails.get();
-            }
-            ggml_cuda_pool_alloc<float> h(ctx.pool(), (size_t) P*FF);
-            mmqp::SwigluForm form;
-            form.row_expert = row_expert.get();
-            mmqp::swiglu(gu.get(), h.get(), P, FF, false, stream, tail, bounds.get(), E, form);
-            mmqp::quantize(h.get(), nullptr, hq.get(), (int) q.L.type_d, FF, FF, P, stream);
+
+    for (int t0 = 0; t0 < T; t0 += TP) {
+        const int     Tt = std::min(TP, T - t0);
+        const int64_t P  = (int64_t) K*Tt;
+
+        // the piece's router choices as [Tt][K] rows (moe_sort's input)
+        const int32_t * idp = (const int32_t *) ((const char *) ids->data + (size_t) t0*ids->nb[1]);
+        ggml_cuda_pool_alloc<int32_t> ids_rows(ctx.pool());
+        if (ids->nb[1] != (size_t) K*sizeof(int32_t)) {
+            ids_rows.alloc(P);
+            CUDA_CHECK(cudaMemcpy2DAsync(ids_rows.get(), K*sizeof(int32_t), idp, ids->nb[1], K*sizeof(int32_t), Tt,
+                cudaMemcpyDeviceToDevice, stream));
+            idp = ids_rows.get();
         }
-        mmqp::Product pr;
-        pr.w            = w0 + b.w_off;
-        pr.type         = (int) b.type;
-        pr.w_rows       = b.w_rows;
-        pr.w_cols       = b.w_cols;
-        pr.expert_bytes = (size_t) b.expert_bytes;
-        pr.n            = E;
-        pr.xq           = b.from_h ? (const void *) hq.get() : (const void *) xq.get();
-        pr.bounds       = bounds.get();
-        pr.ids          = b.from_h ? dst.get() : ident.get();
-        pr.total_rows   = P;
-        pr.max_rows     = T;
-        pr.dst          = b.from_h ? (float *) m.down->data : gu.get() + b.dst_col;
-        pr.ld_dst       = b.ld_dst;
-        mctx.run(pr, stream);
+        ggml_cuda_pool_alloc<char>    sort_scratch(ctx.pool(), bk::moe_sort_scratch((int) P, E));
+        ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
+        ggml_cuda_pool_alloc<int32_t> tok(ctx.pool(), P);
+        ggml_cuda_pool_alloc<int32_t> dst(ctx.pool(), P);
+        ggml_cuda_pool_alloc<int32_t> row_expert(ctx.pool(), P);
+        bk::moe_sort(idp, Tt, K, E, sort_scratch.get(), bounds.get(), tok.get(), dst.get(), row_expert.get(), stream);
+
+        // the piece's activations as q8_1 rows in expert order, for the gate's type (Basalt's prepare_products)
+        ggml_cuda_pool_alloc<char> xq(ctx.pool(), mmqp::q8_bytes(P, N));
+        mmqp::quantize((const float *) x->data + (size_t) t0*N, tok.get(), xq.get(), (int) q.L.type_g, N, N, P, stream);
+        ggml_cuda_pool_alloc<int32_t> ident(ctx.pool(), P);
+        mmqp::iota(ident.get(), P, stream);
+
+        ggml_cuda_pool_alloc<float> gu(ctx.pool(), (size_t) P*2*FF);
+        ggml_cuda_pool_alloc<char>  hq(ctx.pool(), mmqp::q8_bytes(P, FF));
+        float * down_rows = (float *) m.down->data + (size_t) t0*K*N;
+        for (int k = 0; k < n_prod; ++k) {
+            const basalt_mmqp_product & b = prod[k];
+            if (b.from_h) {
+                // the tail-scaled SwiGLU over the GU rows, then H as q8_1 rows for the down product's type
+                ggml_cuda_pool_alloc<float> h(ctx.pool(), (size_t) P*FF);
+                mmqp::SwigluForm form;
+                form.row_expert = row_expert.get();
+                mmqp::swiglu(gu.get(), h.get(), P, FF, false, stream, tail, bounds.get(), E, form);
+                mmqp::quantize(h.get(), nullptr, hq.get(), (int) q.L.type_d, FF, FF, P, stream);
+            }
+            mmqp::Product pr;
+            pr.w            = w0 + b.w_off;
+            pr.type         = (int) b.type;
+            pr.w_rows       = b.w_rows;
+            pr.w_cols       = b.w_cols;
+            pr.expert_bytes = (size_t) b.expert_bytes;
+            pr.n            = E;
+            pr.xq           = b.from_h ? (const void *) hq.get() : (const void *) xq.get();
+            pr.bounds       = bounds.get();
+            pr.ids          = b.from_h ? dst.get() : ident.get();
+            pr.total_rows   = P;
+            pr.max_rows     = Tt;
+            pr.dst          = b.from_h ? down_rows : gu.get() + b.dst_col;
+            pr.ld_dst       = b.ld_dst;
+            mctx.run(pr, stream);
+        }
     }
 }
 

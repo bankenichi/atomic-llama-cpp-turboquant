@@ -1468,3 +1468,13 @@ synchronizations) and the change for P9's largest part, and design e's chain gra
 - Round K, the work without the card (designs c, d, b, e's rule, a's additions; commits a3b15af19 and 18b087c9a to
   4aba93b40): [`reviews/2026-12-basalt-port-round-k-cpu--claude-sonnet-5.5.md`](reviews/2026-12-basalt-port-round-k-cpu--claude-sonnet-5.5.md).
   No blockers, 3 should-fix, 11 minor, 6 notes. What was done with each finding is listed below it as the fixes land.
+  - S1 (the `mmqprompt` walk's pool buffers had no bound): fixed. The walk runs in pieces of the chunk's tokens whose
+    pool buffers stay under a cap (`basalt_mmqp_piece_tokens`; 512 MiB by default, `GGML_CUDA_BASALT_MMQP_MIB` sets
+    another, 0 for none): the whole chunk when it fits (a 4,096-token chunk of the 35B-A3B's experts takes 296 MB),
+    else halves, then quarters (a 16k chunk runs as four pieces of 4,096). Each piece is the same walk on its own
+    tokens, so the results do not depend on the cut. A cap below a 17-token piece leaves the chunk on ggml-cuda's MMQ
+    (reason `pool`). CPU test: `test_pieces` in `test-basalt-mmq-prompt` (the byte count by hand, the pieces).
+  - S2 (`fits` checked for other rows than the plan runs): fixed. `basalt_mmqp_plan_fits` asks Basalt's `mmq::fits`
+    for each planned product with the rows it runs. CPU test `test_plan_fits`: n_ff = 192 with adjacent gate and up
+    rows, on a card with only MMQ's fallback tiles (rows not a multiple of 128): the first version's check said yes for
+    the 384-row product that runs; the fixed one refuses it.
