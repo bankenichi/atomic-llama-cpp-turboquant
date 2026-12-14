@@ -2169,9 +2169,57 @@ of the copies: +2.7 % at 16k, nothing at 64k) puts both behind the kernel work.
 Next: the runs still waiting above; the Qwen4 chains (P7, P3, P6), design b's glue (q4_0 first), design a's step 2
 (P14 and the stream synchronizations), P12; design d2 when the kernels have shrunk, as the orchestrator decides.
 
+## Round B: the card budget and the elastic KV
+
+Basalt's virtual memory layer (`core/vmm.cpp`, unchanged) under two arenas and a manager, rewritten as glue
+(`src/basalt/PORTED.md`, round B; inventory entry `elastic-kv`). Opt-in: `--kv-elastic`, with `--vram-reserve-mib N`
+(default 1,024) for the VRAM left to other programs. Code in 2dfc62575 (port) and 961ab8298 (glue); not yet run on the
+card.
+
+Decisions, one line each:
+
+- The KV starts at Basalt's floor (32,768 cells) and only `prepare` grows it, by Basalt's step (16,384 cells), when the
+  ubatches need cells: never the whole `-c` up front (the owner's correction).
+- The cells come from the free VRAM above the reserve first, then from the MoE cache's first slots (Basalt's
+  segmented arena gives up its front); those slots leave the LRU and the loans.
+- Release only through `llama_elastic_trim(ctx, n_keep)`, at Basalt's `slot_kv_trim` points: the KV keeps
+  `max(n_keep, cells in use) + step` (the floor when nothing is kept).
+- The cache takes released VRAM back at once and refills it with the layer's most used experts (Basalt's
+  `cache_regrow_side`).
+- The front the cache can give is the unbacked KV plus the reserve, rounded to granules (Basalt's `kv_tail_bytes`;
+  headroom 0 for one session).
+- Elastic needs one KV stream, flash attention, no SWA, no turbo KV, no KV host tail and one buffer type; otherwise a
+  warning and the whole KV.
+- The MoE cache must be one cached group on the KV's device; otherwise the KV still grows, from free VRAM only.
+- `LLAMA_ELASTIC_KV_FLOOR` and `LLAMA_ELASTIC_KV_STEP` change the floor and step for tests only; Basalt's values are
+  the defaults until a measured row says otherwise.
+
+The glue the fork needs that Basalt lacks (Basalt serves one session per card with no context shift):
+
+- **Context shift.** On a hybrid model (qwen4exp) the server's shift rebuilds the cache from the retained tokens, and
+  the server trims to them. An in-place shift on an attention-only model leaves the cells after the hole in place, so
+  it gives nothing back; its graph shifts only the backed cells.
+- **The server's slot erase and prompt-cache truncation.** A slot erase trims to the floor. A request whose prompt
+  diverges from the cached tokens trims to the new prompt's length (Basalt's `release_room` keeps n plus a window).
+- **Several server slots.** They need a unified KV (one stream); the trim keeps every cell in use, so one slot's trim
+  never takes another slot's cells.
+- **Slot save and restore.** A restored sequence or a whole restored state backs its cells before they are written.
+
+Rows owed (jobs ready: `rb_kld`, then `rb_rows`):
+
+| Row | Fixed cache | Elastic KV | Basalt |
+|---|---|---|---|
+| KLD against the whole KV, 8,192 tokens, the KV growing three times (test floor and step) and at Basalt's floor | (base) | run owed | |
+| conv fixture at 512k, daily configuration: first, warm, card peak, desktop share | run owed | run owed | run owed |
+| conv fixture at 64k | run owed | run owed | |
+| 64k document, then conv decode | run owed | run owed | run owed |
+| a conversation growing past the floor to 160k: step time and hit rate by window | run owed | run owed | |
+| the same conversation after compression: steps until the hit rate recovers | run owed | run owed | |
+
 ## Not yet ported
 
-- **Round B:** the VRAM budget (`--vram-reserve-mib`), the adaptive tier with heat swaps and its bus budget, elastic KV.
+- **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see
+  above).
 - **Round C:** the draft window and the device-side stop of the draft rule (the host-side rule is in: `--spec-draft-cum`),
   vision lending, parked conversations.
 
