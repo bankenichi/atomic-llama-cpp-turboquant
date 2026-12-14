@@ -1118,6 +1118,8 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    // the hyper-connection read's row-scale copies are keyed by matrix address (basalt-hc.cuh)
+    ggml_cuda_basalt_hc_forget(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 

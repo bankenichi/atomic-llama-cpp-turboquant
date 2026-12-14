@@ -511,6 +511,7 @@ basalt-hcmix	ggml/src/ggml-cpu/ops.h	(file)	\bggml_compute_forward_hc_mix\b	1	re
 basalt-hcmix	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	basalt-hc\.cuh	1	required	include of the hc read glue
 basalt-hcmix	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml_cuda_basalt_hc_mix\(ctx, dst\)	1	required	the op on Basalt's hc_fp8_mix_read
 basalt-hcmix	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op	ggml_cuda_basalt_hc_mix_supported	1	required	CUDA takes the op only with GGML_CUDA_BASALT_ON=hcmix at the compiled shape
+basalt-hcmix	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_buffer_free_buffer	ggml_cuda_basalt_hc_forget	1	required	a freed CUDA buffer drops the hc read's row-scale copies keyed by addresses inside it
 basalt-hcmix	src/llama-graph.h	(file)	\bLLM_FUSED_OP_HC_MIX\b	1	required	
 basalt-hcmix	src/llama-cparams.h	(file)	\bfused_hc_mix\b	1	required	
 basalt-hcmix	src/llama-context.cpp	(file)	\bllm_fused_op_hc_mix_probe\b	2	required	the fused read is probed like the other fused ops

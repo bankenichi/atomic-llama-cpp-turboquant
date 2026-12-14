@@ -19,3 +19,7 @@
 
 bool ggml_cuda_basalt_hc_mix_supported(const ggml_tensor * op, int cc);
 void ggml_cuda_basalt_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Drops the row-scale copies of the matrices (or scales) inside [base, base + size): called when a CUDA buffer is
+// freed, so a matrix loaded later at one of those addresses is registered again with its own scales
+void ggml_cuda_basalt_hc_forget(const void * base, size_t size);

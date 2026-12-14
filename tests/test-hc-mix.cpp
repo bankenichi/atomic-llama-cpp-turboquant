@@ -300,6 +300,33 @@ std::vector<float> slice(const problem & p, const std::vector<float> & all, int6
     return res;
 }
 
+// where two results of T tokens differ, plane by plane: elements that differ, the largest difference, the first one
+void report_diff(const problem & p, int64_t T, const std::vector<float> & a, const std::vector<float> & b) {
+    const int64_t H = p.H, hc = p.hc, D = hc*H;
+    const struct { const char * name; int64_t off, n, per_token; } planes[] = {
+        { "streams", 0, T*D, D }, { "mixed", T*D, T*H, H }, { "inject", T*(D + H), T*hc, hc },
+    };
+    for (const auto & pl : planes) {
+        int64_t n_diff = 0, first = -1;
+        double max_d = 0.0;
+        for (int64_t i = 0; i < pl.n; ++i) {
+            const float x = a[pl.off + i], y = b[pl.off + i];
+            if (memcmp(&x, &y, sizeof(float)) != 0) {
+                if (first < 0) {
+                    first = i;
+                }
+                ++n_diff;
+                max_d = std::max(max_d, (double) std::fabs(x - y));
+            }
+        }
+        if (n_diff > 0) {
+            fprintf(stderr, "    %s: %lld of %lld differ, max %.3g, first at token %lld element %lld (%.9g against %.9g)\n",
+                    pl.name, (long long) n_diff, (long long) pl.n, max_d, (long long) (first / pl.per_token),
+                    (long long) (first % pl.per_token), a[pl.off + first], b[pl.off + first]);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -380,12 +407,34 @@ int main() {
                     c.inject ? "inject" : "no inject");
             ok = compare(what, p, c.T, c.inject, g, ref, lim, wst) && ok;
             if (c.T == 16) {
+                // the same window twice gives the same bits
+                const std::vector<float> g2 = run_op(gpu, p, 0, c.T, c.write, c.inject);
+                if (g2 != g) {
+                    fprintf(stderr, "gpu: the 16-token window differs between two runs\n");
+                    report_diff(p, c.T, g2, g);
+                    ok = false;
+                }
                 // a token's bits do not depend on its window
                 for (int64_t t = 0; t < c.T; ++t) {
                     const std::vector<float> alone = run_op(gpu, p, t, 1, c.write, c.inject);
-                    if (alone != slice(p, g, t, 1)) {
+                    const std::vector<float> in_window = slice(p, g, t, 1);
+                    if (alone != in_window) {
                         fprintf(stderr, "gpu: token %lld of the 16-token window differs from the token alone\n",
                                 (long long) t);
+                        report_diff(p, 1, alone, in_window);
+                        ok = false;
+                    }
+                }
+                // a window of 17 (two up tiles of 16 columns): its tokens 14 to 16 against the 16-token window and
+                // the token alone
+                const problem p17 = make_problem(2048, 4, 256, 17, 200);
+                const std::vector<float> g17 = run_op(gpu, p17, 0, 17, c.write, c.inject);
+                for (int64_t t = 14; t < 17; ++t) {
+                    const std::vector<float> alone = run_op(gpu, p17, t, 1, c.write, c.inject);
+                    if (alone != slice(p17, g17, t, 1)) {
+                        fprintf(stderr, "gpu: token %lld of a 17-token window differs from the token alone\n",
+                                (long long) t);
+                        report_diff(p17, 1, alone, slice(p17, g17, t, 1));
                         ok = false;
                     }
                 }

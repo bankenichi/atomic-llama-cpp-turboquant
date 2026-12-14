@@ -9,6 +9,7 @@
 
 bool ggml_cuda_basalt_hc_mix_supported(const ggml_tensor *, int) { return false; }
 void ggml_cuda_basalt_hc_mix(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("hc read: not built"); }
+void ggml_cuda_basalt_hc_forget(const void *, size_t) {}
 
 #else
 
@@ -89,6 +90,23 @@ static void hc_register(const ggml_tensor * w, const ggml_tensor * s, cudaStream
     hc_scales_to_bf16<<<(unsigned) ((rows + 255)/256), 256, 0, stream>>>((const float *) s->data, c.bf16, (int) rows);
     CUDA_CHECK(cudaGetLastError());
     bk::hc_fp8_mix_register(w->data, (const std::uint8_t *) w->data, c.bf16);
+}
+
+void ggml_cuda_basalt_hc_forget(const void * base, size_t size) {
+    const auto inside = [&](const void * p) {
+        return (const char *) p >= (const char *) base && (const char *) p < (const char *) base + size;
+    };
+    std::lock_guard<std::mutex> lock(g_hc_mu);
+    for (auto it = g_hc_copies.begin(); it != g_hc_copies.end();) {
+        if (inside(it->first) || inside(it->second.scales_src)) {
+            // Basalt's registry keeps its entry for this address until hc_register registers the next matrix there
+            // (every read registers first), so the copy is not read after this
+            CUDA_CHECK(cudaFree(it->second.bf16));
+            it = g_hc_copies.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void ggml_cuda_basalt_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
