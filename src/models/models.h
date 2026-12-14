@@ -3200,6 +3200,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     // the table's rows of tokens known before their decode (a draft's anchor and drafts), read in the background
     void prefetch_next(const llama_ubatch & next, const llama_kv_cache * kv, uint32_t i_first) const override;
 
+    // Basalt's GDN window on every GDN layer's device (ggml_gdn_commit, ggml_gdn_window)
+    bool gdn_basalt_supported(const llama_cparams & cparams) const override;
+
     // of idx, the rows whose background reads prefetch_next has not got under way since the last call; forgets the rest
     // (a verify takes its rows, what is left belongs to drafts it rejected)
     std::vector<int32_t> take_unread(const std::vector<int32_t> & idx) const;

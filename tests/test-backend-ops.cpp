@@ -6681,6 +6681,117 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GDN_COMMIT and GGML_OP_GDN_WINDOW (Basalt's GDN window on its own state rows): the commit of up to n_pend
+// pending tokens, the window over n_seq_tokens new ones, and then the rows it leaves (a second commit of every pending
+// token, the pending area itself), all in the output so that the state and pending writes are compared too
+struct test_gdn_window : public test_case {
+    const int64_t h_k;
+    const int64_t h_v;
+    const int64_t n_embd;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int64_t n_pend;
+    const bool    keep;
+    const bool    silu;
+
+    static constexpr int64_t S = 128;
+
+    std::string vars() override {
+        return VARS_TO_STR8(h_k, h_v, n_embd, n_seq_tokens, n_seqs, n_pend, keep, silu);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_WINDOW";   // the output is the concat of what the window and the commits leave
+    }
+
+    double max_nmse_err() override {
+        // longer windows run Basalt's prompt recurrence: q and k rounded to BF16, the chunks on the tensor cores
+        return n_seq_tokens > 16 ? 1e-4 : 1e-6;
+    }
+
+    test_gdn_window(int64_t h_k = 16, int64_t h_v = 32, int64_t n_embd = 2048, int64_t n_seq_tokens = 4,
+            int64_t n_seqs = 1, int64_t n_pend = 4, bool keep = true, bool silu = false)
+        : h_k(h_k), h_v(h_v), n_embd(n_embd), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), n_pend(n_pend), keep(keep),
+          silu(silu) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t C  = (2*h_k + h_v)*S;
+        const int64_t vd = h_v*S;
+        const int64_t T  = n_seq_tokens*n_seqs;
+
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S*S*h_v + 3*C, n_seqs);
+        ggml_set_name(s, "s");
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pend*(2*C + 2*h_v), n_seqs);
+        ggml_set_name(r, "r");
+        ggml_tensor * rep_n = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(rep_n, "rep_n");
+
+        ggml_tensor * c = ggml_gdn_commit(ctx, s, r, rep_n, S, h_k, h_v);
+        ggml_set_name(c, "commit");
+
+        ggml_tensor * qkv    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_seq_tokens, n_seqs);
+        ggml_tensor * z      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, vd, T);
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
+        ggml_tensor * conv_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+        ggml_tensor * w_a    = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_embd, h_v);
+        ggml_tensor * w_b    = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_embd, h_v);
+        ggml_tensor * dt     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_v);
+        ggml_tensor * a      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_v);
+        ggml_tensor * gamma  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
+        ggml_set_name(qkv, "qkv");
+        ggml_set_name(z, "z");
+        ggml_set_name(x, "x");
+        ggml_set_name(conv_w, "conv_w");
+        ggml_set_name(w_a, "w_alpha");
+        ggml_set_name(w_b, "w_beta");
+        ggml_set_name(dt, "dt");
+        ggml_set_name(a, "a");
+        ggml_set_name(gamma, "gamma");
+
+        ggml_tensor * y = ggml_gdn_window(ctx, c, qkv, z, x, conv_w, w_a, w_b, dt, a, gamma, 1e-6f, silu, keep);
+        ggml_set_name(y, "y");
+
+        // after the window (the concat reads its first source's graph first): every pending token committed
+        ggml_tensor * rep_all = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(rep_all, "rep_all");
+        ggml_tensor * c2 = ggml_gdn_commit(ctx, s, r, rep_all, S, h_k, h_v);
+        ggml_set_name(c2, "commit_after");
+
+        ggml_tensor * out = ggml_concat(ctx, ggml_reshape_1d(ctx, y, ggml_nelements(y)),
+                ggml_reshape_1d(ctx, c2, ggml_nelements(c2)), 0);
+        out = ggml_concat(ctx, out, ggml_reshape_1d(ctx, r, ggml_nelements(r)), 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;   // the commits and the reshapes are views of s and r
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "rep_n" || name == "rep_all") {
+                std::vector<int32_t> v(n_seqs);
+                for (int64_t i = 0; i < n_seqs; ++i) {
+                    // the first commit: each row a different count; the second: the window's tokens when kept
+                    v[i] = name == "rep_n" ? (int32_t) ((i + 1) % (n_pend + 1)) : (keep ? (int32_t) n_seq_tokens : 0);
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int32_t));
+            } else if (name == "r") {
+                init_tensor_uniform(t, -0.1f, 0.1f);
+            } else if (name == "w_alpha" || name == "w_beta") {
+                init_tensor_uniform(t, -0.02f, 0.02f);
+            } else if (name == "a") {
+                init_tensor_uniform(t, -2.0f, -0.05f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -18942,6 +19053,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 64, 2, 3, false, false, 4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 37, 3, 3, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 16, 2, 1, false, false, 3));
+    // Basalt's GDN window and commit (h_k, h_v, n_embd, tokens, rows, pending, keep, silu): the verify windows of the
+    // conv decode row (4 pending), a token without rollback, the longest decode window, prompt chunks
+    test_cases.emplace_back(new test_gdn_window(16, 32, 2048,   4, 1, 4, true));
+    test_cases.emplace_back(new test_gdn_window(16, 32, 2048,   2, 2, 4, true));
+    test_cases.emplace_back(new test_gdn_window(16, 32, 2048,   1, 1, 4, false));
+    test_cases.emplace_back(new test_gdn_window(16, 32, 2048,   3, 1, 4, false, true));
+    test_cases.emplace_back(new test_gdn_window(16, 32, 2048,   1, 1, 1, false));
+    test_cases.emplace_back(new test_gdn_window(16, 32, 2048,  16, 1, 4, false));
+    test_cases.emplace_back(new test_gdn_window(16, 32, 2048,  64, 1, 4, false));
+    test_cases.emplace_back(new test_gdn_window(16, 32, 2048, 300, 2, 4, false));
+    test_cases.emplace_back(new test_gdn_window(16, 48, 2560,   4, 1, 4, true));
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));

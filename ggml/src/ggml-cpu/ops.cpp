@@ -12587,6 +12587,233 @@ void ggml_compute_forward_hc_mix(
     }
 }
 
+// ggml_compute_forward_gdn_commit, ggml_compute_forward_gdn_window: the reference of Basalt's GDN decode window and
+// its commit (gdn_window.hpp, gdn_window.cu, gdn_commit.cuh), one thread, in the kernels' order of operations where
+// it matters (each per-head sum here is one sum, the kernels' are partial sums added up)
+
+struct gdn_geom {
+    int64_t S, h_k, h_v, C, n_pend;
+};
+
+static gdn_geom gdn_geom_of(const ggml_tensor * commit) {
+    gdn_geom g;
+    g.S      = ggml_get_op_params_i32(commit, 0);
+    g.h_k    = ggml_get_op_params_i32(commit, 1);
+    g.h_v    = ggml_get_op_params_i32(commit, 2);
+    g.C      = (2*g.h_k + g.h_v)*g.S;
+    g.n_pend = commit->src[1]->ne[0] / (2*g.C + 2*g.h_v);
+    return g;
+}
+
+// the pending area of a row: raw qkv [n_pend][C], conv outputs [n_pend][C], gates [n_pend][h_v], betas [n_pend][h_v]
+struct gdn_pending {
+    float * qkv, * h, * gate, * beta;
+};
+
+static gdn_pending gdn_pending_of(float * r, const gdn_geom & g) {
+    gdn_pending p;
+    p.qkv  = r;
+    p.h    = r + g.n_pend*g.C;
+    p.gate = r + 2*g.n_pend*g.C;
+    p.beta = p.gate + g.n_pend*g.h_v;
+    return p;
+}
+
+// history <- the last 3 of [history | qkv_0 .. qkv_{n-1}] (history [C][3], qkv rows of C)
+static void gdn_conv_advance(float * hist, const float * qkv, int64_t C, int64_t n) {
+    for (int64_t c = 0; c < C; ++c) {
+        float seq[3];
+        for (int64_t j = 0; j < 3; ++j) {
+            const int64_t src = n + j;
+            seq[j] = src < 3 ? hist[c*3 + src] : qkv[(src - 3)*C + c];
+        }
+        for (int64_t j = 0; j < 3; ++j) {
+            hist[c*3 + j] = seq[j];
+        }
+    }
+}
+
+// one token of value head hd on the state st ([S rows][h_v][S cols]): the delta rule, and the output o (q != NULL)
+static void gdn_step(float * st, const gdn_geom & g, int64_t hd, const float * k, const float * v, const float * q,
+        float gate, float beta, float * o) {
+    const int64_t S = g.S;
+    const float   e = expf(gate);
+    for (int64_t col = 0; col < S; ++col) {
+        float kv = 0.0f;
+        for (int64_t row = 0; row < S; ++row) {
+            kv += st[(row*g.h_v + hd)*S + col]*k[row];
+        }
+        const float delta = (v[col] - e*kv)*beta;
+        float acc = 0.0f;
+        for (int64_t row = 0; row < S; ++row) {
+            float & s = st[(row*g.h_v + hd)*S + col];
+            s = e*s + k[row]*delta;
+            if (q) {
+                acc += s*q[row];
+            }
+        }
+        if (o) {
+            o[col] = acc / sqrtf((float) S);
+        }
+    }
+}
+
+// the commit of the first n pending tokens: the conv history and the state replayed over them
+static void gdn_commit_row(float * st, float * r, const gdn_geom & g, int64_t n) {
+    n = std::min(n, g.n_pend);
+    if (n <= 0) {
+        return;
+    }
+    const gdn_pending p = gdn_pending_of(r, g);
+    gdn_conv_advance(st + g.S*g.h_v*g.S, p.qkv, g.C, n);
+    const int64_t qk = g.S*g.h_k;
+    for (int64_t hd = 0; hd < g.h_v; ++hd) {
+        const int64_t qh = hd % g.h_k;
+        for (int64_t t = 0; t < n; ++t) {
+            const float * ht = p.h + t*g.C;
+            gdn_step(st, g, hd, ht + qk + qh*g.S, ht + 2*qk + hd*g.S, nullptr, p.gate[t*g.h_v + hd], p.beta[t*g.h_v + hd], nullptr);
+        }
+    }
+}
+
+void ggml_compute_forward_gdn_commit(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * s     = dst->src[0];
+    const ggml_tensor * r     = dst->src[1];
+    const ggml_tensor * rep_n = dst->src[2];
+    if (rep_n == nullptr) {
+        return;
+    }
+    const gdn_geom g = gdn_geom_of(dst);
+    for (int64_t i = 0; i < s->ne[1]; ++i) {
+        gdn_commit_row((float *) ((char *) s->data + i*s->nb[1]), (float *) ((char *) r->data + i*r->nb[1]), g,
+                ((const int32_t *) rep_n->data)[i]);
+    }
+}
+
+void ggml_compute_forward_gdn_window(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * c      = dst->src[0];
+    const ggml_tensor * qkv    = dst->src[1];
+    const ggml_tensor * z      = dst->src[2];
+    const ggml_tensor * x      = dst->src[3];
+    const ggml_tensor * conv_w = dst->src[4];
+    const ggml_tensor * w_a    = dst->src[5];
+    const ggml_tensor * w_b    = dst->src[6];
+    const ggml_tensor * dt     = dst->src[7];
+    const ggml_tensor * a      = dst->src[8];
+    const ggml_tensor * gamma  = dst->src[9];
+    const ggml_tensor * s      = c->src[0];
+    const ggml_tensor * r      = c->src[1];
+
+    const float eps  = ggml_get_op_params_f32(dst, 0);
+    const bool  silu = ggml_get_op_params_i32(dst, 1) != 0;
+    const bool  keep = ggml_get_op_params_i32(dst, 2) != 0;
+
+    const gdn_geom g = gdn_geom_of(c);
+    const int64_t S = g.S, C = g.C, h_v = g.h_v, vd = h_v*S, qk = S*g.h_k;
+    const int64_t T      = qkv->ne[1];
+    const int64_t n_seqs = qkv->ne[2];
+    const int64_t n_embd = x->ne[0];
+
+    std::vector<float> hb(T*C), al(T*h_v), be(T*h_v), o(S), tmp_state;
+
+    for (int64_t i = 0; i < n_seqs; ++i) {
+        float       * st  = (float *) ((char *) s->data + i*s->nb[1]);
+        float       * rr  = (float *) ((char *) r->data + i*r->nb[1]);
+        const float * xq  = (const float *) qkv->data + i*T*C;
+        const float * zz  = (const float *) z->data   + i*T*vd;
+        const float * xx  = (const float *) x->data   + i*T*n_embd;
+        float       * y   = (float *) dst->data + i*T*vd;
+        float       * hist = st + S*h_v*S;
+
+        // conv + SiLU of every channel, then the q and k heads L2-normalized
+        for (int64_t ch = 0; ch < C; ++ch) {
+            const float * w = (const float *) conv_w->data + ch*4;
+            for (int64_t t = 0; t < T; ++t) {
+                float acc = 0.0f;
+                for (int64_t j = 0; j < 4; ++j) {
+                    const int64_t src = t + j;
+                    acc += w[j]*(src < 3 ? hist[ch*3 + src] : xq[(src - 3)*C + ch]);
+                }
+                hb[t*C + ch] = acc / (1.0f + expf(-acc));
+            }
+        }
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t hh = 0; hh < 2*g.h_k; ++hh) {
+                float * v = hb.data() + t*C + hh*S;
+                float ss = 0.0f;
+                for (int64_t k = 0; k < S; ++k) {
+                    ss += v[k]*v[k];
+                }
+                const float sc = 1.0f / sqrtf(ss + eps);
+                for (int64_t k = 0; k < S; ++k) {
+                    v[k] *= sc;
+                }
+            }
+        }
+
+        // the gates
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t hd = 0; hd < h_v; ++hd) {
+                const ggml_bf16_t * wa = (const ggml_bf16_t *) ((const char *) w_a->data + hd*w_a->nb[1]);
+                const ggml_bf16_t * wb = (const ggml_bf16_t *) ((const char *) w_b->data + hd*w_b->nb[1]);
+                float u = 0.0f, v = 0.0f;
+                for (int64_t k = 0; k < n_embd; ++k) {
+                    u += GGML_BF16_TO_FP32(wa[k])*xx[t*n_embd + k];
+                    v += GGML_BF16_TO_FP32(wb[k])*xx[t*n_embd + k];
+                }
+                const float gg = u + ((const float *) dt->data)[hd];
+                const float sp = gg > 20.0f ? gg : log1pf(expf(gg));
+                al[t*h_v + hd] = sp*((const float *) a->data)[hd];
+                be[t*h_v + hd] = 1.0f / (1.0f + expf(-v));
+            }
+        }
+
+        // the recurrence: on a copy of the state when the tokens stay pending, else on the state
+        float * sw = st;
+        if (keep) {
+            tmp_state.assign(st, st + S*h_v*S);
+            sw = tmp_state.data();
+        }
+        for (int64_t hd = 0; hd < h_v; ++hd) {
+            const int64_t qh = hd % g.h_k;
+            for (int64_t t = 0; t < T; ++t) {
+                const float * ht = hb.data() + t*C;
+                gdn_step(sw, g, hd, ht + qk + qh*S, ht + 2*qk + hd*S, ht + qh*S, al[t*h_v + hd], be[t*h_v + hd], o.data());
+                float ss = 0.0f;
+                for (int64_t col = 0; col < S; ++col) {
+                    ss += o[col]*o[col];
+                }
+                const float sc = 1.0f / sqrtf(ss / (float) S + eps);
+                for (int64_t col = 0; col < S; ++col) {
+                    const float zv  = zz[t*vd + hd*S + col];
+                    const float act = silu ? zv / (1.0f + expf(-zv)) : 1.0f / (1.0f + expf(-zv));
+                    y[t*vd + hd*S + col] = o[col]*sc*((const float *) gamma->data)[col]*act;
+                }
+            }
+        }
+
+        if (keep) {
+            const gdn_pending p = gdn_pending_of(rr, g);
+            memcpy(p.qkv,  xq,        T*C*sizeof(float));
+            memcpy(p.h,    hb.data(), T*C*sizeof(float));
+            memcpy(p.gate, al.data(), T*h_v*sizeof(float));
+            memcpy(p.beta, be.data(), T*h_v*sizeof(float));
+        } else {
+            gdn_conv_advance(hist, xq, C, T);
+        }
+    }
+}
+
 // ggml_compute_forward_top_k_mask
 
 void ggml_compute_forward_top_k_mask(

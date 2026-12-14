@@ -471,6 +471,9 @@ extern "C" {
 
         GGML_OP_HC_MIX, // appended last so the existing op numbers do not move
 
+        GGML_OP_GDN_COMMIT, // appended last so the existing op numbers do not move
+        GGML_OP_GDN_WINDOW,
+
         GGML_OP_COUNT,
     };
 
@@ -2812,6 +2815,51 @@ extern "C" {
             struct ggml_tensor  * s_up,
             struct ggml_tensor  * w_inj,
             float                 eps);
+
+    // A gated delta-net (GDN) layer between its projections on states in Basalt's layout (Basalt's decode window and
+    // its commit, gdn_window.hpp): the window never writes the state of the tokens it keeps pending, the next window's
+    // commit replays the ones that were accepted.
+    //
+    //   s:     f32 [S*S*h_v + 3*C, n_seqs] rows: the state [key S][h_v][value S], then the conv history [C][3]
+    //   r:     f32 [n_pend*(2*C + 2*h_v), n_seqs] rows, the pending tokens: raw qkv [n_pend][C], conv outputs (q and k
+    //          L2-normalized) [n_pend][C], gates [n_pend][h_v], betas [n_pend][h_v]
+    //   rep_n: i32 [n_seqs], the pending tokens of each row to commit; NULL: none
+    //
+    // C = (2*h_k + h_v)*S; value head h meets key head h % h_k. ggml_gdn_commit replays the first rep_n tokens into
+    // the state and the conv history, in place: the result is s.
+    GGML_API struct ggml_tensor * ggml_gdn_commit(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * rep_n,
+            int                   S,
+            int                   h_k,
+            int                   h_v);
+
+    // The window over n_seq_tokens tokens of each row from its committed state (c: a ggml_gdn_commit):
+    //   x' = silu(conv4([history | qkv]))    q, k = L2(q, k) (eps)    alpha = softplus(x . w_alpha + dt)*a
+    //   beta = sigmoid(x . w_beta)           S = e^alpha S + k (beta (v - e^alpha S^T k))^T    o = S^T q / sqrt(S)
+    //   y = o*rsqrt(mean(o^2) + eps)*gamma*act(z), act sigmoid or silu
+    // keep: the tokens stay pending in r (at most n_pend of them; the state is not written), else the state and the
+    // conv history advance over all of them.
+    //   qkv f32 [C, n_seq_tokens, n_seqs], z f32 [h_v*S, n_tokens], x f32 [n_embd, n_tokens] (the projections' input),
+    //   conv_w f32 [4, C], w_alpha and w_beta bf16 [n_embd, h_v], dt and a f32 [h_v], gamma f32 [S]
+    // result: y f32 [h_v*S, n_tokens]
+    GGML_API struct ggml_tensor * ggml_gdn_window(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * qkv,
+            struct ggml_tensor  * z,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * conv_w,
+            struct ggml_tensor  * w_alpha,
+            struct ggml_tensor  * w_beta,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * gamma,
+            float                 eps,
+            bool                  silu_gate,
+            bool                  keep);
 
     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
     //

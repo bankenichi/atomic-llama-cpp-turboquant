@@ -531,6 +531,22 @@ instantiated with node priorities. Glue, on by default since its run on the card
 off, `GGML_CUDA_SHEXP_STREAM_PRIO=0` keeps the default priority; `GGML_CUDA_GRAPH_WHY=1` logs the first changed node
 of a recapture); ledger row V2.
 
+Round K3, decode row V1, the GDN layers' middle on Basalt's window: Basalt's verify runs a GDN layer's middle around
+`gdn_window.cu`'s device code (in its persistent kernel, `mid_chain.cu`'s `k_mid`) and commits the state lazily, beside
+the next layer (`gdn_commit.cu`, `gdn_commit_lazy`), with a layer's recurrent memory in its own rows: the state, then
+the conv history, then the window's pending tokens. The fork ran 24 kernels a layer (88 us). Two ggml ops now carry
+Basalt's form (`ggml_gdn_commit`, `ggml_gdn_window`, with CPU references in `ggml-cpu/ops.cpp`). The commit folds the
+accepted tokens of the previous window (the speculative rollback's count) into the state and the conv history in place.
+The window runs the conv, the q and k L2 norms, the gates (from the hidden state and the BF16 alpha and beta rows), the
+recurrence and the gated norm. Up to 16 tokens it runs `dec_gdn_rec` and keeps its tokens pending (raw qkv, the conv
+output, gate and beta) until the next commit, so a rejected draft costs no rollback. Above 16 tokens it runs
+`dec_gdn_gates` and `gdn_recurrence` in pieces of 256 tokens on the state in place
+(`ggml/src/ggml-cuda/basalt-gdn-window.cu`). The recurrent memory takes Basalt's rows when the model supports them
+(`llama_model::gdn_basalt_supported`; qwen4exp requires replay rows of up to 16 tokens, the GDN geometry and types, and
+each layer's device taking both ops), and its state io takes the row size from the tensor. The projections (qkv + z,
+out) stay ggml's calls; Basalt's persistent kernel around them is not ported. Glue, opt-in (`LLAMA_GDN_BASALT=1`),
+because its KLD is above the floor; ledger row V1.
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -538,7 +554,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -606,5 +622,12 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-graph.h`, `src/llama-cparams.h`, `src/llama-context.cpp` | `llm_fused_op`, cparams, the probes | `LLM_FUSED_OP_HC_MIX`, `fused_hc_mix`, `auto_fhcm`, `llm_fused_op_hc_mix_probe` | the fused read is probed like the other fused ops (on where the layer's device takes it) |
 | `src/models/models.h`, `src/models/qwen4exp.cpp` | the qwen4exp graph | `hc_pending`, `hc_mix_fusable`, `build_hc_mix_fused`, `hc_flush` | the main graph's reads take the pending write (GPU layers, E4M3 hc matrices with F32 row scales); PLE, a control vector, a layer tap and `h_nextn` apply it first; the MTP graph keeps the unfused ops |
 | `tests/CMakeLists.txt` | file | `test-hc-mix` | the op against the unfused ops on the CPU, and a GPU backend that takes it against the CPU op |
+| `ggml/include/ggml.h`, `ggml/src/ggml.c` | the op enum, `GGML_OP_NAME` / `GGML_OP_SYMBOL`, the constructors | `GGML_OP_GDN_WINDOW`, `ggml_gdn_commit`, `ggml_gdn_window`, `"GDN_WINDOW"` | Basalt's GDN window and its lazy commit as two ops on Basalt's recurrent rows (ledger row V1) |
+| `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml-cpu/ops.cpp` / `.h` | `ggml_compute_forward`, `ggml_get_n_tasks`; the ops' CPU forms | `GGML_OP_GDN_COMMIT`, `ggml_compute_forward_gdn_commit`, `ggml_compute_forward_gdn_window` | the CPU references: the commit of the pending tokens, the window with its tokens kept pending or committed |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | includes, `ggml_cuda_compute_forward`, `ggml_backend_cuda_device_supports_op` | `basalt-gdn-window.cuh`, `ggml_cuda_basalt_gdn_commit`, `ggml_cuda_basalt_gdn_window`, `ggml_cuda_basalt_gdn_window_supported` | the ops on Basalt's `gdn_commit_layers`, `dec_gdn_rec` (up to 16 tokens) and `dec_gdn_gates` + `gdn_recurrence` (more; `basalt-gdn-window.cu`, glue; `GGML_CUDA_BASALT_OFF=gdnwindow` declines them) |
+| `src/llama-cparams.h`, `src/llama-context.cpp`, `src/llama-model.h`, `src/llama-model.cpp`, `src/models/models.h` | cparams, `llama_context::llama_context`, `llama_model::gdn_basalt_supported`, the hybrid memories' creation | `gdn_basalt`, `LLAMA_GDN_BASALT`, `gdn_basalt_supported(cparams)`, `cparams.gdn_basalt)` | the switch, decided before the memory is made (opt-in, `LLAMA_GDN_BASALT=1`; the model says where it can run) |
+| `src/llama-memory-recurrent.cpp` / `.h`, `src/llama-memory-hybrid.cpp` / `.h`, `src/llama-memory-hybrid-idx.cpp` / `.h` | the constructors, `state_write_data`, `state_read_data`, `clear` | `this->gdn_basalt`, `s_l[il]->nb[1]` | Basalt's rows (the state, the conv history, the pending tokens; no replay rows), the state io and clears with the tensor's row size |
+| `src/models/qwen4exp.cpp` | `build_layer_attn_linear`, `gdn_basalt_supported`, `qwen4exp_gdn_beta_alpha` | `ggml_gdn_window(`, `cparams.gdn_basalt` | the GDN layer's graph on the commit and the window, the commit before the projections (the window's kernel reads the state before its wait) |
+| `tests/test-backend-ops.cpp` | `struct test_gdn_window`, `make_test_cases_eval` | `new test_gdn_window(` | the window and the commit against the CPU (kept and committed windows of 1 to 300 tokens, two value-head widths) |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

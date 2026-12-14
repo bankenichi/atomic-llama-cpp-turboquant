@@ -5,8 +5,20 @@
 #include "llama-mmap.h"
 #include "llama-host-rows.h"
 
+#include "ggml-cpp.h"
+
 #include <algorithm>
 #include <cinttypes>
+
+// the beta and alpha matrices of a GDN layer, views of the merged one where the loader merged them (beta rows first)
+static std::pair<ggml_tensor *, ggml_tensor *> qwen4exp_gdn_beta_alpha(ggml_context * ctx, const llama_layer & layer, int64_t h_v) {
+    ggml_tensor * cat = layer.ssm_beta_alpha_cat;
+    if (cat == nullptr) {
+        return { layer.ssm_beta, layer.ssm_alpha };
+    }
+    return { ggml_view_2d(ctx, cat, cat->ne[0], h_v, cat->nb[1], 0),
+             ggml_view_2d(ctx, cat, cat->ne[0], h_v, cat->nb[1], h_v*cat->nb[1]) };
+}
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1304,6 +1316,52 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
     GGML_ASSERT(head_v_dim * num_v_heads == d_inner);
 
+    if (cparams.gdn_basalt) {
+        // Basalt's GDN window (decode row V1 of the Basalt port; llama_model::gdn_basalt_supported): the rows in Basalt's
+        // layout, the last window's accepted tokens committed first, then the window over the new tokens between the
+        // projections (conv, norms, gates, recurrence and gated norm in the op)
+        GGML_ASSERT((loras == nullptr || loras->empty()) && "Basalt's GDN window computes alpha and beta itself: no LoRA");
+        const int64_t C = head_k_dim*num_k_heads*2 + head_v_dim*num_v_heads;
+
+        ggml_tensor * s_all = mctx_cur->get_s_l(il);
+        ggml_tensor * r_all = mctx_cur->get_r_l(il);
+        GGML_ASSERT(s_all->ne[0] == head_v_dim*head_v_dim*num_v_heads + 3*C);
+
+        ggml_tensor * sv = build_rs(inp, s_all, s_all->ne[0], n_seqs);
+        ggml_tensor * rv = build_rs(inp, r_all, r_all->ne[0], n_seqs);
+
+        // the commit before the projections: the window reads the state as soon as it starts, before its programmatic
+        // wait on the kernel launched just before it
+        ggml_tensor * st = ggml_gdn_commit(ctx0, sv, rv, inp->has_rep ? inp->rep_n : nullptr,
+                (int) head_k_dim, (int) num_k_heads, (int) num_v_heads);
+        cb(st, "gdn_commit", il);
+        ggml_build_forward_expand(gf, st);
+
+        auto qkvz = build_qkvz(cur, il);
+        ggml_tensor * qkv = qkvz.first;
+        ggml_tensor * z   = qkvz.second;
+        if (!ggml_is_contiguous(qkv)) {
+            qkv = ggml_reshape_3d(ctx0, ggml_cont(ctx0, qkv), C, n_seq_tokens, n_seqs);
+        }
+        if (!ggml_is_contiguous(z)) {
+            z = ggml_cont(ctx0, z);
+        }
+        ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+
+        const auto [wb, wa] = qwen4exp_gdn_beta_alpha(ctx0, model.layers[il], num_v_heads);
+        const bool keep = cparams.rs_replay && n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
+
+        ggml_tensor * y = ggml_gdn_window(ctx0, st, qkv, z, x, model.layers[il].ssm_conv1d, wa, wb,
+                model.layers[il].ssm_dt, model.layers[il].ssm_a, model.layers[il].ssm_norm, hparams.f_norm_rms_eps,
+                /*silu_gate =*/ false, keep);
+        cb(y, "gdn_window", il);
+
+        cur = build_lora_mm(model.layers[il].ssm_out, y);
+        cb(cur, "linear_attn_out", il);
+
+        return cur;
+    }
+
     auto qkvz = build_qkvz(cur, il);
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
@@ -1842,6 +1900,77 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple_defer(ggml_tensor * after) 
     cb(emb, "ple_embd", -1);
 
     return emb;
+}
+
+// Basalt's GDN window (decode row V1 of the Basalt port, glue): the two ops on placeholder activations of each window
+// length the graph builds them for (one token, the pending tokens, a prompt chunk), asked of every GDN layer's device
+bool llama_model_qwen4exp::gdn_basalt_supported(const llama_cparams & cparams) const {
+    const auto no = [](const char * why) {
+        LLAMA_LOG_WARN("%s: Basalt's GDN window is not used: %s\n", __func__, why);
+        return false;
+    };
+    if (cparams.n_rs_seq > 0 && !cparams.rs_replay) {
+        return no("the rollback keeps state snapshots");
+    }
+    if (cparams.n_rs_seq + 1 > 16) {
+        return no("more than 16 pending tokens");
+    }
+    if (!cparams.offload_kqv) {
+        return no("the recurrent states are in host memory");
+    }
+    const int64_t S   = hparams.ssm_d_state;
+    const int64_t h_k = hparams.ssm_n_group;
+    const int64_t h_v = hparams.ssm_dt_rank;
+    if (hparams.ssm_d_conv != 4 || S <= 0 || h_k <= 0 || h_v % h_k != 0 || S*h_v != (int64_t) hparams.ssm_d_inner) {
+        return no("the GDN geometry");
+    }
+    const int64_t C      = (2*h_k + h_v)*S;
+    const int64_t n_pend = cparams.n_rs_seq + 1;
+
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (!hparams.is_recr(il)) {
+            continue;
+        }
+        const llama_layer & layer = layers[il];
+        ggml_init_params ip = { 32*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx_ptr { ggml_init(ip) };
+        ggml_context * ctx = ctx_ptr.get();
+
+        const auto [wb, wa] = qwen4exp_gdn_beta_alpha(ctx, layer, h_v);
+        for (const ggml_tensor * w : { wa, wb }) {
+            if (w == nullptr || w->type != GGML_TYPE_BF16) {
+                return no("the alpha and beta matrices are not BF16");
+            }
+        }
+        for (const ggml_tensor * w : { layer.ssm_conv1d, layer.ssm_dt, layer.ssm_a, layer.ssm_norm }) {
+            if (w == nullptr || w->type != GGML_TYPE_F32) {
+                return no("the conv weights, dt, A or the norm are not F32");
+            }
+        }
+        if (ggml_nelements(layer.ssm_norm) != S) {
+            return no("the gated norm's weights are not one row of the state size");
+        }
+
+        ggml_backend_dev_t dev = dev_layer(il);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S*S*h_v + 3*C, 1);
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pend*(2*C + 2*h_v), 1);
+        ggml_tensor * c = ggml_gdn_commit(ctx, s, r, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1), (int) S, (int) h_k, (int) h_v);
+        if (!ggml_backend_dev_supports_op(dev, c)) {
+            return no("the commit is not supported on a GDN layer's device");
+        }
+        for (const int64_t T : { (int64_t) 1, n_pend, (int64_t) 512 }) {
+            const bool keep = cparams.rs_replay && T >= 2 && T <= n_pend;
+            ggml_tensor * w = ggml_gdn_window(ctx, c,
+                    ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, T, 1),
+                    ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h_v*S, T),
+                    ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, T),
+                    layer.ssm_conv1d, wa, wb, layer.ssm_dt, layer.ssm_a, layer.ssm_norm, hparams.f_norm_rms_eps, false, keep);
+            if (!ggml_backend_dev_supports_op(dev, w)) {
+                return no("the window is not supported on a GDN layer's device");
+            }
+        }
+    }
+    return true;
 }
 
 llama_host_rows * llama_model_qwen4exp::ple_defer(ggml_backend_sched_t sched, ggml_backend_dev_t dev) const {

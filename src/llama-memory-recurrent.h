@@ -38,7 +38,8 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
                          bool   rs_replay,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+                         bool   gdn_basalt = false);
 
     ~llama_memory_recurrent() = default;
 
@@ -92,6 +93,9 @@ public:
 
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
     bool rs_replay = false;
+
+    // Basalt's GDN rows (ggml_gdn_commit, ggml_gdn_window): s is the state then the conv history, r the pending tokens
+    bool gdn_basalt = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 

@@ -1164,6 +1164,11 @@ struct llama_model {
     // only, like prefetch_streamed: the decode looks its rows up again, so outputs do not depend on it.
     virtual void prefetch_next(const llama_ubatch & /*next*/, const llama_kv_cache * /*kv*/, uint32_t /*i_first*/) const {}
 
+    // Basalt's GDN window (ggml_gdn_commit and ggml_gdn_window, decode row V1 of the Basalt port): whether every GDN
+    // layer can keep its recurrent state in Basalt's layout and run the two ops on its device with these context
+    // parameters. The recurrent memory's rows follow the answer, so it is asked before the memory is made.
+    virtual bool gdn_basalt_supported(const llama_cparams & /*cparams*/) const { return false; }
+
     bool has_streamed() const { return !streamed.empty(); }
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;

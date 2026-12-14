@@ -571,6 +571,16 @@ llama_context::llama_context(
         }
     }
 
+    // Basalt's GDN window (decode row V1 of the Basalt port): opt-in (LLAMA_GDN_BASALT=1), its KLD is above the floor.
+    // The recurrent memory's rows follow it, so it is decided here, before the memory is made
+    if (!hparams.vocab_only) {
+        const char * e = getenv("LLAMA_GDN_BASALT");
+        if (e != nullptr && atoi(e) != 0) {
+            cparams.gdn_basalt = model.gdn_basalt_supported(cparams);
+            LLAMA_LOG_INFO("%s: gdn_basalt            = %s\n", __func__, cparams.gdn_basalt ? "true" : "false (not supported here)");
+        }
+    }
+
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {

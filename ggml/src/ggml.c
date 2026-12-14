@@ -1205,9 +1205,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "MOE_HOST",
 
     "HC_MIX",
+
+    "GDN_COMMIT",
+    "GDN_WINDOW",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1329,9 +1332,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "moe_host(x)",
 
     "hc_mix(r, bo, inj, w_norm, w_down, s_down, w_up, s_up, w_inj)",
+
+    "gdn_commit(s, r, rep_n)",
+    "gdn_window(c, qkv, z, x, conv_w, w_alpha, w_beta, dt, a, gamma)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7269,6 +7275,109 @@ struct ggml_tensor * ggml_hc_mix(
     result->src[6] = w_up;
     result->src[7] = s_up;
     result->src[8] = w_inj;
+
+    return result;
+}
+
+// ggml_gdn_commit
+
+struct ggml_tensor * ggml_gdn_commit(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * rep_n,
+        int                   S,
+        int                   h_k,
+        int                   h_v) {
+    GGML_ASSERT(S > 0 && h_k > 0 && h_v > 0 && h_v % h_k == 0);
+    const int64_t C = (int64_t) (2*h_k + h_v)*S;
+
+    GGML_ASSERT(s->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32);
+    GGML_ASSERT(s->ne[0] == (int64_t) S*S*h_v + 3*C && s->nb[0] == sizeof(float) && s->ne[2] == 1 && s->ne[3] == 1);
+    GGML_ASSERT(r->ne[0] % (2*C + 2*h_v) == 0 && r->ne[0] > 0 && r->nb[0] == sizeof(float) && r->ne[1] == s->ne[1]);
+    if (rep_n) {
+        GGML_ASSERT(rep_n->type == GGML_TYPE_I32 && ggml_is_contiguous(rep_n) && ggml_nelements(rep_n) == s->ne[1]);
+    }
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, s);
+
+    ggml_set_op_params_i32(result, 0, S);
+    ggml_set_op_params_i32(result, 1, h_k);
+    ggml_set_op_params_i32(result, 2, h_v);
+
+    result->op     = GGML_OP_GDN_COMMIT;
+    result->src[0] = s;
+    result->src[1] = r;
+    result->src[2] = rep_n;
+
+    return result;
+}
+
+// ggml_gdn_window
+
+struct ggml_tensor * ggml_gdn_window(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * qkv,
+        struct ggml_tensor  * z,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * conv_w,
+        struct ggml_tensor  * w_alpha,
+        struct ggml_tensor  * w_beta,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * gamma,
+        float                 eps,
+        bool                  silu_gate,
+        bool                  keep) {
+    GGML_ASSERT(c->op == GGML_OP_GDN_COMMIT);
+    const int32_t S   = ggml_get_op_params_i32(c, 0);
+    const int32_t h_k = ggml_get_op_params_i32(c, 1);
+    const int32_t h_v = ggml_get_op_params_i32(c, 2);
+    const int64_t C   = (int64_t) (2*h_k + h_v)*S;
+    const int64_t vd  = (int64_t) h_v*S;
+
+    const int64_t n_seq_tokens = qkv->ne[1];
+    const int64_t n_seqs       = qkv->ne[2];
+    const int64_t n_tokens     = n_seq_tokens*n_seqs;
+    const int64_t n_embd       = x->ne[0];
+    const int64_t n_pend       = c->src[1]->ne[0] / (2*C + 2*h_v);
+
+    GGML_ASSERT(c->ne[1] == n_seqs);
+    GGML_ASSERT(qkv->type == GGML_TYPE_F32 && ggml_is_contiguous(qkv) && qkv->ne[0] == C && qkv->ne[3] == 1);
+    GGML_ASSERT(z->type == GGML_TYPE_F32 && ggml_is_contiguous(z) && z->ne[0] == vd && ggml_nelements(z) == vd*n_tokens);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_nelements(x) == n_embd*n_tokens);
+    GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && ggml_is_contiguous(conv_w) && conv_w->ne[0] == 4 && conv_w->ne[1] == C);
+    const struct ggml_tensor * ws[2] = { w_alpha, w_beta };
+    for (int i = 0; i < 2; ++i) {
+        // rows of n_embd values, h_v of them one after the other (a view of a merged beta | alpha tensor is fine)
+        GGML_ASSERT(ws[i]->type == GGML_TYPE_BF16 && ws[i]->ne[0] == n_embd && ws[i]->ne[1] == h_v);
+        GGML_ASSERT(ws[i]->nb[0] == ggml_type_size(GGML_TYPE_BF16) && ws[i]->nb[1] == (size_t) n_embd*ws[i]->nb[0]);
+    }
+    const struct ggml_tensor * vs[2] = { dt, a };
+    for (int i = 0; i < 2; ++i) {
+        GGML_ASSERT(vs[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(vs[i]) && ggml_nelements(vs[i]) == h_v);
+    }
+    GGML_ASSERT(gamma->type == GGML_TYPE_F32 && ggml_is_contiguous(gamma) && ggml_nelements(gamma) == S);
+    GGML_ASSERT(!keep || n_seq_tokens <= n_pend);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, vd, n_tokens);
+
+    ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_i32(result, 1, silu_gate ? 1 : 0);
+    ggml_set_op_params_i32(result, 2, keep ? 1 : 0);
+
+    result->op     = GGML_OP_GDN_WINDOW;
+    result->src[0] = c;
+    result->src[1] = qkv;
+    result->src[2] = z;
+    result->src[3] = x;
+    result->src[4] = conv_w;
+    result->src[5] = w_alpha;
+    result->src[6] = w_beta;
+    result->src[7] = dt;
+    result->src[8] = a;
+    result->src[9] = gamma;
 
     return result;
 }

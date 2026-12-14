@@ -639,3 +639,28 @@ shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_graph_instantiat
 shexp-stream	ggml/src/ggml-cuda/common.cuh	(file)	cudaStreamCreateWithPriority	1	required	the second stream at the device's highest priority
 shexp-stream	ggml/src/ggml-cuda/common.cuh	(file)	\bggml_cuda_shexp_stream_priority\(	2	required	its declaration and the call in ggml_backend_cuda_context::stream
 cuda-graph-recapture	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_update_required	GGML_CUDA_GRAPH_WHY	1	required	diagnostic: the first changed node of a recapture on the log (decode row V2, 2026-12-14)
+gdn-basalt-window	ggml/include/ggml.h	(file)	\bGGML_OP_GDN_WINDOW\b	1	required	Basalt's GDN window and commit as two ops (decode row V1, 2026-12-14)
+gdn-basalt-window	ggml/include/ggml.h	(file)	\bggml_gdn_commit\(	1	required	
+gdn-basalt-window	ggml/include/ggml.h	(file)	\bggml_gdn_window\(	1	required	
+gdn-basalt-window	ggml/src/ggml.c	(file)	"GDN_WINDOW"	1	required	the op names
+gdn-basalt-window	ggml/src/ggml.c	(file)	result->op     = GGML_OP_GDN_(COMMIT|WINDOW);	2	required	the two constructors
+gdn-basalt-window	ggml/src/ggml-cpu/ggml-cpu.c	(file)	case GGML_OP_GDN_(COMMIT|WINDOW):	4	required	dispatch and the thread count
+gdn-basalt-window	ggml/src/ggml-cpu/ops.h	(file)	\bggml_compute_forward_gdn_window\b	1	required	
+gdn-basalt-window	ggml/src/ggml-cpu/ops.cpp	(file)	\bvoid ggml_compute_forward_gdn_(commit|window)\(	2	required	the CPU reference of Basalt's window and commit
+gdn-basalt-window	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	basalt-gdn-window\.cuh	1	required	include of the window glue
+gdn-basalt-window	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml_cuda_basalt_gdn_(commit|window)\(ctx, dst\)	2	required	the ops on Basalt's dec_gdn_rec, gdn_commit_layers and gdn_recurrence
+gdn-basalt-window	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op	ggml_cuda_basalt_gdn_window_supported	1	required	
+gdn-basalt-window	src/llama-cparams.h	(file)	\bgdn_basalt\b	1	required	
+gdn-basalt-window	src/llama-context.cpp	(file)	LLAMA_GDN_BASALT	1	required	opt-in (KLD above the floor, ledger row V1); decided before the memory is made
+gdn-basalt-window	src/llama-context.cpp	(file)	\bgdn_basalt_supported\(cparams\)	1	required	
+gdn-basalt-window	src/llama-model.h	(file)	virtual bool gdn_basalt_supported\(	1	required	
+gdn-basalt-window	src/llama-model.cpp	(file)	cparams\.gdn_basalt\)	2	required	the hybrid memories get the rows' format
+gdn-basalt-window	src/llama-memory-recurrent.h	(file)	\bgdn_basalt\b	2	required	
+gdn-basalt-window	src/llama-memory-recurrent.cpp	(file)	this->gdn_basalt	3	required	Basalt's rows: the state then the conv history, the pending tokens
+gdn-basalt-window	src/llama-memory-recurrent.cpp	(file)	s_l\[il\]->nb\[1\]	3	required	state io and clears take the row size from the tensor (Basalt's rows are longer)
+gdn-basalt-window	src/llama-memory-hybrid.cpp	(file)	\bgdn_basalt\b	2	required	
+gdn-basalt-window	src/llama-memory-hybrid-idx.cpp	(file)	\bgdn_basalt\b	2	required	
+gdn-basalt-window	src/models/models.h	(file)	gdn_basalt_supported\(const llama_cparams & cparams\) const override	1	required	
+gdn-basalt-window	src/models/qwen4exp.cpp	(file)	\bggml_gdn_window\(	2	required	the graph and the support check
+gdn-basalt-window	src/models/qwen4exp.cpp	(file)	cparams\.gdn_basalt	1	required	
+gdn-basalt-window	tests/test-backend-ops.cpp	(file)	\bnew test_gdn_window\(	9	required	the window and commit against the CPU reference

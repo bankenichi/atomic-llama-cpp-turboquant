@@ -27,7 +27,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
-    const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+    const layer_filter_cb & filter,
+                     bool   gdn_basalt) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
     head = 0;
@@ -37,6 +38,10 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
     rs_idx.assign(n_seq_max, 0);
+
+    // Basalt's rows keep no rollback snapshots: the rollback replays (rs_replay), or there is none
+    this->gdn_basalt = gdn_basalt && (this->rs_replay || n_rs_seq == 0);
+    GGML_ASSERT(this->gdn_basalt == gdn_basalt && "Basalt's GDN rows need rs_replay or no rollback");
 
     cells.clear();
     cells.resize(mem_size);
@@ -108,17 +113,26 @@ llama_memory_recurrent::llama_memory_recurrent(
         // and spk, spv, spgb hold the gdn k, v, gate and beta of up to n_pend pending tokens
         const int64_t n_pend   = n_rs_seq + 1;
         const int64_t n_ch     = hparams.n_embd_r() / std::max<int64_t>(1, hparams.ssm_d_conv - 1);
-        const int64_t n_embd_r = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
+        int64_t       n_embd_r = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
+        int64_t       n_embd_s = hparams.n_embd_s();
+
+        if (this->gdn_basalt) {
+            // Basalt's GDN rows (ggml.h, ggml_gdn_commit): s the state [S][h_v][S] then the conv history [C][3], r the
+            // pending tokens' raw qkv [n_pend][C], conv outputs [n_pend][C], gates and betas [n_pend][h_v] each
+            GGML_ASSERT(hparams.ssm_d_conv == 4 && type_r == GGML_TYPE_F32 && type_s == GGML_TYPE_F32);
+            n_embd_s += (hparams.ssm_d_conv - 1)*n_ch;
+            n_embd_r  = n_pend*(2*n_ch + 2*(int64_t) hparams.ssm_dt_rank);
+        }
 
         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, n_embd_s, n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
         s_l[i] = s;
 
-        if (this->rs_replay) {
+        if (this->rs_replay && !this->gdn_basalt) {
             // k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend]: separate rows, so that a split by heads
             // is one axis of each (-sm tensor). The gate is a scalar per head (g0 = 1), or per key dim for KDA (g0 = S_v)
             const bool    kda  = hparams.n_embd_head_kda != 0;
@@ -1035,7 +1049,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             io.write(&s_type_i, sizeof(s_type_i));
 
             // Write row size of S tensor
-            const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const uint64_t s_size_row = s_l[il]->nb[1];
             io.write(&s_size_row, sizeof(s_size_row));
 
             // Write each logical cell row range. With pending recurrent rollback,
@@ -1053,7 +1067,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
             if (s_l[il] == nullptr) continue;
 
-            const uint32_t n_embd_s = hparams.n_embd_s();
+            const uint32_t n_embd_s = (uint32_t) s_l[il]->ne[0];
 
             // Write S tensor type
             const int32_t s_type_i = (int32_t)s_l[il]->type;
@@ -1291,7 +1305,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             // Read row size of value
             uint64_t s_size_row_ref;
             io.read(&s_size_row_ref, sizeof(s_size_row_ref));
-            const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const size_t s_size_row = s_l[il]->nb[1];
             if (s_size_row != s_size_row_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched s row size (%zu != %zu, layer %d)\n", __func__, s_size_row, (size_t) s_size_row_ref, il);
                 return false;
@@ -1308,7 +1322,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             // skip null layers
             if (s_l[il] == nullptr) continue;
 
-            const uint32_t n_embd_s = hparams.n_embd_s();
+            const uint32_t n_embd_s = (uint32_t) s_l[il]->ne[0];
 
             // Read type of value
             int32_t s_type_i_ref;
@@ -1392,7 +1406,7 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
         }
 
         if (s_l[il] != nullptr) {
-            const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const size_t s_size_row = s_l[il]->nb[1];
             ggml_backend_tensor_memset(s_l[il], 0, cell_head * s_size_row, cell_count * s_size_row);
         }
 

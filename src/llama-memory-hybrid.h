@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* Basalt's GDN rows (llama_memory_recurrent) */
+                     bool   gdn_basalt = false);
 
     ~llama_memory_hybrid() = default;
 

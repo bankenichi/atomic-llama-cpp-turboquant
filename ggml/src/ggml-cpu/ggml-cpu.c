@@ -2411,6 +2411,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_hc_mix(params, tensor);
             } break;
+        case GGML_OP_GDN_COMMIT:
+            {
+                ggml_compute_forward_gdn_commit(params, tensor);
+            } break;
+        case GGML_OP_GDN_WINDOW:
+            {
+                ggml_compute_forward_gdn_window(params, tensor);
+            } break;
         case GGML_OP_TOP_K_MASK:
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
@@ -2597,6 +2605,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
         case GGML_OP_ARGMAX:
+        case GGML_OP_GDN_COMMIT:
+        case GGML_OP_GDN_WINDOW:
             {
                 n_tasks = 1;
             } break;
