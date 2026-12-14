@@ -498,6 +498,12 @@ greedy-batch	src/llama-graph.h	(file)	ggml_tensor \*\s+t_sampled_rows	1	required
 greedy-batch	src/llama-context.cpp	llama_context::decode	res->t_sampled_rows != nullptr	1	required	one copy of the rows' tokens
 greedy-batch	src/llama-sampler.cpp	(file)	bool llama_sampler_backend_greedy_lean\(const llama_sampler \* smpl\)	1	required	the test of a chain for the batched rows
 greedy-batch	tests/test-backend-sampler.cpp	(file)	test_multi_output_greedy_token_only	2	required	the token-only rows against a context without samplers, in ubatches of 2
+mtp-shape-graphs	src/llama-context.cpp	llama_context::decode	mtp_chain_entry_for\(ubatch.n_tokens, true\)	1	required	a plain draft decode of a few rows on the graph of its row count (Basalt port D3, 2026-12-14)
+mtp-shape-graphs	src/llama-context.cpp	llama_context::mtp_chain_entry_for	ggml_backend_sched_set_deferred_host_uploads\(e.sched.get\(\), true\)	1	required	the plain entries' schedulers set up as the context's own
+mtp-shape-graphs	src/llama-context.cpp	llama_context::llama_context	LLAMA_MTP_SHAPE_GRAPHS	1	required	the switch, on by default
+mtp-shape-graphs	src/llama-context.cpp	llama_context::memory_update	for \(auto & \[key, e\] : mtp_chain_cache\)	1	required	a memory update drops the per-shape graphs' reuse too
+mtp-shape-graphs	src/llama-context.h	(file)	bool\s+mtp_shape_graphs	1	required	the switch's member
+mtp-shape-graphs	tests/test-mtp-chain.cpp	(file)	per-shape draft graphs	1	required	the loop's decodes against a context without them, bit for bit, and one build per row count
 moe-host-op	src/llama-moe-host.cpp	(file)	LLAMA_MOE_HOST_FULL_SPEED	1	required	Basalt's keep_full_speed for the hosted MoE's process, opt-in (no gain on the card; Basalt port D3, 2026-12-14)
 moe-host-op	common/common.h	(file)	\bmoe_host_op\b	1	required	
 host-register	src/llama-model-loader.cpp	llama_model_loader::load_all_data	pinned %\.2f MiB of mapped model memory	1	required	a warning, so that the pinned size shows by default; Task Manager counts it as shared GPU memory

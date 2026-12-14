@@ -428,6 +428,10 @@ llama_context::llama_context(
         }
     }
 
+    if (const char * e = getenv("LLAMA_MTP_SHAPE_GRAPHS"); e != nullptr) {
+        mtp_shape_graphs = atoi(e) != 0;  // fork (round K3, D3): see mtp_shape_graphs
+    }
+
     if (const char * e = getenv("LLAMA_HOST_TIMING"); e != nullptr && atoi(e) != 0) {
         host_t.on = true;
         host_t.every = atoi(e) > 1 ? atoi(e) : 0; // N > 1: the running totals every N decodes too (a decode loop)
@@ -1305,6 +1309,9 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        for (auto & [key, e] : mtp_chain_cache) {
+            e.active = nullptr;  // fork (round K3, D3): the per-shape graphs too
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2164,9 +2171,11 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
             ggml_type_name(src->type), staging.size() / 1048576.0, ggml_backend_dev_name(dev));
 }
 
-llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_tokens) {
-    // fork (Basalt port design e): the top-k output is part of the shape
-    const uint64_t key = ((uint64_t) cparams.mtp_chain_top_k << 48) | ((uint64_t) cparams.mtp_chain_n << 32) | n_tokens;
+llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_tokens, bool plain) {
+    // fork (Basalt port design e): the top-k output is part of the shape; round K3, D3: a plain draft decode's entry
+    // (mtp_shape_graphs) is keyed by its row count alone, apart from the chains
+    const uint64_t key = plain ? ((uint64_t) 1 << 63) | n_tokens :
+            ((uint64_t) cparams.mtp_chain_top_k << 48) | ((uint64_t) cparams.mtp_chain_n << 32) | n_tokens;
     auto it = mtp_chain_cache.find(key);
     if (it != mtp_chain_cache.end()) {
         return &it->second;
@@ -2179,6 +2188,12 @@ llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_t
     mtp_chain_entry e;
     e.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false,
                                          cparams.op_offload));
+    if (plain) {
+        // the plain decode's scheduler is set up as sched_new() sets up the context's own
+        ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(e.sched.get(), sched_graph_realloc, this);
+        ggml_backend_sched_set_deferred_host_uploads(e.sched.get(), true);
+    }
     for (auto & res : e.res) { res.reset(new llm_graph_result(max_nodes)); }
     return &(mtp_chain_cache[key] = std::move(e));
 }
@@ -3221,6 +3236,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             std::swap(gf_res_prev, chain_e->res);
             std::swap(gf_res_prev_active, chain_e->active);
         }
+
+        // fork (round K3, D3): a plain decode of a few rows in an MTP draft context runs on the entry of its row count
+        // (mtp_shape_graphs); prompt-sized batches stay on the context's own scheduler. The entry stays swapped in
+        // until the ubatch's outputs are read (they look their backends up in its scheduler) and goes back on every
+        // exit of this iteration
+        struct shape_swap {
+            llama_context &   ctx;
+            mtp_chain_entry * e;
+            void swap() {
+                if (e != nullptr) {
+                    std::swap(ctx.sched,              e->sched);
+                    std::swap(ctx.gf_res_prev,        e->res);
+                    std::swap(ctx.gf_res_prev_active, e->active);
+                }
+            }
+            ~shape_swap() { swap(); }
+        } shape_e { *this, chain_e == nullptr && mtp_shape_graphs && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                           ubatch.n_tokens <= 16 ? mtp_chain_entry_for(ubatch.n_tokens, true) : nullptr };
+        shape_e.swap();
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         const int64_t t_po = host_on ? ggml_time_us() : 0; // LLAMA_HOST_TIMING: the outputs start

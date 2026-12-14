@@ -542,7 +542,12 @@ private:
         llm_graph_result * active = nullptr;
     };
     std::map<uint64_t, mtp_chain_entry> mtp_chain_cache;
-    mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens);
+    mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens, bool plain = false);
+    // fork (round K3, D3): an MTP draft context runs its plain (unchained) decodes on the same per-shape entries, keyed
+    // by the row count, as Basalt's drafter keeps one captured graph per row count (MtpDrafter::prefill_exec_[T]): the
+    // catch-up batch (accepted + 1 rows) and the one-row drafts then stop rebuilding each other's graph every step.
+    // Env LLAMA_MTP_SHAPE_GRAPHS=0 turns it off
+    bool                    mtp_shape_graphs = true;
     uint32_t                mtp_chain_n_out = 0;
     // fork (Basalt port design e): the last chain decode's top logits per step (llama_set_mtp_chain_top_k), read back
     // asynchronously with the ids; mtp_chain_top_k_out values per step, 0 when the chain produced none

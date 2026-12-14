@@ -17,6 +17,10 @@
 // (common_mtp_top_p over the whole vocabulary) equals the one computed from T's 10 logits; C and T reuse their
 // graph for every round whose batch shape they have seen before (llama_perf_context n_reused), so a chain decode
 // builds no graph once its shape is cached.
+//
+// Round K3, D3 (2026-12-14): the loop context's plain decodes run on one graph per row count (mtp_shape_graphs). A
+// fourth context L0 with them off (LLAMA_MTP_SHAPE_GRAPHS=0) takes the same decodes: L's logits and h_nextn rows equal
+// L0's bit for bit, and L builds at most one graph per row count over the rounds (L0 rebuilds as the shape alternates).
 #include "common.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
@@ -25,6 +29,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <random>
@@ -35,7 +41,20 @@
 
 namespace fs = std::filesystem;
 
-static llama_context * mtp_context(llama_model * model) {
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : ""); // an empty value removes it
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static llama_context * mtp_context(llama_model * model, bool shape_graphs = true) {
+    set_env("LLAMA_MTP_SHAPE_GRAPHS", shape_graphs ? nullptr : "0"); // read when the context is created
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 256;
     cp.n_batch         = 64;
@@ -51,6 +70,7 @@ static llama_context * mtp_context(llama_model * model) {
         throw std::runtime_error("cannot create an MTP context");
     }
     llama_set_embeddings_nextn(ctx, true, /*masked*/ true);
+    set_env("LLAMA_MTP_SHAPE_GRAPHS", nullptr);
     return ctx;
 }
 
@@ -95,9 +115,10 @@ static int run(const std::string & path, bool gpu) {
     const size_t n_state = (size_t) llama_model_n_embd_out(model);
     const int    n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
-    llama_context * ctx_l = mtp_context(model);
-    llama_context * ctx_c = mtp_context(model);
-    llama_context * ctx_t = mtp_context(model);
+    llama_context * ctx_l  = mtp_context(model);
+    llama_context * ctx_l0 = mtp_context(model, /*shape_graphs*/ false);
+    llama_context * ctx_c  = mtp_context(model);
+    llama_context * ctx_t  = mtp_context(model);
     int n_fail = 0;
     if ((llama_mtp_chain_support(ctx_c) & 1) == 0) {
         std::fprintf(stderr, "FAIL: the chain is not available on the MTP context\n");
@@ -123,9 +144,30 @@ static int run(const std::string & path, bool gpu) {
     for (int i = 0; i < n_prompt; ++i) {
         prompt.push_back({ any_token(rng), i, h_prompt.data() + (size_t) i * n_state });
     }
-    for (llama_context * ctx : { ctx_l, ctx_c, ctx_t }) {
+    for (llama_context * ctx : { ctx_l, ctx_l0, ctx_c, ctx_t }) {
         decode(ctx, prompt, n_prompt - 1, n_state);
     }
+
+    // L's decodes, repeated on L0: the same logits and h_nextn row bit for bit
+    int n_l = 0;          // L's decodes in the rounds
+    int n_l_differ = 0;   // of those, the ones whose output row differs from L0's
+    std::set<int> shapes_l;
+    const int n_reused_l0  = llama_perf_context(ctx_l).n_reused;
+    const int n_reused_l00 = llama_perf_context(ctx_l0).n_reused;
+    auto decode_l = [&](const std::vector<row> & rows, int i_out) {
+        decode(ctx_l,  rows, i_out, n_state);
+        decode(ctx_l0, rows, i_out, n_state);
+        ++n_l;
+        shapes_l.insert((int) rows.size());
+        const float * a  = llama_get_logits_ith(ctx_l, i_out);
+        const float * b  = llama_get_logits_ith(ctx_l0, i_out);
+        const float * ha = llama_get_embeddings_nextn_ith(ctx_l, i_out);
+        const float * hb = llama_get_embeddings_nextn_ith(ctx_l0, i_out);
+        if (!a || !b || !ha || !hb || std::memcmp(a, b, (size_t) n_vocab * sizeof(float)) != 0 ||
+                std::memcmp(ha, hb, n_state * sizeof(float)) != 0) {
+            ++n_l_differ;
+        }
+    };
 
     // rounds: accepted drafts per round (repeats, so cached shapes come back)
     const int n_draft = 4;
@@ -158,9 +200,9 @@ static int run(const std::string & path, bool gpu) {
         std::vector<float>       h_prev(n_state);
         for (int j = 0; j < n_draft; ++j) {
             if (j == 0) {
-                decode(ctx_l, lead, (int) lead.size() - 1, n_state);
+                decode_l(lead, (int) lead.size() - 1);
             } else {
-                decode(ctx_l, { { d_loop.back(), pos0 + j, h_prev.data() } }, 0, n_state);
+                decode_l({ { d_loop.back(), pos0 + j, h_prev.data() } }, 0);
             }
             const int     i_out  = j == 0 ? (int) lead.size() - 1 : 0;
             const float * logits = llama_get_logits_ith(ctx_l, i_out);
@@ -225,7 +267,7 @@ static int run(const std::string & path, bool gpu) {
         }
 
         // the server removes the draft cells right after drafting; the verify then accepts a drafts
-        for (llama_context * ctx : { ctx_l, ctx_c, ctx_t }) {
+        for (llama_context * ctx : { ctx_l, ctx_l0, ctx_c, ctx_t }) {
             if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos0, -1)) {
                 throw std::runtime_error("seq_rm failed");
             }
@@ -251,8 +293,18 @@ static int run(const std::string & path, bool gpu) {
                 reuse_ok ? "ok  " : "FAIL", n_rounds, shapes.size(), reused_c, reused_t, want_reused);
     n_fail += !reuse_ok;
 
+    // the loop's plain decodes on one graph per row count: L builds at most one graph per row count it decodes
+    const int  built_l  = n_l - (llama_perf_context(ctx_l).n_reused - n_reused_l0);
+    const int  built_l0 = n_l - (llama_perf_context(ctx_l0).n_reused - n_reused_l00);
+    const bool shape_ok = n_l_differ == 0 && built_l <= (int) shapes_l.size();
+    std::printf("%s per-shape draft graphs: %d plain decodes of %zu row counts, %d built (at most %zu; %d without them), "
+                "%d output rows differ from the context without them\n",
+                shape_ok ? "ok  " : "FAIL", n_l, shapes_l.size(), built_l, shapes_l.size(), built_l0, n_l_differ);
+    n_fail += !shape_ok;
+
     llama_free(ctx_t);
     llama_free(ctx_c);
+    llama_free(ctx_l0);
     llama_free(ctx_l);
     llama_model_free(model);
     return n_fail;
