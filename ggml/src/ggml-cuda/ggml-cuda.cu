@@ -87,6 +87,7 @@
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/stream-plan.hpp"
+#include "ggml-cuda/shexp-stream.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -3431,6 +3432,30 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
 
         if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+            // fork: GGML_CUDA_GRAPH_WHY=1 names the first node whose properties changed (the first 24 changes)
+            static const bool why = getenv("GGML_CUDA_GRAPH_WHY") != nullptr;
+            static int n_why = 0;
+            if (why && !res && n_why < 24) {
+                n_why++;
+                const ggml_cuda_graph::node_properties & old = graph->node_props[i];
+                const ggml_tensor & a = old.node;
+                const ggml_tensor & b = prop.node;
+                const char * what = a.op != b.op                                        ? "op"
+                                  : memcmp(a.ne, b.ne, sizeof(a.ne)) != 0               ? "ne"
+                                  : memcmp(a.nb, b.nb, sizeof(a.nb)) != 0               ? "nb"
+                                  : a.data != b.data                                    ? "data"
+                                  : a.view_offs != b.view_offs                          ? "view_offs"
+                                  : memcmp(a.op_params, b.op_params, sizeof(a.op_params)) != 0 ? "op_params"
+                                  : memcmp(old.node_src_data_ptrs, prop.node_src_data_ptrs,
+                                           sizeof(prop.node_src_data_ptrs)) != 0         ? "src data"
+                                  : memcmp(old.node_src_ne, prop.node_src_ne, sizeof(prop.node_src_ne)) != 0 ? "src ne"
+                                  : memcmp(old.node_src_nb, prop.node_src_nb, sizeof(prop.node_src_nb)) != 0 ? "src nb"
+                                  : memcmp(a.src, b.src, sizeof(a.src)) != 0            ? "src pointers"
+                                  : memcmp(a.name, b.name, sizeof(a.name)) != 0         ? "name"
+                                  :                                                       "other fields";
+                GGML_LOG_WARN("%s: graph of %d nodes changed at node %d %s (%s): %s\n", __func__, cgraph->n_nodes, i,
+                              cgraph->nodes[i]->name, ggml_op_name(cgraph->nodes[i]->op), what);
+            }
             graph->node_props[i] = prop;
             res = true;
         }
@@ -3471,6 +3496,17 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+// fork: a captured kernel keeps its stream's priority when the shared expert's side stream has one (shexp-stream.cuh);
+// without the flag a graph runs every node at the priority of the stream it is launched into
+static cudaError_t ggml_cuda_graph_instantiate(cudaGraphExec_t * exec, cudaGraph_t cuda_graph) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_shexp_stream_priority(nullptr)) {
+        return cudaGraphInstantiateWithFlags(exec, cuda_graph, cudaGraphInstantiateFlagUseNodePriority);
+    }
+#endif
+    return cudaGraphInstantiate(exec, cuda_graph, nullptr, nullptr, 0);
+}
+
 static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
@@ -3479,7 +3515,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
             GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
         }
         CUDA_CHECK(cudaGraphExecDestroy(instance));
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        CUDA_CHECK(ggml_cuda_graph_instantiate(&instance.handle, cuda_graph));
         instance.clusters = std::move(clusters);
         return;
     }
@@ -3506,7 +3542,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        CUDA_CHECK(ggml_cuda_graph_instantiate(&instance.handle, cuda_graph));
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -3531,7 +3567,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        CUDA_CHECK(ggml_cuda_graph_instantiate(&graph->instances[idx].handle, cuda_graph));
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -3729,13 +3765,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             [[maybe_unused]] int prev_i = 0;
 
             if (stream_ctx.concurrent_events.size() > 0) {
-                should_launch_concurrent_events = true;
+                // fork: the shared-expert plan's regions are checked and dropped one by one (shexp-stream.cuh),
+                // upstream's stay all or nothing below
+                ggml_cuda_shexp_stream_check(stream_ctx, cgraph);
+                should_launch_concurrent_events = !stream_ctx.concurrent_events.empty();
                 for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
-                    should_launch_concurrent_events = should_launch_concurrent_events && event.is_valid();
+                    should_launch_concurrent_events = should_launch_concurrent_events &&
+                                                      (event.contiguous || event.is_valid()); // checked just above
                 }
             }
 
-            if (should_launch_concurrent_events) {
+            // a contiguous region keeps the graph's order: nothing to restore (the map below is the size of the graph,
+            // built at every capture)
+            bool any_interleaved = false;
+            for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
+                any_interleaved = any_interleaved || !event.contiguous;
+            }
+
+            if (should_launch_concurrent_events && any_interleaved) {
                 // Restore original node order within each concurrent region to enable fusion within streams
 
                 std::unordered_map<const ggml_tensor *, int> node_to_idx;
@@ -3786,7 +3833,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         cgraph->nodes[start_pos + i] = const_cast<ggml_tensor *>(event.original_order[i]);
                     }
                 }
-            } else {
+            } else if (!should_launch_concurrent_events) {
                 stream_ctx.concurrent_events.clear();
             }
 
@@ -3844,6 +3891,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 prev_i = i;
                 g_ggml_cuda_l2_hint = ggml_cuda_l2_hint_for_node(cgraph, i);
 
+                // fork: a contiguous region (shexp-stream.cu) keeps the fusions inside each branch; its side branch's
+                // last node does not fuse forward into the join. Upstream's interleaved regions fuse nothing.
+                const bool region_side_last = is_concurrent_event_active && concurrent_event->contiguous &&
+                                              node == concurrent_event->side_last;
+                const bool region_no_fusion = (is_concurrent_event_active && !concurrent_event->contiguous) ||
+                                              region_side_last;
+
                 if (!cuda_ctx->fwht_q8().precomputed.empty() && cuda_ctx->fwht_q8().precomputed.count(node)) {
                     continue; // computed ahead of its position by a look-ahead fusion in ggml_cuda_try_fuse
                 }
@@ -3865,7 +3919,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (ggml_cuda_basalt_gdn_take(*cuda_ctx, node)) {
                     continue;
                 }
-                if (node->op == GGML_OP_CONCAT && !is_concurrent_event_active &&
+                if (node->op == GGML_OP_CONCAT && !region_no_fusion &&
                         ggml_cuda_basalt_gdn_begin(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
@@ -3875,22 +3929,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!cuda_ctx->gdn_conv().done.empty() && cuda_ctx->gdn_conv().done.count(node)) {
                     continue;
                 }
-                if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active &&
+                if (node->op == GGML_OP_GET_ROWS && !region_no_fusion &&
                         ggml_cuda_try_gdn_conv_gather_skip(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
-                if (node->op == GGML_OP_CONCAT && !is_concurrent_event_active &&
+                if (node->op == GGML_OP_CONCAT && !region_no_fusion &&
                         ggml_cuda_try_gdn_conv_fused(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
 
                 // recurrent-state gather folded into the GDN kernel (no temp, no kernel)
-                if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active &&
+                if (node->op == GGML_OP_GET_ROWS && !region_no_fusion &&
                         ggml_cuda_try_gdn_gather_skip(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
 
-                if (node->op == GGML_OP_GLU && !is_concurrent_event_active) {
+                if (node->op == GGML_OP_GLU && !region_no_fusion) {
                     const int consumed = ggml_cuda_try_glu_fwht_mmq(*cuda_ctx, cgraph, i);
                     if (consumed > 0) {
                         i += consumed - 1;
@@ -3898,7 +3952,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
                 // Hadamard rotation that quantizes its own output; its PTQ1_0 mat-vecs skip quantize
-                if ((node->op == GGML_OP_MUL || node->op == GGML_OP_MUL_MAT) && !is_concurrent_event_active) {
+                if ((node->op == GGML_OP_MUL || node->op == GGML_OP_MUL_MAT) && !region_no_fusion) {
                     const int consumed = ggml_cuda_try_fwht_q8(*cuda_ctx, cgraph, i);
                     if (consumed > 0) {
                         i += consumed - 1;
@@ -3966,7 +4020,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 // a routed-expert FFN (gate, up, GLU, down) over expert blobs on Basalt's grouped expert kernel
                 // (basalt-experts.cu)
-                if (node->op == GGML_OP_MUL_MAT_ID && !is_concurrent_event_active) {
+                if (node->op == GGML_OP_MUL_MAT_ID && !region_no_fusion) {
                     const int consumed = ggml_cuda_basalt_try_experts(*cuda_ctx, cgraph, i);
                     if (consumed > 0) {
                         i += consumed - 1;
@@ -3975,7 +4029,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 // the binary-factor (S1_32) routed experts of a decode window, from the gate-up bank's s_pre gather
                 // to the down bank's s_post multiply, on Basalt's frame (basalt-factor.cu)
-                if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active) {
+                if (node->op == GGML_OP_GET_ROWS && !region_no_fusion) {
                     const int consumed = ggml_cuda_basalt_try_factor(*cuda_ctx, cgraph, i);
                     if (consumed > 0) {
                         i += consumed - 1;
@@ -3983,7 +4037,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
 
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = region_side_last ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (nodes_to_skip != 0 && is_concurrent_event_active && concurrent_event->contiguous) {
+                    for (int k = 1; k <= nodes_to_skip; ++k) {
+                        GGML_ASSERT(cgraph->nodes[i + k] != concurrent_event->join_node && "a fusion reached a region's join");
+                    }
+                }
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -4275,6 +4334,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
 #endif
+
+    // fork: the shared expert on a second stream beside the routed experts (shexp-stream.cuh); a graph it plans
+    // keeps its regions, upstream's plan below is for the others
+    if (ggml_cuda_shexp_stream_enabled()) {
+        cuda_ctx->stream_context().reset(); // no region outlives the graph it was planned for
+        if (ggml_cuda_shexp_stream_plan(*cuda_ctx, cgraph, params, use_cuda_graph) > 0) {
+            return;
+        }
+    }
 
     static bool enable_graph_optimization = [] {
         const char * env     = getenv("GGML_CUDA_GRAPH_OPT");

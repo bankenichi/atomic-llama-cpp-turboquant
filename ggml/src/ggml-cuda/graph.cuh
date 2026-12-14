@@ -85,6 +85,12 @@ struct ggml_cuda_concurrent_event {
 
     const ggml_tensor * join_node;
 
+    // fork: a region whose main branch stays on the main stream (stream_mapping 0) beside side branches that are
+    // contiguous runs of nodes (shexp-stream.cu): fusions inside a branch stay on, and side_last, the side branch's
+    // last node, does not fuse forward into the join
+    bool                contiguous = false;
+    const ggml_tensor * side_last  = nullptr;
+
     ggml_cuda_concurrent_event() = default;
 
     ggml_cuda_concurrent_event(const ggml_cuda_concurrent_event &) = delete;
@@ -106,16 +112,20 @@ struct ggml_cuda_concurrent_event {
     , n_streams(other.n_streams)
     , stream_mapping(std::move(other.stream_mapping))
     , original_order(std::move(other.original_order))
-    , join_node(other.join_node) {
+    , join_node(other.join_node)
+    , contiguous(other.contiguous)
+    , side_last(other.side_last) {
         other.fork_event = nullptr;
     }
 
     // 1. check if any branches write to overlapping memory ranges (except the join node)
     // 2. check whether all srcs are either within the branch or outside the nodes covered by ggml_cuda_concurrent_event
     // we assume all nodes have the same buffer
-    bool is_valid() const {
+    // fork: why (when given) names the first failed check and the tensor it failed at
+    bool is_valid(const char ** why = nullptr, const ggml_tensor ** at = nullptr) const {
+        // fork: indexed by the stream number, 0 the main stream (a contiguous region's main branch)
         std::vector<std::vector<std::pair<int64_t, int64_t>>> write_ranges;
-        write_ranges.resize(n_streams);
+        write_ranges.resize(n_streams + 1);
 
         // get join_node's memory range to exclude from overlap checking.
         // multiple nodes can use join_node's buffer; we synchronize on the join node.
@@ -134,10 +144,10 @@ struct ggml_cuda_concurrent_event {
             }
 
             // concurrent streams begin from 1
-            write_ranges[stream - 1].emplace_back(t_start, t_end);
+            write_ranges[stream].emplace_back(t_start, t_end);
         }
 
-        for (int i = 0; i < n_streams; ++i) {
+        for (int i = 0; i <= n_streams; ++i) {
             // sorts first by start then by end of write range
             std::sort(write_ranges[i].begin(), write_ranges[i].end());
         }
@@ -156,11 +166,19 @@ struct ggml_cuda_concurrent_event {
 
             // check if this buffer's write data overlaps with another stream's
             std::pair<int64_t, int64_t> data_range = std::make_pair(t_start, t_end);
-            for (int i = 0; i < n_streams; ++i) {
-                if (i == stream - 1) {
+            for (int i = 0; i <= n_streams; ++i) {
+                if (i == stream) {
                     continue;
                 }
                 auto it = std::lower_bound(write_ranges[i].begin(), write_ranges[i].end(), data_range);
+
+                // fork: a range of the other stream that starts before this one may still reach into it
+                if (it != write_ranges[i].begin() && std::prev(it)->second > data_range.first) {
+                    GGML_LOG_DEBUG("Writes overlap for %s", tensor->name);
+                    writes_overlap = true;
+                    if (why) { *why = "writes overlap"; *at = tensor; }
+                    break;
+                }
 
                 if (it != write_ranges[i].end()) {
                     const std::pair<int64_t, int64_t> & other = *it;
@@ -172,6 +190,7 @@ struct ggml_cuda_concurrent_event {
                     if (other.first < data_range.second) {
                         GGML_LOG_DEBUG("Writes overlap for %s", tensor->name);
                         writes_overlap = true;
+                        if (why) { *why = "writes overlap"; *at = tensor; }
                         break;
                     }
                 }
@@ -189,8 +208,11 @@ struct ggml_cuda_concurrent_event {
                     continue;
                 }
 
-                if (it->second != stream) {
+                // fork: in a contiguous region a view both branches read is of a node before the fork (the plan
+                // moves the fork back over views), not the other stream's work
+                if (it->second != stream && !(contiguous && ggml_op_is_empty(tensor->src[i]->op))) {
                     dependent_srcs = true;
+                    if (why) { *why = "a src on another stream"; *at = tensor; }
                     break;
                 }
             }

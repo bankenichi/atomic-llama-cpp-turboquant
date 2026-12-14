@@ -1749,6 +1749,9 @@ struct ggml_cuda_fwht_q8_context {
     }
 };
 
+// fork (shexp-stream.cu): whether the side streams get the device's highest priority, and that priority
+bool ggml_cuda_shexp_stream_priority(int * prio);
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1797,7 +1800,13 @@ struct ggml_backend_cuda_context {
     cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            // fork: the shared expert's side stream at the device's highest priority (shexp-stream.cuh)
+            int prio = 0;
+            if (stream > 0 && ggml_cuda_shexp_stream_priority(&prio)) {
+                CUDA_CHECK(cudaStreamCreateWithPriority(&streams[device][stream], cudaStreamNonBlocking, prio));
+            } else {
+                CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            }
         }
         return streams[device][stream];
     }

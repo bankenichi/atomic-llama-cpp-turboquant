@@ -622,3 +622,20 @@ moe-host-pin	src/llama-moe-cache.cpp	(file)	"ggml_backend_pin_host_range"	1	requ
 moe-host-pin	src/llama-moe-cache.cpp	(file)	\bhost_unpin\(p\)	1	required	hosted_end unpins them after the admitter and the host are gone
 moe-host-pin	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_ADMIT_PIECE_KIB	1	required	the admitter's swap copies in 1 MiB pieces from pinned experts (Basalt's ExpertTier::issue)
 moe-host-pin	src/llama-moe-cache.cpp	probe_h2d_gbps	\bhost_pinned\b	1	required	the link probe reads from the pinned experts, the swaps' own source
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	shexp-stream\.cuh	1	required	include of the shared expert's side-stream plan (Basalt port, decode row V2, 2026-12-14)
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_graph_optimize	\bggml_cuda_shexp_stream_plan\(	1	required	the regions planned before upstream's plan, the stream context reset for every graph
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bregion_no_fusion\b	9	required	the fusion gates that a contiguous region keeps open (8 gates and the flag)
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bregion_side_last\b	3	required	the side branch's last node does not fuse into the join
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	a fusion reached a region's join	1	required	the check that no fusion crosses a region's join
+shexp-stream	ggml/src/ggml-cuda/graph.cuh	(file)	\bside_last\b	3	required	the contiguous region's fields in ggml_cuda_concurrent_event
+shexp-stream	ggml/src/ggml-cuda/graph.cuh	(file)	write_ranges\.resize\(n_streams \+ 1\)	1	required	is_valid with a branch on the main stream (stream 0)
+shexp-stream	ggml/src/ggml-cuda/graph.cuh	(file)	std::prev\(it\)->second > data_range\.first	1	required	is_valid also checks the range that starts before
+shexp-stream	ggml/src/ggml-cuda/graph.cuh	(file)	ggml_op_is_empty\(tensor->src\[i\]->op\)	1	required	a contiguous region's branches may both read a view made before the fork
+shexp-stream	ggml/src/ggml-cuda/graph.cuh	(file)	const char \*\* why	1	required	is_valid says why and where a region fails
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bggml_cuda_shexp_stream_check\(	1	required	invalid regions dropped one by one before a capture (upstream's check drops all)
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bany_interleaved\b	3	required	upstream's reorder runs only for its own (interleaved) regions
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	cudaGraphInstantiateFlagUseNodePriority	1	required	CUDA graphs keep the side stream's priority (Basalt's sh_hi_)
+shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_graph_instantiate\(	4	required	every instantiation goes through it (the definition and 3 calls)
+shexp-stream	ggml/src/ggml-cuda/common.cuh	(file)	cudaStreamCreateWithPriority	1	required	the second stream at the device's highest priority
+shexp-stream	ggml/src/ggml-cuda/common.cuh	(file)	\bggml_cuda_shexp_stream_priority\(	2	required	its declaration and the call in ggml_backend_cuda_context::stream
+cuda-graph-recapture	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_update_required	GGML_CUDA_GRAPH_WHY	1	required	diagnostic: the first changed node of a recapture on the log (decode row V2, 2026-12-14)
