@@ -324,6 +324,13 @@ bool llama_memory_hybrid_idx::supports_replay() const {
     return llama_memory_hybrid::supports_replay() && (!mem_idx || mem_idx->supports_replay());
 }
 
+void llama_memory_hybrid_idx::set_reserve_cells(uint32_t n_cells) {
+    llama_memory_hybrid::set_reserve_cells(n_cells);
+    if (mem_idx) {
+        mem_idx->set_reserve_cells(n_cells);
+    }
+}
+
 //
 // llama_memory_hybrid_idx_context
 //
@@ -505,7 +512,8 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
+        // the pools of the cells the graphs are reserved for (--ubatch-fit-cells, else all)
+        const uint64_t n_pool_max = uint64_t(idx->get_reserve_cells() / mem->get_kpool()) * idx->get_n_seq_max();
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;

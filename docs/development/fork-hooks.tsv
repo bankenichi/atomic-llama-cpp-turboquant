@@ -757,3 +757,19 @@ prompt-warmup	src/llama-context.cpp	(file)	\belastic_room_wanted\(	2	required
 prompt-warmup	tools/server/server-queue.cpp	(file)	if \(yield_inline\)	1	required	the warm-up runs before start_loop(): yield_to_queue runs its work in place
 prompt-warmup	tools/server/server-context.cpp	(file)	queue_tasks\.set_yield_inline\((true|false)\)	2	required	
 host-upload	ggml/src/ggml-backend.cpp	ggml_backend_sched_compute_splits	\bdefer_all\b	3	required	GGML_SCHED_HOST_UPLOAD_BATCH=3 (P14): every async host read of a split deferred and no drain before the uploads
+ubatch-fit	include/llama.h	(file)	\bubatch_fit_cells\b	1	required	the single configuration: compute buffers for a full ubatch at N cells, smaller ubatches above (--ubatch-fit-cells, opt-in)
+ubatch-fit	src/llama-cparams.h	(file)	\bubatch_fit_cells\b	1	required	
+ubatch-fit	src/llama-context.cpp	(file)	cparams\.ubatch_fit_cells\s*=\s*params\.ubatch_fit_cells	1	required	the context takes the parameter
+ubatch-fit	common/arg.cpp	(file)	"--ubatch-fit-cells"	1	required	
+ubatch-fit	common/common.cpp	common_context_params_to_llama	cparams\.ubatch_fit_cells	1	required	a draft context made from the same parameters takes it too
+ubatch-fit	src/llama-memory.h	llama_memory_i	\bn_kv_bound\(|\bset_reserve_cells\(	2	required	the memory bounds a graph's cells and takes the reserve cells
+ubatch-fit	src/llama-kv-cache.cpp	n_kv_bound	used_max_p1\(\)	1	required	get_n_kv's padding over the cells in use plus the tokens
+ubatch-fit	src/llama-kv-cache.cpp	(file)	get_reserve_cells\(\)	2	required	the full context's n_kv is the reserve cells
+ubatch-fit	src/llama-memory-hybrid.cpp	(file)	mem_attn->(set_reserve_cells|n_kv_bound)\(	2	required	
+ubatch-fit	src/llama-memory-hybrid-idx.cpp	(file)	mem_idx->set_reserve_cells\(|idx->get_reserve_cells\(\)	2	required	the indexer cache and its pools follow the attention cache's reserve cells
+ubatch-fit	src/llama-context.cpp	(file)	ubatch fit ON: |ubatch fit OFF 	2	required	engagement on stderr at load
+ubatch-fit	src/llama-context.cpp	sched_reserve	set_reserve_cells\(0\)	1	required	the corner over all the cells
+ubatch-fit	src/llama-context.cpp	decode	init_batch\(\*balloc, ub_run	1	required	a batch over more cells runs in smaller ubatches
+ubatch-fit	src/llama-context.cpp	lm_prefix	\(width, ub_run, n_pieces\)	2	required	the layer-major boundary holds the batch's ubatch, not n_ubatch
+ubatch-fit	src/llama-ext.h	(file)	\bllama_ubatch_fit_batches\b	1	required	the counter a test or a job asserts
+ubatch-fit	tests/CMakeLists.txt	(file)	test-ubatch-fit	1	required	

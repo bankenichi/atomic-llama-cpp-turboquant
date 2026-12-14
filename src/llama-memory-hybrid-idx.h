@@ -84,6 +84,9 @@ public:
     // layer-major prompt order: the hybrid's parts and the indexer cache replay (the k-pool layout is kept per ubatch)
     bool supports_replay() const override;
 
+    // --ubatch-fit-cells: the indexer cache tracks the attention cache cell for cell, so it takes the same reserve cells
+    void set_reserve_cells(uint32_t n_cells) override;
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 

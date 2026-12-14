@@ -71,6 +71,8 @@ struct llama_context {
     void moe_usage_restore();
     // Basalt port prefill row 4b: see llama_layer_major_batches
     uint64_t layer_major_batches() const { return lm_batches; }
+    // the single configuration: see llama_ubatch_fit_batches
+    uint64_t ubatch_fit_batches() const { return ub_fit_batches; }
     bool elastic_settle();
     uint64_t elastic_room_wanted(int64_t positions) const;
 
@@ -638,6 +640,16 @@ private:
     // batches of several pieces that ran piece by piece, by reason (lm_prefix); the first of each reason is logged
     static constexpr int LM_SKIP_N = 5;
     uint64_t    lm_skipped[LM_SKIP_N] = {};
+
+    // --ubatch-fit-cells (the single configuration of the Basalt port): the graphs are reserved for a full ubatch at
+    // ub_fit cells (and for the ubatch below at all of them); a batch whose graphs span more cells runs in smaller
+    // ubatches. 0: off (decided at load after the memory's capability)
+    uint32_t ub_fit = 0;
+    uint64_t ub_fit_batches = 0;     // batches that ran in smaller ubatches
+    uint32_t ub_fit_min     = 0;     // the smallest ubatch they ran in
+    uint32_t ub_run         = 0;     // the current batch's ubatch (decode), n_ubatch without the fit
+    // the tokens of a ubatch whose graphs span n_kv cells
+    uint32_t ubatch_fit_tokens(uint32_t n_kv) const;
     // runs the groups before the last of a prompt batch; false: the batch runs piece by piece (nothing was computed)
     int lm_prefix(llama_memory_context_i * mctx, bool & used);
 

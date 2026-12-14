@@ -303,6 +303,11 @@ set_tests_properties(test-generate-models PROPERTIES
 llama_test(test-llama-archs NAME test-layer-major LABEL "main behavior"
     ARGS --layer-major -a "^(qwen4exp|qwen35moe)$" -s 42)
 
+# --ubatch-fit-cells on the CPU: the fit's smaller ubatches against a context of that ubatch (every logit equal, both
+# prompt batches counted) and smaller compute buffers at 4,096 cells, for llama, qwen35moe and qwen4exp
+llama_test(test-llama-archs NAME test-ubatch-fit LABEL "main behavior"
+    ARGS --ubatch-fit -a "^(llama|qwen4exp|qwen35moe)$" -s 42)
+
 # exact KV tail on the generated llama, qwen35 and qwen4exp models (docs/development/kv-exact-tail.md). Their own
 # fixture with a fixed seed: the shared one draws new weights on every run, and on about one draw in five the QSA
 # model's logits hardly depend on its KV cache (a turbo3 cache moves them by 1e-6 instead of 1e-4..2e-3), so the

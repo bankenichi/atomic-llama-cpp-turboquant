@@ -1864,6 +1864,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_stream          = params.moe_stream;
     cparams.kv_elastic          = params.kv_elastic;
     cparams.vram_reserve_mib    = params.vram_reserve_mib;
+    cparams.ubatch_fit_cells    = (uint32_t) std::max(0, params.ubatch_fit_cells);
     cparams.moe_cache_profile      = params.moe_cache_profile.empty()      ? nullptr : params.moe_cache_profile.c_str();
     cparams.moe_cache_profile_save = params.moe_cache_profile_save.empty() ? nullptr : params.moe_cache_profile_save.c_str();
 

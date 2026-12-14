@@ -2923,6 +2923,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_VRAM_RESERVE_MIB"));
     add_opt(common_arg(
+        {"--ubatch-fit-cells"}, "N",
+        "reserve the compute buffers for a full ubatch (-ub) at N cells of KV, not at all of -c; a batch whose cells pass "
+        "N runs in smaller ubatches (-ub x N / cells tokens, on a 256-token grid), so every graph fits the same buffers. "
+        "The buffers of a large -ub with a long -c otherwise grow with both (the attention masks are cells x tokens). "
+        "A draft context made from these parameters uses it too (default: 0, off) [EXPERIMENTAL]",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--ubatch-fit-cells must be 0 or more");
+            }
+            params.ubatch_fit_cells = value;
+        }
+    ).set_env("LLAMA_ARG_UBATCH_FIT_CELLS"));
+    add_opt(common_arg(
         {"--moe-cache-profile"}, "FNAME",
         "warm start: fill the MoE cache before the first token with the experts this profile uses most: a ranking (Basalt's "
         "v1 .prof or Strata's STRP format), or frequencies written by --moe-cache-profile-save (default: none, the cache "

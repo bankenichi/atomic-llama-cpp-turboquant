@@ -187,6 +187,12 @@ struct llama_memory_i {
     // (llama_memory_context_i::replay_save and replay_seek). Asked when the context is made; a batch can still refuse
     // at its start (its first replay_save)
     virtual bool supports_replay() const { return false; }
+
+    // fork (--ubatch-fit-cells, the single configuration of the Basalt port): the most KV cells a graph spans while
+    // the next n_tokens tokens are placed (its n_kv, padded as the graph pads it), 0 when this memory cannot say; and
+    // the cells init_full's context reserves the graphs for (0: all of them)
+    virtual uint32_t n_kv_bound(uint32_t n_tokens) const { GGML_UNUSED(n_tokens); return 0; }
+    virtual void     set_reserve_cells(uint32_t n_cells) { GGML_UNUSED(n_cells); }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

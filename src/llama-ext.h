@@ -116,6 +116,10 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 // order engaged before it compares its outputs
 LLAMA_API uint64_t llama_layer_major_batches(const struct llama_context * ctx);
 
+// fork: the batches that ran in smaller ubatches under --ubatch-fit-cells (llama_context_params.ubatch_fit_cells), so a
+// test or a job checks that the fit engaged
+LLAMA_API uint64_t llama_ubatch_fit_batches(const struct llama_context * ctx);
+
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);

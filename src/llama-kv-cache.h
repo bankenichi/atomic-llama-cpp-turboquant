@@ -276,6 +276,12 @@ public:
     // layer-major prompt order: a batch replays unless the exact tail moves rows between slots on each apply
     bool supports_replay() const override { return !has_tail(); }
 
+    // --ubatch-fit-cells: the n_kv of the graphs while the next n_tokens are placed (get_n_kv's padding over the cells
+    // in use plus n_tokens, the size at most), and the cells init_full's context reserves for (all when 0)
+    uint32_t n_kv_bound(uint32_t n_tokens) const override;
+    void     set_reserve_cells(uint32_t n_cells) override { n_reserve_cells = n_cells; }
+    uint32_t get_reserve_cells() const;
+
     // allocate the tail buffers and turn the tail on; n_reserve rows per sequence are kept exact past the window (so a
     // rollback of up to that many positions keeps them), n_ubatch sizes the slots of the rows of one ubatch
     // returns false with the reason when this cache cannot take a tail
@@ -457,6 +463,9 @@ private:
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
+
+    // --ubatch-fit-cells: the cells init_full's context reserves the graphs for, 0 = all
+    uint32_t n_reserve_cells = 0;
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;

@@ -665,6 +665,7 @@ struct common_params {
     bool   moe_stream          = false; // prefill streaming: large ubatches read the experts from a ring of cache slots filled on a second stream
     bool    kv_elastic         = false; // elastic KV: a floor of cells at start, grown by steps from the MoE cache's VRAM (Basalt's)
     int32_t vram_reserve_mib   = 1024;  // with kv_elastic: VRAM left free on the card for other programs
+    int32_t ubatch_fit_cells   = 0;     // compute buffers for a full ubatch at this many KV cells, smaller ubatches above (0 = off)
     std::string moe_cache_profile;      // expert profile that fills the MoE cache before the first token (warm start)
     std::string moe_cache_profile_save; // where the expert profile learned in the session is written at exit
 

@@ -222,6 +222,14 @@ bool llama_memory_hybrid::supports_replay() const {
     return mem_attn->supports_replay() && mem_recr->supports_replay();
 }
 
+uint32_t llama_memory_hybrid::n_kv_bound(uint32_t n_tokens) const {
+    return mem_attn->n_kv_bound(n_tokens);
+}
+
+void llama_memory_hybrid::set_reserve_cells(uint32_t n_cells) {
+    mem_attn->set_reserve_cells(n_cells);
+}
+
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem) :

@@ -323,6 +323,13 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Backends: any. Tests: none on the CPU (the server path needs a model); the card row is owed.
 - Doc: `docs/development/basalt-port.md` (prefill row 5).
 
+### ubatch-fit — compute buffers for a full ubatch at N cells (Basalt port, the single configuration)
+- Hook table rows: 16 required (`ubatch_fit_cells` in `include/llama.h` and `src/llama-cparams.h`, the context's copy, `--ubatch-fit-cells` in `common/arg.cpp`, the cparams in `common/common.cpp`; `n_kv_bound(` and `set_reserve_cells(` in `src/llama-memory.h`; `used_max_p1()` in `llama_kv_cache::n_kv_bound` and `get_reserve_cells()` in `src/llama-kv-cache.cpp`; the hybrid's and hybrid-idx's forwarding and the indexer's pools of the reserve cells; the ON/OFF line, `set_reserve_cells(0)` in `sched_reserve`, `init_batch(*balloc, ub_run` in `decode`, the layer-major boundary at `ub_run` in `lm_prefix`; `llama_ubatch_fit_batches` in `src/llama-ext.h`; `test-ubatch-fit` in `tests/CMakeLists.txt`).
+- Opt-in `--ubatch-fit-cells N` (env `LLAMA_ARG_UBATCH_FIT_CELLS`), decided once at load by the context: a memory that bounds a graph's cells (`n_kv_bound`: the attention KV, the hybrids) with more than N cells and causal attention. The compute buffers are reserved for a full ubatch (`-ub`) at N cells (`set_reserve_cells`: the full context's n_kv, and the indexer's pools) and for the ubatch of a batch over all the cells at all of them; a batch whose graphs would span more than N cells runs in ubatches of `n_ubatch x N / cells` tokens (on a 256-token grid, 32 below), so cells x tokens never pass the reserve's. An MTP chain and a batch of spans keep one ubatch. A draft context made from the same parameters takes it too.
+- Engagement: stderr at load `llama_context: ubatch fit ON: the compute buffers hold a U-token ubatch at N cells and a u-token one at all C; ...` or `ubatch fit OFF (--ubatch-fit-cells N): <reason>`; per batch that runs smaller `llama_context: ubatch fit: a batch of T tokens over up to K cells runs in ubatches of u tokens ...`; the exit line (batches, the smallest ubatch); `llama_ubatch_fit_batches(ctx)`.
+- Backends: any. Tests: `test-ubatch-fit` (`test-llama-archs --ubatch-fit`, the CPU backend: llama, qwen35moe, qwen4exp; the fit's ubatches against a context of that ubatch, every logit equal, both prompt batches counted; smaller compute buffers at 4,096 cells).
+- Doc: `docs/development/basalt-port.md` (Round B: the single configuration).
+
 ### moe-profile — expert profiles (record and replay)
 - Hook table rows: 6 required.
 - Surface: `--moe-cache-profile`, `--moe-cache-profile-save`.

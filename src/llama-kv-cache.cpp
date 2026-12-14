@@ -1610,6 +1610,28 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
+uint32_t llama_kv_cache::n_kv_bound(uint32_t n_tokens) const {
+    // get_n_kv's padding: a slot is found below the cells in use plus the tokens placed, so no graph of the next
+    // n_tokens spans more
+    const uint32_t n_pad = 256;
+
+    uint32_t result = 0;
+    for (uint32_t s = 0; s < (uint32_t) v_cells.size(); ++s) {
+        const auto & cells = v_cells[s];
+        const uint64_t want = (uint64_t) cells.used_max_p1() + n_tokens;
+        const uint32_t padded = (uint32_t) std::min<uint64_t>(cells.size(), std::max<uint64_t>(n_pad, GGML_PAD(want, n_pad)));
+        result = std::max(result, padded);
+    }
+
+    return result;
+}
+
+uint32_t llama_kv_cache::get_reserve_cells() const {
+    const uint32_t size = get_size();
+
+    return n_reserve_cells > 0 ? std::min(n_reserve_cells, size) : size;
+}
+
 uint32_t llama_kv_cache::get_n_seq_max() const {
     return n_seq_max;
 }
@@ -4571,7 +4593,9 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+    // the cells the graphs are reserved for: all of them, or --ubatch-fit-cells (whose context reserves the corner
+    // over all cells itself)
+    n_kv = kv->get_reserve_cells();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;

@@ -87,6 +87,7 @@ struct llama_cparams {
     bool   moe_stream;
     bool    kv_elastic;
     int32_t vram_reserve_mib;
+    uint32_t ubatch_fit_cells;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

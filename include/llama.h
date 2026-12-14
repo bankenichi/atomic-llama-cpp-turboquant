@@ -447,6 +447,7 @@ extern "C" {
         bool         moe_stream;             // with the MoE cache: ubatches of 2,048 tokens or more read the experts from a ring of cache slots that a second stream fills ahead of each layer (Basalt's prefill streaming) [EXPERIMENTAL]
         bool         kv_elastic;             // elastic KV (Basalt's): the attention KV backs 32,768 cells at start and grows by 16,384 up to n_ctx, taking the VRAM of the MoE cache's first slots when the card is short; llama_elastic_trim gives it back [EXPERIMENTAL]
         int32_t      vram_reserve_mib;       // with kv_elastic: the VRAM (MiB) a grow and the MoE cache leave free on the card for other programs (Basalt's --vram-reserve-mib)
+        uint32_t     ubatch_fit_cells;       // compute buffers reserved for an n_ubatch-token graph at this many KV cells (and the graph over all n_ctx cells at the same product); a batch over more cells runs in smaller ubatches, n_ubatch*ubatch_fit_cells/cells tokens on a 256-token grid; 0 = off [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

@@ -403,6 +403,7 @@ llama_context::llama_context(
     cparams.moe_stream          = params.moe_stream;
     cparams.kv_elastic          = params.kv_elastic;
     cparams.vram_reserve_mib    = params.vram_reserve_mib >= 0 ? params.vram_reserve_mib : (int32_t) LLAMA_ELASTIC_RESERVE_MIB;
+    cparams.ubatch_fit_cells    = params.ubatch_fit_cells;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -864,6 +865,31 @@ llama_context::llama_context(
             LLAMA_LOG_WARN("%s: the hosted MoE op and prefill streaming need the MoE cache (moe_cache_size): ignored\n", __func__);
         }
 
+        // --ubatch-fit-cells (the single configuration): the one owner of the switch. ON: the graphs are reserved for a
+        // full ubatch at ub_fit cells and for the ubatch of a batch over all the cells at all of them (sched_reserve);
+        // decode runs a batch over more cells in smaller ubatches (ubatch_fit_tokens)
+        if (cparams.ubatch_fit_cells > 0) {
+            const uint32_t n_cells = memory ? memory->n_kv_bound(cparams.n_ctx) : 0;
+            std::string why;
+            if (n_cells == 0) {
+                why = "the memory cannot bound the cells of a graph";
+            } else if (!cparams.causal_attn) {
+                why = "non-causal attention runs a batch in one ubatch";
+            } else if (cparams.ubatch_fit_cells >= n_cells) {
+                why = format("the KV has %u cells, within the %u", n_cells, cparams.ubatch_fit_cells);
+            }
+            if (why.empty()) {
+                ub_fit = cparams.ubatch_fit_cells;
+                memory->set_reserve_cells(ub_fit);
+                fprintf(stderr, "llama_context: ubatch fit ON: the compute buffers hold a %u-token ubatch at %u cells and a "
+                        "%u-token one at all %u; a batch over %u cells runs in smaller ubatches (--ubatch-fit-cells)\n",
+                        cparams.n_ubatch, ub_fit, ubatch_fit_tokens(n_cells), n_cells, ub_fit);
+            } else {
+                fprintf(stderr, "llama_context: ubatch fit OFF (--ubatch-fit-cells %u): %s\n", cparams.ubatch_fit_cells, why.c_str());
+            }
+            fflush(stderr);
+        }
+
         sched_reserve();
 
         // round B: after the compute buffers, the expert cache takes the VRAM above the reserve (its warm start follows)
@@ -956,6 +982,11 @@ llama_context::~llama_context() {
         fprintf(stderr, "llama_context: layer-major prompt order: %llu batches, %llu graphs before their last group, "
             "%llu batches of several pieces ran piece by piece\n", (unsigned long long) lm_batches,
             (unsigned long long) lm_graphs, (unsigned long long) skipped);
+        fflush(stderr);
+    }
+    if (ub_fit > 0) {
+        fprintf(stderr, "llama_context: ubatch fit: %llu batches ran in smaller ubatches, the smallest %u tokens\n",
+            (unsigned long long) ub_fit_batches, ub_fit_min);
         fflush(stderr);
     }
     for (auto & ev : nextn_ev) {
@@ -1360,6 +1391,31 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+    }
+
+    // --ubatch-fit-cells: the other corner, the ubatch a batch over all the cells runs in, at all of them. A graph in
+    // between spans fewer cells than this one and fewer tokens than the first, at most the same cells x tokens
+    if (ub_fit > 0 && memory) {
+        const uint32_t n_cells    = memory->n_kv_bound(cparams.n_ctx);
+        const uint32_t n_tok_all  = std::max(n_seqs, std::min(n_tokens, ubatch_fit_tokens(n_cells)));
+        memory->set_reserve_cells(0);
+        llama_memory_context_ptr mctx_all = memory->init_full();
+        memory->set_reserve_cells(ub_fit);
+        if (!mctx_all) {
+            throw std::runtime_error("failed to initialize memory module");
+        }
+        const uint32_t n_out_all = std::min(n_tok_all, cparams.n_outputs_max);
+        if (model.no_alloc()) {
+            std::vector<size_t> sizes(backend_buf_exp_size.size(), 0);
+            if (!graph_reserve(n_tok_all, n_seqs, n_out_all, mctx_all.get(), true, sizes.data())) {
+                throw std::runtime_error("failed to size the compute buffers of a ubatch at all cells");
+            }
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+            }
+        } else if (!graph_reserve(n_tok_all, n_seqs, n_out_all, mctx_all.get())) {
+            throw std::runtime_error("failed to allocate the compute buffers of a ubatch at all cells");
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -3261,8 +3317,8 @@ int llama_context::lm_prefix(llama_memory_context_i * mctx, bool & used) {
 
     // the residual between layers: qwen4exp's hc streams, else one row
     const int64_t width = (int64_t) model.hparams.n_embd*std::max<uint32_t>(1, model.hparams.dsv4_hc_mult);
-    ggml_tensor * boundary = own ? lm_check_boundary(width, cparams.n_ubatch, n_pieces)
-                                 : moe_cache->lm_begin(width, cparams.n_ubatch, n_pieces);
+    ggml_tensor * boundary = own ? lm_check_boundary(width, ub_run, n_pieces)
+                                 : moe_cache->lm_begin(width, ub_run, n_pieces);
     if (boundary == nullptr) {
         skip(4);
         lm_cur.replay = true;
@@ -3333,10 +3389,10 @@ int llama_context::lm_prefix(llama_memory_context_i * mctx, bool & used) {
     if (host_t.on) {
         fprintf(stderr, "llama_context: layer-major batch %llu: %u pieces of up to %u tokens, %d groups of %d layers; "
             "the groups before the last took %.1f ms to queue\n", (unsigned long long) lm_batches, n_pieces,
-            cparams.n_ubatch, n_groups, lm_group, (ggml_time_us() - t_lm0)/1000.0);
+            ub_run, n_groups, lm_group, (ggml_time_us() - t_lm0)/1000.0);
     } else {
         fprintf(stderr, "llama_context: layer-major batch %llu: %u pieces of up to %u tokens, %d groups of %d layers\n",
-            (unsigned long long) lm_batches, n_pieces, cparams.n_ubatch, n_groups, lm_group);
+            (unsigned long long) lm_batches, n_pieces, ub_run, n_groups, lm_group);
     }
     fflush(stderr);
 
@@ -3528,10 +3584,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
+    // --ubatch-fit-cells: a batch whose graphs span more cells than the full ubatch's reserve runs in smaller ubatches,
+    // n_ubatch x ub_fit / cells tokens, so its graphs fit the same buffers (an MTP chain and a batch of spans are one
+    // ubatch each, and keep it)
+    ub_run = cparams.n_ubatch;
+    if (ub_fit > 0 && n_tokens_all > 1 && cparams.mtp_chain_n == 0 && !(output_all && balloc->has_spans())) {
+        const uint32_t n_kv_max = memory->n_kv_bound(n_tokens_all);
+        ub_run = ubatch_fit_tokens(n_kv_max);
+        if (ub_run < cparams.n_ubatch && n_tokens_all > ub_run) {
+            ub_fit_batches++;
+            ub_fit_min = ub_fit_min == 0 ? ub_run : std::min(ub_fit_min, ub_run);
+            fprintf(stderr, "llama_context: ubatch fit: a batch of %u tokens over up to %u cells runs in ubatches of %u "
+                    "tokens (n_ubatch %u, reserved at %u cells)\n", n_tokens_all, n_kv_max, ub_run, cparams.n_ubatch, ub_fit);
+            fflush(stderr);
+        }
+    }
+
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, ub_run, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -5999,6 +6071,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_stream                  =*/ false,
         /*.kv_elastic                  =*/ false,
         /*.vram_reserve_mib            =*/ (int32_t) LLAMA_ELASTIC_RESERVE_MIB,
+        /*.ubatch_fit_cells            =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -6327,6 +6400,21 @@ void llama_context::moe_usage_save() {
 
 uint64_t llama_layer_major_batches(const llama_context * ctx) {
     return ctx == nullptr ? 0 : ctx->layer_major_batches();
+}
+
+uint64_t llama_ubatch_fit_batches(const llama_context * ctx) {
+    return ctx == nullptr ? 0 : ctx->ubatch_fit_batches();
+}
+
+uint32_t llama_context::ubatch_fit_tokens(uint32_t n_kv) const {
+    if (ub_fit == 0 || n_kv <= ub_fit) {
+        return cparams.n_ubatch;
+    }
+    // the same cells x tokens as the full ubatch at ub_fit cells, rounded down: to a 256-token grid (Basalt's chunk
+    // grid, serve/loans.cpp: request_chunk) from 256 tokens, to 32 below
+    uint64_t n = (uint64_t) cparams.n_ubatch*ub_fit/n_kv;
+    n = n >= 256 ? n/256*256 : n >= 32 ? n/32*32 : std::max<uint64_t>(n, 1);
+    return (uint32_t) std::min<uint64_t>(n, cparams.n_ubatch);
 }
 
 void llama_context::moe_usage_restore() {

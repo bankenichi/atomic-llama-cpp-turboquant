@@ -203,6 +203,7 @@ static void usage(char ** argv) {
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --layer-major            Check the layer-major prompt order against the piece order (CPU only)\n");
+    LOG("  --ubatch-fit             Check --ubatch-fit-cells: logits against the smaller ubatch, compute buffers (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2240,6 +2241,151 @@ static int test_layer_major(const std::string & arch_filter, const size_t seed, 
     return n_failed == 0 ? 0 : 1;
 }
 
+// --ubatch-fit: --ubatch-fit-cells (llama_context_params.ubatch_fit_cells) on the CPU backend, for an attention-only KV
+// (llama), a hybrid (qwen35moe) and a hybrid with the QSA indexer cache (qwen4exp).
+// (a) The fit's smaller ubatches give the logits of a context whose n_ubatch is that size: the toy's 256 cells pad every
+//     graph to all of them, so with 64 reserve cells a 32-token n_ubatch runs a batch in ubatches of 8 tokens, against a
+//     context of n_ubatch 8. Every logit must be equal, and both prompt batches must be counted
+//     (llama_ubatch_fit_batches), none without the fit.
+// (b) At 4,096 cells the fit's compute buffers (a 256-token ubatch at 256 cells, a 16-token one at all 4,096) are smaller
+//     than the buffers of a 256-token ubatch at all 4,096 cells.
+static int test_ubatch_fit(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const std::vector<uint32_t> batches = { 128, 96, 1 }; // two prompt batches and one token (the toy's n_ctx is 256)
+    const uint64_t n_fit_want = 2;
+    uint32_t n_all = 0;
+    for (uint32_t n : batches) {
+        n_all += n;
+    }
+    const std::vector<llama_token> tokens = get_tokens(n_all, 128, seed);
+
+    const llm_arch archs[] = { LLM_ARCH_LLAMA, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP };
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    common_log_flush(common_log_main());
+    LOG("|%12s|%6s|%12s|%11s|%15s|%15s|%s\n", "Model arch.", "Config", "max |diff|", "fit batches", "compute off MiB",
+        "compute fit MiB", "Status");
+
+    for (const llm_arch arch : archs) {
+        if (!arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) {
+                continue;
+            }
+            if (!moe && moe_mandatory(arch)) {
+                continue;
+            }
+            const char * config_name = moe ? "MoE" : "Dense";
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER);
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+            const auto make = [&](uint32_t n_ctx, uint32_t n_batch, uint32_t n_ubatch, uint32_t fit) {
+                llama_context_params ctx_params = llama_context_default_params();
+                ctx_params.n_ctx            = n_ctx;
+                ctx_params.n_threads        = 4;
+                ctx_params.n_threads_batch  = 4;
+                ctx_params.n_batch          = n_batch;
+                ctx_params.n_ubatch         = n_ubatch;
+                ctx_params.ubatch_fit_cells = fit;
+                ud.verbosity = LOG_LEVEL_OUTPUT;
+                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                ud.verbosity = verbosity;
+                if (!lctx) {
+                    throw std::runtime_error("failed to create llama context");
+                }
+                return lctx;
+            };
+
+            // the logits of every token of the three batches, and the batches the fit ran in smaller ubatches
+            const auto run = [&](uint32_t n_ubatch, uint32_t fit, uint64_t & n_fit) {
+                llama_context_ptr lctx = make(0, batches[0], n_ubatch, fit);
+                std::vector<float> ret;
+                ret.reserve((size_t) n_all*n_vocab);
+                common_batch batch(lctx.get());
+                uint32_t pos = 0;
+                for (uint32_t n : batches) {
+                    batch.clear();
+                    for (uint32_t i = 0; i < n; i++) {
+                        batch.add(tokens[pos + i], pos + i, 0, true);
+                    }
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                        throw std::runtime_error("failed to decode batch");
+                    }
+                    for (uint32_t i = 0; i < n; i++) {
+                        const float * logits_ith = llama_get_logits_ith(lctx.get(), i);
+                        ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+                    }
+                    pos += n;
+                }
+                n_fit = llama_ubatch_fit_batches(lctx.get());
+                return ret;
+            };
+
+            // the compute buffers a context reserves, summed over its buffer types
+            const auto compute = [&](uint32_t n_ctx, uint32_t n_ubatch, uint32_t fit) {
+                llama_context_ptr lctx = make(n_ctx, n_ubatch, n_ubatch, fit);
+                size_t sum = 0;
+                for (const auto & [buft, mb] : llama_get_memory_breakdown(lctx.get())) {
+                    GGML_UNUSED(buft);
+                    sum += mb.compute;
+                }
+                return sum;
+            };
+
+            uint64_t n_fit_ref = 0;
+            uint64_t n_fit     = 0;
+            const std::vector<float> ref = run(8, 0, n_fit_ref);
+            const std::vector<float> got = run(32, 64, n_fit);
+            double max_diff = 0.0;
+            for (size_t i = 0; i < ref.size() && i < got.size(); ++i) {
+                max_diff = std::max(max_diff, (double) std::fabs(ref[i] - got[i]));
+            }
+            const size_t c_off = compute(4096, 256, 0);
+            const size_t c_fit = compute(4096, 256, 256);
+            const bool ok = got.size() == ref.size() && max_diff == 0.0 && n_fit == n_fit_want && n_fit_ref == 0 &&
+                            c_fit < c_off;
+            LOG("|%12s|%6s|%12.3e|%11llu|%15.2f|%15.2f|%s\n", llama_arch_name(arch), config_name, max_diff,
+                (unsigned long long) n_fit, c_off/1048576.0, c_fit/1048576.0,
+                ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m");
+            n_tests++;
+            n_failed += ok ? 0 : 1;
+        }
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    LOG("%zu/%zu ubatch-fit tests passed\n", n_tests - n_failed, n_tests);
+    if (n_tests == 0) {
+        LOG_ERR("%s: no arch matched\n", __func__);
+        return 1;
+    }
+    return n_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2255,6 +2401,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool layer_major = false;
+    bool ubatch_fit  = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2343,6 +2490,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--ubatch-fit") == 0) {
+            ubatch_fit = true;
         } else if (strcmp(argv[i], "--layer-major") == 0) {
             layer_major = true;
         } else {
@@ -2365,6 +2514,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (ubatch_fit) {
+            return test_ubatch_fit(arch_filter, seed, stdev, verbosity);
         }
         if (layer_major) {
             return test_layer_major(arch_filter, seed, stdev, verbosity);

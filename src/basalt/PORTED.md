@@ -579,6 +579,16 @@ experts when they come back), and `llama_elastic_trim` gives the cells above the
 taking them again at once. The server trims where Basalt's `slot_kv_trim` runs: a request whose prompt is cut, a slot
 erase, and the context-shift path that rebuilds the cache. Glue, opt-in.
 
+Round B, the single configuration: Basalt sizes a prompt chunk by what its buffers may take (`plan_lend` in
+`serve/loans.cpp`: the largest chunk on a 256-token grid whose `Prefill::bytes_needed` fits the slots the cache lends),
+and its prompt attention reads only the cells the indexer selects, so its buffers do not grow with the context. The
+fork's graphs hold masks of cells x tokens (the attention mask, QSA's selection mask, the indexer's scores and pool
+mask), and llama.cpp reserves them for every cell of `-c`. With `--ubatch-fit-cells N` (glue, opt-in) the context
+reserves the graphs for a full ubatch at N cells (`set_reserve_cells` on the memory: the full context's n_kv and the
+indexer's pools) and for the ubatch of a batch over all the cells at all of them, and `decode` runs a batch whose graphs
+span more than N cells (`n_kv_bound`) in ubatches of `n_ubatch x N / cells` tokens, on Basalt's 256-token grid: the
+chunk sized by the budget, with cells x tokens as the fork's bytes.
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -586,7 +596,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -680,5 +690,8 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `tools/server/server-context.cpp`, `common/arg.cpp`, `common/common.h` | `init` (`warm_prompt_path`), the options | `warm_prompt_path(`, `--prompt-warmup`, `prompt_warmup` | Basalt's prompt-path warm-up: two internal prompts through slot 0 at load (prefill row 5, opt-in) |
 | `src/llama-moe-cache.cpp`, `src/llama-context.cpp`, `include/llama.h` | `usage_save`, `usage_restore` | `llama_moe_usage_save`, `llama_moe_usage_restore` | the warm-up leaves the cache's usage counts as they were, like Basalt's saved `drive.d.usage` |
 | `src/llama-context.cpp`, `include/llama.h`, `tools/server/server-context.cpp` | `elastic_room_wanted`, `warm_prompt_path` | `llama_elastic_room_wanted(` | a warm-up pass only when its cells fit beside the cache as it is (Basalt's `slot_room_wanted`) |
+| `src/llama-memory.h`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache.h`, `src/llama-memory-hybrid.cpp`, `src/llama-memory-hybrid-idx.cpp` | `llama_memory_i`, `n_kv_bound`, the full context's constructor, the hybrids, the full kpool context | `n_kv_bound(`, `set_reserve_cells(`, `get_reserve_cells()` | the memory bounds a graph's cells and reserves for N cells (`--ubatch-fit-cells`) |
+| `src/llama-context.cpp`, `src/llama-context.h`, `src/llama-cparams.h`, `include/llama.h`, `src/llama-ext.h` | the constructor, `sched_reserve`, `decode`, `lm_prefix`, `~llama_context` | `ubatch fit ON: `, `set_reserve_cells(0)`, `init_batch(*balloc, ub_run`, `ubatch_fit_cells`, `llama_ubatch_fit_batches` | the switch's one owner, the reserve at both corners, a batch's smaller ubatches, the layer-major boundary at the batch's ubatch, the counter |
+| `common/arg.cpp`, `common/common.cpp`, `common/common.h`, `tests/CMakeLists.txt` | the options, the cparams, the test list | `--ubatch-fit-cells`, `test-ubatch-fit` | the switch and its CPU test |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

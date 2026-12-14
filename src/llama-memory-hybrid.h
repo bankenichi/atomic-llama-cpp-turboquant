@@ -92,6 +92,11 @@ public:
     // layer-major prompt order: both parts replay
     bool supports_replay() const override;
 
+    // --ubatch-fit-cells: the attention cache bounds the graphs and takes the reserve cells (the recurrent state has no
+    // cells per token)
+    uint32_t n_kv_bound(uint32_t n_tokens) const override;
+    void     set_reserve_cells(uint32_t n_cells) override;
+
 private:
     const llama_hparams & hparams;
 
