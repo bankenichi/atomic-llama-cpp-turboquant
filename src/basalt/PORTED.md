@@ -114,8 +114,8 @@ and the function that scales it with the link speed.
 | Fork file | Basalt file | Changes |
 |---|---|---|
 | `include/basalt/models/qwen4exp/prefill/prefill.hpp` | `include/basalt/models/qwen4exp/prefill/prefill.hpp` | only the three `kStreamAllMin*` constants of `class Prefill`, in a struct; the rest of the class is Basalt's prefill engine and is not ported |
-| `src/models/qwen4exp/load/helpers.hpp` | `src/models/qwen4exp/load/helpers.hpp` | only `stream_all_min_for_gbps` |
-| `src/models/qwen4exp/load/helpers.cpp` | `src/models/qwen4exp/load/helpers.cpp` | only `stream_all_min_for_gbps`, with its comment |
+| `src/models/qwen4exp/load/helpers.hpp` | `src/models/qwen4exp/load/helpers.hpp` | only `stream_all_min_for_gbps` and (round K3, D1a) `adapt_swaps_for_gbps` |
+| `src/models/qwen4exp/load/helpers.cpp` | `src/models/qwen4exp/load/helpers.cpp` | only `stream_all_min_for_gbps` and (round K3, D1a) `adapt_swaps_for_gbps`, with their comments |
 
 Round K1, Basalt's decode kernels inside ggml-cuda. ggml does not include from `src/`, so these files keep Basalt's paths
 under `ggml/src/ggml-cuda/basalt/` (`include/` and `src/`); `log.hpp` and `format_check.hpp` there are copies of the
@@ -396,6 +396,23 @@ headers it includes that earlier rounds did not bring. Compiled as target `ggml-
 | `src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp` | `src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp` | none |
 | `include/basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp` | `include/basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp` | none |
 | `include/basalt/models/qwen4exp/kernels/hc_fused.hpp` | `include/basalt/models/qwen4exp/kernels/hc_fused.hpp` | none |
+
+Round K3, D1a, Basalt's adaptive expert tier: which missed experts a round swaps into the expert cache and which
+resident ones leave (`SwapRanker`), as Basalt ranks them. The fork's hosted MoE cache calls it over its own residency
+table through `src/llama-moe-tier.cpp` (compiled as C++20 with the hosted MoE, since the header uses `std::span`). The
+rest is glue in `src/llama-moe-cache.cpp` (`tier_window`), written after Basalt's `src/models/qwen4exp/serve/tiers.cpp`
+(`xq_round`, `xq_advance`) and `serve/batch.cpp` for one card whose experts all stay in host memory: the routed entries
+counted per expert, a round in a window with no swaps in flight and two windows after one with swaps, the swap cap from
+`adapt_swaps_for_gbps` (above), four times the cap after a saturated round, a decay of 0.85 a round, and the copies on
+the admitter's stream. Basalt's exchange copies back to RAM, its peer tiers and its landed words have no counterpart
+here (the fork keeps every expert in host memory and lands a copy when its batch is done). Two pieces are new: the link
+probe follows Basalt's `probe_h2d_gbps` (`src/core/card_link.cpp`: four bursts of 256 MiB from page-locked memory, the
+fastest one) with ggml's host buffer type and timer, and a miss takes an empty slot at once (Basalt's server fills
+every slot from its profile before the first request; the fork's cache may start empty).
+
+| Fork file | Basalt file | Changes |
+|---|---|---|
+| `src/models/qwen4exp/serve/tier_rank.hpp` | `src/models/qwen4exp/serve/tier_rank.hpp` | none |
 
 ## Hooks in upstream-owned files
 
