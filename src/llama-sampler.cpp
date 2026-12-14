@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-grammar.h"
+#include "llama-ext.h" // fork: llama_sampler_chain_set_token_only
 
 #include "ggml-cpp.h"
 
@@ -2344,16 +2345,18 @@ struct llama_sampler * llama_sampler_init_temp_ext(float temp, float delta, floa
 }
 
 // fork (round K3, D3): a chain that runs on the backend and ends in greedy, whose other samplers all keep the largest
-// logit (top-k, top-p, min-p, a temperature, or none), picks the argmax of the logits whatever those samplers do: the
-// backend computes only the argmax and the token is all that comes back (no top-k pass over the vocabulary, no
-// filtered logits or candidates to copy). A tie between equal largest logits takes the lowest token id.
-// LLAMA_SAMPLER_GREEDY_LEAN=0 runs the whole chain.
+// logit (top-k, top-p, min-p, a temperature, or none), picks the argmax of the logits whatever those samplers do. If
+// its owner reads only the token (llama_sampler_chain_set_token_only), the backend computes only the argmax and the
+// token is all that comes back (no top-k pass over the vocabulary, no filtered logits or candidates to copy); otherwise
+// the chain gives upstream's outputs. Ties follow the backend's argmax (the CPU's and CUDA's cluster kernel take the
+// lowest token id). LLAMA_SAMPLER_GREEDY_LEAN=0 runs the whole chain.
 static bool llama_sampler_chain_greedy_lean(const llama_sampler_chain * chain) {
     static const bool on = [] {
         const char * e = getenv("LLAMA_SAMPLER_GREEDY_LEAN");
         return e == nullptr || atoi(e) != 0;
     }();
-    if (!on || chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_greedy_i) {
+    if (!on || !chain->token_only || chain->samplers.empty() ||
+        chain->samplers.back().ptr->iface != &llama_sampler_greedy_i) {
         return false;
     }
     for (const auto & s : chain->samplers) {
@@ -2365,6 +2368,12 @@ static bool llama_sampler_chain_greedy_lean(const llama_sampler_chain * chain) {
         }
     }
     return true;
+}
+
+void llama_sampler_chain_set_token_only(struct llama_sampler * chain, bool token_only) {
+    if (chain != nullptr && chain->iface == &llama_sampler_chain_i) {
+        ((llama_sampler_chain *) chain->ctx)->token_only = token_only;
+    }
 }
 
 // xtc

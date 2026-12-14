@@ -33,6 +33,10 @@ struct llama_sampler_chain {
     mutable int64_t t_sample_us;
 
     mutable int32_t n_sample;
+
+    // fork (round K3, D3): the owner reads only the sampled token (llama_sampler_chain_set_token_only), so a greedy
+    // chain on the backend may send back the token alone
+    bool token_only = false;
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);

@@ -4,6 +4,7 @@
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
+#include "../src/llama-ext.h" // fork: llama_sampler_chain_set_token_only
 
 #include "ggml.h"
 
@@ -639,6 +640,12 @@ struct common_sampler * common_sampler_init(
         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
 
         params.backend_sampling = false;
+    }
+
+    // fork (round K3, D3): without n_probs this sampler reads only the backend's token, so a greedy backend chain may
+    // send back only the token (llama_sampler_chain_set_token_only)
+    if (params.backend_sampling && params.n_probs == 0) {
+        llama_sampler_chain_set_token_only(chain, true);
     }
 
     auto * result = new common_sampler {

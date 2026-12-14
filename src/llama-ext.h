@@ -139,6 +139,11 @@ LLAMA_API const llama_token * llama_get_mtp_chain_ids(struct llama_context * ctx
 // (each group in no particular order; synchronizes), or nullptr with *k = 0.
 LLAMA_API void                llama_set_mtp_chain_top_k(struct llama_context * ctx, int32_t k);
 LLAMA_API const float *       llama_get_mtp_chain_top  (struct llama_context * ctx, int32_t * k);
+// fork (round K3, D3): the owner of a sampler chain reads only the sampled token, never the filtered logits, the
+// candidates or the probabilities. With backend sampling, a chain that ends in greedy and whose other samplers keep the
+// largest logit then computes only the argmax and sends back only the token (the default, false, keeps upstream's
+// outputs). No effect on a sampler that is not a chain.
+LLAMA_API void                llama_sampler_chain_set_token_only(struct llama_sampler * chain, bool token_only);
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // span id of an entry, 0 (default) = no span
 // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
