@@ -2256,11 +2256,16 @@ backed (the floor is a suffix of the slots); its rows are replaced as before, so
 | Row | Fixed cache | Elastic KV | Basalt |
 |---|---|---|---|
 | KLD against the whole KV, 8,192 tokens, the KV growing three times (test floor and step) and at Basalt's floor | (base) | 0 (both; PPL equal) | |
-| conv fixture at 512k, daily configuration: first, warm, card peak, desktop share | 98.8 / 103.3 tok/s (the morning's run, reused) | stopped at load (fixed above); rerun owed | 297.8 / 327.7 tok/s (temperature 0) |
-| conv fixture at 64k | 231.6 / 245.6 tok/s, 2.65 tokens a step, peak 15,498 MiB with 1,021 MiB desktop | stopped at load; rerun owed | |
-| 64k document, then conv decode | run owed | stopped at load; rerun owed | 275.3 / 296.6 tok/s |
-| a conversation growing past the floor to 160k: step time and hit rate by window | run owed | run owed | |
-| the same conversation after compression: steps until the hit rate recovers | run owed | run owed | |
+| conv fixture at 512k, daily configuration: first, warm, card peak, desktop share | 98.8 / 103.3 tok/s (cache 1,050 MiB; the morning's run, reused) | **202.2 / 211.9 tok/s** (2.05x), 2.74 / 2.78 tokens a step, 13.6 / 13.1 ms a step; peak 15,128 MiB with 794 MiB desktop | 297.8 / 327.7 tok/s (temperature 0) |
+| conv fixture at 64k (fixed: cache 9,850 MiB; elastic: ceiling 12,000) | 248.9 / 243.3 tok/s, 10.85 / 10.71 ms a step, peak 15,255 MiB (231.6 / 245.6 on b1775399a) | 223.7 / 235.8 tok/s, 11.58 / 10.77 ms a step, peak 15,040 MiB | |
+| 64k document, then conv decode (512k) | dropped by the trim (the 512k fixed row is far below) | prompt 84.7 s (774 tok/s), then 107.5 / 155.2 tok/s; hit rate 93.7 / 94.9 % | time to first token 3.77 s, then 275.3 / 296.6 tok/s |
+| a conversation growing past the floor to 160k (512k): decode tok/s and hit rate per turn | dropped by the trim | 170.1 (38 tokens), 159.0 (16k), 112.4 (25k), 103.7 (64k), 98.6 (96k), 91.5 (128k), 89.1 (160k); hit rate 92.6 to 96.2 % in every turn, by window 86.7 to 97.9 %; 2 or 3 elastic events a turn; prompts at about 780 tok/s (230 s at 160k) | |
+| the same conversation after compression: steps until the hit rate recovers | dropped by the trim | 192.4 / 201.6 tok/s; the hit rate stays at 91.1 to 95.4 % from the first window: no recovery period | |
+
+With the hit rate steady, the decode slowdown of the growing conversation follows the context length, not the cache.
+The daily configuration's prompts (`-b 2048 -ub 512`) never stream (the stream-all size is 2,048): a 64k document
+takes 84.7 s against Basalt's 3.77 s. Measured on build 313fa906e (job outputs `rb_rows2`; the hit rates re-parsed
+from the servers' logs, the run's parser read the admissions line, which the adaptive tier leaves at 0).
 
 ## Not yet ported
 
