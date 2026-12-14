@@ -1251,6 +1251,17 @@ extern "C" {
     LLAMA_API bool llama_elastic_yield (struct llama_context * ctx);
     LLAMA_API bool llama_elastic_settle(struct llama_context * ctx);
 
+    // elastic KV: the bytes a batch reaching n_positions positions would take from the MoE cache (the KV's grow past the
+    // free VRAM above the reserve); 0 when no grow is due, the room covers it or there is no elastic KV (Basalt's
+    // slot_room_wanted) [EXPERIMENTAL]
+    LLAMA_API uint64_t llama_elastic_room_wanted(const struct llama_context * ctx, int64_t n_positions);
+
+    // the MoE cache's routing counts (the adaptive tier's usage): saved before internal warm-up prompts and restored
+    // after them, so their routing does not seed the first request's adaptation (Basalt's warm_prompt_path); no-ops
+    // without a MoE cache [EXPERIMENTAL]
+    LLAMA_API void llama_moe_usage_save   (struct llama_context * ctx);
+    LLAMA_API void llama_moe_usage_restore(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

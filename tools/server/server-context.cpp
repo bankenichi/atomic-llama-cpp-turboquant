@@ -2146,7 +2146,73 @@ private:
             }
         }
 
+        warm_prompt_path();
+
         return true;
+    }
+
+    // --prompt-warmup (Basalt port prefill row 5): Basalt's QfnEngine::warm_prompt_path (qwen4exp/serve/qfn_serve.cpp)
+    // reads two internal prompts of chunk + 1 and chunk/2 + 257 tokens of ids drawn from a small band, ends them, gives
+    // the slot's cells back and restores the routing usage. Here: n_batch plays the chunk, the prompts run through slot
+    // 0's own path (target, draft, checkpoints) with one token generated, then the slot is erased as SLOT_ERASE does.
+    // Their results go to no waiting task and are dropped; the metrics start after them.
+    void warm_prompt_path() {
+        if (!params_base.prompt_warmup || slots.empty()) {
+            return;
+        }
+        server_slot & slot = slots[0];
+        const int64_t t0      = ggml_time_us();
+        const int64_t cap     = (int64_t) slot.n_ctx - 2;
+        const int64_t n_batch = llama_n_batch(ctx_tgt);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        llama_moe_usage_save(ctx_tgt);
+        int64_t read_n[2] = { 0, 0 };
+        bool ok = true;
+        int k = 0;
+        for (int64_t n : { std::min<int64_t>(n_batch + 1, cap), std::min<int64_t>(n_batch/2 + 257, cap) }) {
+            // Basalt's rule: a pass only when its cells fit beside the cache as it is (no expert leaves it for them)
+            while (n > 1024 && llama_elastic_room_wanted(ctx_tgt, n) > 0) {
+                n -= 256;
+            }
+            read_n[k++] = n;
+            if (llama_elastic_room_wanted(ctx_tgt, n) > 0) {
+                ok = false;
+                continue;
+            }
+            llama_tokens ids((size_t) std::max<int64_t>(n - 1, 1));
+            uint32_t x = 12345u;
+            for (llama_token & t : ids) { // a small band of ordinary ids (Basalt's)
+                x = x*1664525u + 1013904223u;
+                t = (llama_token) ((1000 + (x >> 8) % 4000) % (uint32_t) n_vocab);
+            }
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id     = queue_tasks.get_new_id();
+            task.tokens = server_tokens(ids, false);
+            task.params = server_schema::eval_llama_cmpl_schema(vocab, params_base, params_base.sampling.logit_bias_eog,
+                json { { "n_predict", 1 }, { "cache_prompt", false } });
+            if (!launch_slot_with_task(slot, std::move(task))) {
+                ok = false;
+                break;
+            }
+            // every update reads a batch of the prompt or samples; the bound only stops a slot that never ends
+            for (int64_t i = 0; slot.is_processing() && i < n + 64; ++i) {
+                update_slots();
+            }
+            if (slot.is_processing()) {
+                SRV_WRN("%s", "prompt warm-up: the internal prompt did not end, the slot is released\n");
+                slot.release();
+                ok = false;
+            }
+            slot.prompt_clear();
+        }
+        // the slot's cells back to what the start gave it (Basalt's kv_release to cells0)
+        llama_elastic_trim(ctx_tgt, 0);
+        llama_moe_usage_restore(ctx_tgt);
+        metrics = server_metrics();
+        metrics.init();
+        SRV_INF("prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s\n",
+            (long long) read_n[0], (long long) read_n[1], ok ? "both read" : "one or both skipped",
+            (ggml_time_us() - t0)/1e6);
     }
 
     server_slot * get_slot_by_id(int id_slot) {

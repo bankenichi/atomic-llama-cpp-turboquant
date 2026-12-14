@@ -86,6 +86,11 @@ public:
     // frees its backends
     void hosted_end();
 
+    // the adaptive tier's routing counts (Basalt's drive usage), saved before internal warm-up prompts and restored after
+    // them, so their routing does not seed the first request's adaptation (Basalt port prefill row 5)
+    void usage_save();
+    void usage_restore();
+
     // layer-major prompt order (Basalt port prefill row 4b, LLAMA_PROMPT_LAYER_MAJOR): the ubatch size from which the
     // prefill streams (0: no prefill streaming)
     int64_t lm_stream_min() const;

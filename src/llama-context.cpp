@@ -6193,12 +6193,40 @@ bool llama_context::elastic_settle() {
     return true;
 }
 
+uint64_t llama_context::elastic_room_wanted(int64_t positions) const {
+    return elastic_kv ? elastic_kv->room_wanted(positions) : 0;
+}
+
+void llama_context::moe_usage_save() {
+    if (moe_cache) {
+        moe_cache->usage_save();
+    }
+}
+
+void llama_context::moe_usage_restore() {
+    if (moe_cache) {
+        moe_cache->usage_restore();
+    }
+}
+
+void llama_moe_usage_save(llama_context * ctx) {
+    ctx->moe_usage_save();
+}
+
+void llama_moe_usage_restore(llama_context * ctx) {
+    ctx->moe_usage_restore();
+}
+
 bool llama_elastic_yield(llama_context * ctx) {
     return ctx == nullptr || ctx->elastic_yield();
 }
 
 bool llama_elastic_settle(llama_context * ctx) {
     return ctx == nullptr || ctx->elastic_settle();
+}
+
+uint64_t llama_elastic_room_wanted(const llama_context * ctx, int64_t n_positions) {
+    return ctx == nullptr ? 0 : ctx->elastic_room_wanted(n_positions);
 }
 
 float * llama_get_logits(llama_context * ctx) {

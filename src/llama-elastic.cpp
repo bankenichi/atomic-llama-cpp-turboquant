@@ -98,6 +98,20 @@ bool llama_elastic_kv::adjust(int64_t positions, std::string & err) {
     return fit(std::min<int64_t>(positions + step, max_cells), std::min<int64_t>(positions, max_cells), err);
 }
 
+uint64_t llama_elastic_kv::room_wanted(int64_t positions) const {
+    if (positions <= cells()) {
+        return 0; // no grow is due
+    }
+    // the cells adjust would back (slot_cells and kv_fit's floor), against room_above_reserve
+    const int64_t c   = std::min<int64_t>(std::max<int64_t>(std::min<int64_t>(positions + step, max_cells), floor), max_cells);
+    const int64_t add = (int64_t) grow_bytes(c);
+    if (add <= 0) {
+        return 0;
+    }
+    const int64_t r = std::max<int64_t>(0, room());
+    return add > r ? (uint64_t) (add - r) : 0;
+}
+
 bool llama_elastic_kv::trim(int64_t positions, std::string & err) {
     // the cells in use stay whatever the caller asks (another sequence, a server slot, may hold them)
     int64_t used = 0;

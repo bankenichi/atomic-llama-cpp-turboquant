@@ -183,6 +183,9 @@ struct llama_elastic_kv {
     // (Basalt's slot_kv_back with the solo session's slot_cells: the positions and a grow step); false with err when
     // the KV cannot take the cells. It never gives cells back: that is trim's, at the points Basalt trims.
     bool adjust(int64_t positions, std::string & err);
+    // Basalt's slot_room_wanted: the bytes a batch reaching `positions` positions would take from the expert cache (the
+    // KV's grow past the free VRAM above the reserve); 0 when no grow is due or the room covers it
+    uint64_t room_wanted(int64_t positions) const;
     // Basalt's slot_kv_trim (a request's start, a slot dropped, a context rebuilt shorter): keeps the positions (and the
     // cells in use) and a grow step, the floor at least; the cache maps what that leaves (room_take)
     bool trim(int64_t positions, std::string & err);

@@ -2890,6 +2890,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_STREAM"));
     add_opt(common_arg(
+        {"--prompt-warmup"},
+        "warm the prompt path at load (Basalt's): before the server is ready, two internal prompts of n_batch and "
+        "n_batch/2 + 256 tokens run through slot 0 and are dropped, so the first request finds the prompt kernels loaded, "
+        "the host buffers registered and the graphs made; the MoE cache's routing counts are restored after them "
+        "(default: off) [EXPERIMENTAL]",
+        [](common_params & params) {
+            params.prompt_warmup = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PROMPT_WARMUP"));
+    add_opt(common_arg(
         {"--kv-elastic"},
         "elastic KV (Basalt's): the attention KV backs 32,768 cells at start and grows by steps of 16,384 up to -c as the "
         "conversation needs them, taking the VRAM of the MoE cache's first slots (their experts are computed from host "

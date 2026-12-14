@@ -66,7 +66,11 @@ struct llama_context {
     bool elastic_trim(int32_t n_keep);
     // round B: see llama_elastic_yield and llama_elastic_settle
     bool elastic_yield();
+    // Basalt port prefill row 5: see llama_moe_usage_save
+    void moe_usage_save();
+    void moe_usage_restore();
     bool elastic_settle();
+    uint64_t elastic_room_wanted(int64_t positions) const;
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;

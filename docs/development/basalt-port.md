@@ -1178,6 +1178,26 @@ Basalt runs every piece of a prompt chunk through one layer before the next (`st
 
 Status: coded, opt-in, built; its run on the card is owed (the card is in use, 2026-12-14). The job measures the KLD against the piece order (expected 0) and 16k first, 16k warm and 64k for g = 2 and 4 against the piece order, twice each.
 
+### Round K3, prefill row 5: the prompt path warmed at load
+
+The first prompt after load costs about 0.6 s more than a later one (lazy kernel loads, first host registrations, the
+cache's first fill; the rows above). Basalt pays that at load: `warm_prompt_path` (`serve/qfn_serve.cpp`) prefills two
+internal prompts of a chunk plus one token and half a chunk plus 257 (token ids from a fixed LCG), releases them and
+restores the cache's usage counts. `--prompt-warmup` does the same in the server's `init` through slot 0, with
+`n_batch + 1` and `n_batch / 2 + 257` positions, one token to predict, no prompt cache; with the elastic KV a pass
+shrinks by 256 (down to 1,024) until its cells fit beside the cache as it is and is skipped if they still do not
+(Basalt's `slot_room_wanted`, here `llama_elastic_room_wanted`); then the slot's prompt is cleared, the elastic KV
+trimmed to its floor, the usage counts restored (`llama_moe_usage_save` / `_restore`) and the metrics reset.
+
+Status: coded, opt-in, built; its run on the card is owed (the card is in use, 2026-12-14). The job measures the best
+prefill row's 16k first and warm requests and 64k with and without the warm-up (ABAB, the load time it adds from the
+server's ready time), and the daily driver's conv row at 512k first against warm with and without it.
+
+Decision (2026-12-14): the warm-up's sizes follow the server's `n_batch` (Basalt's chunk), not Basalt's fixed 11,086 and
+8,705 tokens, so the second prompt exercises a partial batch on any configuration.
+Decision (2026-12-14): unlike Basalt (which warms only with its elastic KV), `--prompt-warmup` also runs without
+`--kv-elastic`: the KV is then backed whole and no pass can take the cache's VRAM.
+
 ### Round K: the avenues ledger
 
 Targets (owner): prefill at 85 % of Basalt, decode at 90 %, and as close to Basalt as the avenues allow, with every

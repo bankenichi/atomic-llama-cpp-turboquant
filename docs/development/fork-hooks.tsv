@@ -713,3 +713,13 @@ elastic-kv	common/speculative.cpp	(file)	\bllama_elastic_(yield|settle)\(ctx_tgt
 elastic-kv	tools/server/server-context.cpp	(file)	\bllama_elastic_(yield|settle)\(ctx_tgt\)	2	required	the same around the vision projector
 elastic-kv	src/llama-context.cpp	(file)	\belastic_peer\b	2	required	a draft context's caches join the target's manager and leave it when the draft goes
 elastic-kv	include/llama.h	(file)	\bllama_elastic_(yield|settle)\s*\(	2	required	
+prompt-warmup	tools/server/server-context.cpp	(file)	\bwarm_prompt_path\(	2	required	Basalt's warm_prompt_path: two internal prompts at load (--prompt-warmup)
+prompt-warmup	tools/server/server-context.cpp	(file)	\bllama_moe_usage_(save|restore)\(ctx_tgt\)	2	required	the warm-up leaves the expert-cache usage counts as they were
+prompt-warmup	common/arg.cpp	(file)	"--prompt-warmup"	1	required	
+prompt-warmup	common/common.h	(file)	\bprompt_warmup\b	1	required	
+prompt-warmup	include/llama.h	(file)	\bllama_moe_usage_(save|restore)\s*\(	2	required	
+prompt-warmup	src/llama-context.cpp	(file)	\bmoe_usage_(save|restore)\(	4	required	
+prompt-warmup	src/llama-moe-cache.cpp	(file)	::usage_(save|restore)\(	2	required	drive.d.usage save and restore, as Basalt's warm-up does
+prompt-warmup	tools/server/server-context.cpp	(file)	\bllama_elastic_room_wanted\(ctx_tgt, n\)	2	required	Basalt's rule: a warm-up pass only when its cells fit beside the cache as it is
+prompt-warmup	include/llama.h	(file)	\bllama_elastic_room_wanted\s*\(	1	required	
+prompt-warmup	src/llama-context.cpp	(file)	\belastic_room_wanted\(	2	required	

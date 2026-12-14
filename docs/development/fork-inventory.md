@@ -316,6 +316,13 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Backends: CUDA (VMM). Tests: `test-elastic-arena` (the KV arena and the segmented cache arena on a fake driver: layouts, grows, shrinks, refusals and rollback; the LRU's retire, restore and put with loans).
 - Doc: `docs/development/basalt-port.md` (Round B).
 
+### prompt-warmup — the prompt path warmed at load (Basalt port, prefill row 5)
+- Hook table rows: 10 required (`warm_prompt_path(`, `llama_moe_usage_save/restore(ctx_tgt)` and `llama_elastic_room_wanted(ctx_tgt, n)` in `tools/server/server-context.cpp`; `--prompt-warmup` in `common/arg.cpp`; `prompt_warmup` in `common/common.h`; the three declarations in `include/llama.h`; the member functions and the C API in `src/llama-context.cpp`; `usage_save` and `usage_restore` in `src/llama-moe-cache.cpp`).
+- Opt-in `--prompt-warmup` (server only, env `LLAMA_ARG_PROMPT_WARMUP`): at the end of the server's `init`, two internal prompts of `n_batch + 1` and `n_batch / 2 + 257` positions (Basalt's LCG token ids) run through slot 0 with one token to predict and no prompt cache; with the elastic KV a pass shrinks by 256 (down to 1,024) until its cells fit beside the cache as it is, and is skipped if they still do not (`llama_elastic_room_wanted`, Basalt's `slot_room_wanted`); then the slot's prompt is cleared, the elastic KV trimmed to its floor, the MoE cache's usage counts restored and the metrics reset.
+- Engagement: the server's `prompt path warmed by two internal prompts of N and M tokens (ok) in T s` line at load.
+- Backends: any. Tests: none on the CPU (the server path needs a model); the card row is owed.
+- Doc: `docs/development/basalt-port.md` (prefill row 5).
+
 ### moe-profile — expert profiles (record and replay)
 - Hook table rows: 6 required.
 - Surface: `--moe-cache-profile`, `--moe-cache-profile-save`.

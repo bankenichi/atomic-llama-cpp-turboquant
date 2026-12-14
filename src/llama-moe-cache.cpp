@@ -1176,6 +1176,9 @@ struct llama_moe_cache::impl {
     std::unique_ptr<llama_moe_tier> tier; // nullptr if off
     int32_t tier_group = -1;
     std::vector<float>   tier_usage; // [n_layer][n_expert] routed entries, decayed each round
+    std::vector<float>   tier_usage_saved; // usage_save's copy
+    size_t               tier_rows_saved = 0, tier_hit_rows_saved = 0;
+    bool                 tier_saved = false;
     std::vector<int32_t> tier_res;   // [n_layer][n_expert] the ranking's residency: slot, -1 if none
     std::vector<int32_t> tier_prof;  // [n_layer][n_expert] the profile's rank (it orders ties), all 0 without a profile
     std::vector<int32_t> tier_free;  // the empty slots
@@ -4021,6 +4024,23 @@ void llama_moe_cache::hosted_cancel() {
 
 void llama_moe_cache::hosted_end() {
     pimpl->hosted_end();
+}
+
+void llama_moe_cache::usage_save() {
+    pimpl->tier_usage_saved    = pimpl->tier_usage;
+    pimpl->tier_rows_saved     = pimpl->n_tier_rows;
+    pimpl->tier_hit_rows_saved = pimpl->n_tier_hit_rows;
+    pimpl->tier_saved          = true;
+}
+
+void llama_moe_cache::usage_restore() {
+    if (!pimpl->tier_saved) {
+        return;
+    }
+    pimpl->tier_usage      = pimpl->tier_usage_saved;
+    pimpl->n_tier_rows     = pimpl->tier_rows_saved;
+    pimpl->n_tier_hit_rows = pimpl->tier_hit_rows_saved;
+    pimpl->tier_saved      = false;
 }
 
 void llama_moe_cache::stream_begin(ggml_cgraph * gf) {
