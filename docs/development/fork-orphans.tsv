@@ -26,3 +26,4 @@ kv-mean-center	common/kv-mean-center.h,common/kv-mean-center.cpp	kv-mean-center\
 spec-auto	common/speculative-auto.h,common/speculative-auto.cpp	speculative-auto\.h	required	
 basalt-loader	src/llama-basalt.h,src/llama-basalt.cpp	llama-basalt\.h	required	
 factored-experts	src/llama-factored.h	llama-factored\.h	required	
+staged-copy	ggml/src/ggml-cuda/pinned-staging.cu,ggml/src/ggml-cuda/pinned-staging.cuh	pinned-staging	required	included by batch-copy.cu

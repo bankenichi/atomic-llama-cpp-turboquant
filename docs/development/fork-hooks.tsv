@@ -462,3 +462,4 @@ moe-host-op	include/llama.h	(file)	\bmoe_host_op\b	1	required
 moe-host-op	common/common.h	(file)	\bmoe_host_op\b	1	required	
 host-register	src/llama-model-loader.cpp	llama_model_loader::load_all_data	pinned %\.2f MiB of mapped model memory	1	required	a warning, so that the pinned size shows by default; Task Manager counts it as shared GPU memory
 qwen4exp	src/models/qwen4exp.cpp	(file)	\bLLM_TENSOR_NEXTN_DRAFT_HEAD_IDS\b	1	required	the MTP head's draft vocabulary
+staged-copy	ggml/src/ggml-cuda/batch-copy.cu	ggml_cuda_copy_tensor_n	\bggml_cuda_staged_copy_n\b	1	required	batched copies the mapped-memory kernel does not take go through a page-locked staging buffer (GGML_CUDA_STAGED_COPY_MIB; Basalt port P13, 2026-12-13)

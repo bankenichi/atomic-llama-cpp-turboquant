@@ -1,6 +1,7 @@
 #include "batch-copy.cuh"
 #include "common.cuh"
 #include "ggml-cpp.h"
+#include "pinned-staging.cuh"
 
 #include <climits>
 
@@ -143,6 +144,12 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     // Limit gaps in the CPU span without underflow when sources overlap.
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
+    }
+    // fork (pinned-staging.cu, off unless GGML_CUDA_STAGED_COPY_MIB is set): copies that the kernel below would not
+    // take go through a page-locked staging buffer the backend owns, instead of registering this span on every call
+    if (n_reads_small < min_batch_reads &&
+            ggml_cuda_staged_copy_n(device, to_host, tensors, data, offsets, sizes, n_tensors, payload_bytes)) {
+        return true;
     }
     // Register and map the CPU span for direct kernel access.
     ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);

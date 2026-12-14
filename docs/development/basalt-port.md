@@ -924,9 +924,9 @@ trace at the start of K2 unless the row says otherwise:
 | P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step) |
 | P10 | Launches (after step 4) | 19,850 | 6,643 | tracked per step (fused chains remove launches) |
 | P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |
-| P12 | The server's checkpoint pieces: llama-server cuts a prompt so that context checkpoints land `4 + n_ubatch` and 4 tokens before its end (upstream PR 20288), so the 16k fixture runs as 4,096 x3, **29**, 4,092, **4** tokens. The 29-token piece is below the stream size and takes the per-layer path: 40 rounds of router, id copy, a wait, and its routed experts (2.7 GiB) copied on the compute stream with nothing beside them: 173 ms (85 ms of copies, 51 ms of kernels, 38 ms idle). The 4-token piece takes the hosted op, with the last checkpoint: 54 ms (13 ms of kernels) | ~225 ms | none (no checkpoints) | **not tried yet**. A GPU path for pieces below 2,048 tokens (Basalt stages only the routed experts below its stream-all size, on the same ring) serves every short prompt too; it goes with step 3. One deferred run with `--ctx-checkpoints 0` sizes the whole checkpoint cost |
-| P13 | The checkpoints' state copies: 3 per prompt, each registering the host span with the driver (`batch-copy.cu`, `cudaHostRegister` 7 ms) and waiting for its copies | ~30 ms | none | **not tried yet** (the scheduler step: a staging buffer registered once) |
-| P14 | Inputs at each ubatch start: two 32 MiB host-to-device copies from pageable memory (one is the token embeddings, gathered on the host), each followed by a blocking wait while the GPU has nothing queued | ~50 ms | | **not tried yet** (the scheduler step: page-locked input buffers, copies queued without the wait) |
+| P12 | The server's checkpoint pieces: llama-server cuts a prompt so that context checkpoints land `4 + n_ubatch` and 4 tokens before its end (upstream PR 20288), so the 16k fixture runs as 4,096 x3, **29**, 4,092, **4** tokens. The 29-token piece is below the stream size and takes the per-layer path: 40 rounds of router, id copy, a wait, and its routed experts (2.7 GiB) copied on the compute stream with nothing beside them: 173 ms (85 ms of copies, 51 ms of kernels, 38 ms idle). The 4-token piece takes the hosted op, with the last checkpoint: 54 ms (13 ms of kernels) | ~225 ms | none (no checkpoints) | **change plan written** ("P12 to P14" below): Basalt's routed-only staging for pieces below 2,048 tokens. Not coded: its ring reuse and copies ahead need a run on the card to be shown safe. One deferred run with `--ctx-checkpoints 0` sizes the whole checkpoint cost |
+| P13 | The checkpoints' state copies: 3 per prompt, each registering the host span with the driver (`batch-copy.cu`, `cudaHostRegister` 7 ms) and waiting for its copies | ~30 ms | none | **done, opt-in, not measured** (`GGML_CUDA_STAGED_COPY_MIB=N`: a page-locked staging buffer per device, allocated once; "P12 to P14" below) |
+| P14 | Inputs at each ubatch start: two 32 MiB host-to-device copies, each followed by a blocking wait while the compute stream has nothing queued. Corrected from the trace's memory kinds: the source is page-locked (the CPU compute buffer is the CUDA host buffer type), each copy takes about 1 ms beside the ring's copies; what costs is the wait after each (1.5 to 14 ms) and the launches that start only after it | ~50 ms | | **change plan written** ("P12 to P14" below): the copy queued on the compute stream without the wait needs the allocator rule of the scheduler design; it goes with that step |
 
 Where the trace's GPU idle goes, by call site (the same 16k trace after step 4, CPU-side analysis of the CUDA runtime
 records): the blocking waits after the input uploads (P14), the checkpoint copies (P13) and the waits on the ring's
@@ -960,6 +960,53 @@ Owed comparisons:
 - **Page-locked host mapping**: how many MiB `GGML_CUDA_REGISTER_HOST=1` locks on the pack (the loader's warning, the
   harness's per-row figure; the Task Manager note is in the page-locking section above).
 
+### Round K: P12 to P14, the prompt's host-side costs
+
+**P13, done (opt-in): the checkpoint copies through a staging buffer.** Basalt has no counterpart (its engine keeps no
+context checkpoints). The fork's checkpoint copies go through `ggml_cuda_get_tensor_n` / `ggml_cuda_set_tensor_n`
+(`batch-copy.cu`, upstream-owned), which page-lock the whole host span with `cudaHostRegister` on every call and release
+it at the end: a checkpoint of the pack copies about 60 recurrent-state tensors (2 MiB states, small conv histories, about
+63 MiB) into a fresh host vector, three times per prompt, at about 7 ms a registration. With
+`GGML_CUDA_STAGED_COPY_MIB=N` the copies that `batch-copy.cu`'s mapped-memory kernel would not take (fewer than its 128
+small reads) go instead through a page-locked staging buffer of at most N MiB per device, allocated once
+(`ggml/src/ggml-cuda/pinned-staging.cu`, glue): device to host in 4 MiB groups, each group copied on to its host vector
+once its event fires while the later groups are still in flight; host to device the other way, each copy queued as soon as
+its bytes are staged. The host vectors are never registered, so nothing depends on their lifetime. A payload above N, or a
+staging allocation that fails, takes `batch-copy.cu`'s own path. Hook: one call in `ggml_cuda_copy_tensor_n` (row
+`staged-copy` in the hook table).
+Risk: the extra host copy (63 MiB at host memory speed, 3 to 6 ms) may eat most of the 7 ms saved; the deferred run
+decides. If it does, the other way is a page-locked allocator for the server's checkpoint vectors (upstream-owned server
+code, registered once per checkpoint slot), which saves both the registration and the host copy.
+
+**P12, change plan: routed-only staging below the stream-all size (Basalt).** Basalt never cuts the 29- and 4-token
+pieces: it has no checkpoints, and its chunks follow `chunk_len`. A chunk below `stream_all_min()` (2,048 tokens on one
+card, `prefill.hpp` `kStreamAllMinDefault`) does not stream every expert. It stages only the routed, non-resident experts
+of each layer into a ring of `STAGE` = 32 slots (two groups of `MMQ_GROUP` experts; a slot is copied into again only once
+the group that read it has run; `src/models/qwen4exp/prefill/common.hpp`, `ring_slots`), on the copy stream. Two
+additions keep the link busy: the next layer's router runs on this layer's FFN rows, and the experts that guess gives
+the most rows are copied ahead into up to `kAheadSlots` = 64 more slots per layer parity (`ahead.cpp`
+`Chunk::copy_ahead`; the next layer reads the ones its routing really picked in place, so the guess never changes the
+result); and the CPU expert pool computes the streamed experts that few tokens route to (`set_cpu_pool`, share 0.6 by
+default, fixed per run). The fork today runs such a piece on the MoE cache's per-layer path: router, id copy, a wait,
+and the routed experts copied on the compute stream with nothing beside them (`llama-moe-cache.cpp`, below
+`stream_min`). The port: the `STAGE` ring and its slot rule on the streamer's copy stream (port), the per-layer
+staging list from the routed ids (glue on the cache's per-layer path), then the copy ahead with the guessed router
+(port; a fork addition only in where the guess's rows come from), then the CPU share (port of the pool; it competes with
+`--moe-host-op` for the host threads). Not coded in this round: the slot reuse and the copies ahead are ordered by events
+between the copy and compute streams across the graph's splits, and their safety needs a run on the card
+(compute-sanitizer and the KLD check) before it can be the default. Measurements: the 29-token piece's time (173 ms
+today), prompts of 32 to 2,047 tokens (prefill tok/s), KLD at the floor.
+
+**P14, change plan: the input uploads without the wait.** The scheduler copies each CPU-computed input of a CUDA split
+with `ggml_backend_tensor_copy` after synchronizing both backends, because CUDA's `cpy_tensor_async` takes only CUDA
+sources (`ggml-backend.cpp` `ggml_backend_sched_compute_splits`; `ggml-cuda.cu` `ggml_backend_cuda_cpy_tensor_async`).
+The source is already page-locked (the CPU compute buffer is the CUDA host buffer type), so the copy could be queued on
+the CUDA backend's stream and the split's kernels launched behind it with no wait. What makes it unsafe today: the source
+region can be reused by a later CPU split of the same graph before the queued copy has run. The change: CUDA's
+`cpy_tensor_async` accepts a source in a CUDA host buffer, records an event after the copy, and the scheduler waits on
+that event before it computes anything else on the input's backend (the allocator-safety rule of the scheduler design,
+checked when the plan is built). It belongs to the scheduler step and is written there.
+
 ### Round K: GPU runs deferred while the card is in use
 
 The owner is using the card. These runs wait and go as one batch when it is free (expected minutes, queue time
@@ -967,7 +1014,8 @@ excluded):
 
 | Run | Why | Minutes |
 |---|---|---:|
-| `test-backend-ops` on CUDA: the restored TQ3_1S / TQ4_1S cases (MUL_MAT incl. the F16 and Gemma-4-size grid, MUL_MAT_ID, GET_ROWS, the SET_ROWS round trip) and a regression subset (MUL_MAT, MUL_MAT_ID, GET_ROWS for every type) | the merge-loss fix branch: its dispatch has only compiled | 8 |
+| The GPU gate on the merge-loss fix branch, its first run: `test-backend-ops -b CUDA0 -o MUL_MAT,MUL_MAT_ID,GET_ROWS,SET_ROWS,TURBO_WHT,GATED_DELTA_NET_REPLAY --required-support docs/development/fork-gpu-support.tsv` (includes every TQ3_1S / TQ4_1S case: MUL_MAT at 1 to 129 columns, the Gemma-4 grid, broadcast, permuted, a view of the rows, F32 and BF16 accumulation requests; MUL_MAT_ID; GET_ROWS), then the TQ MUL_MAT cases again with `GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32` and `=bf16`, and a regression subset (MUL_MAT, MUL_MAT_ID, GET_ROWS for every type) | the fix branch's dispatch has only compiled; the gate is named in `AGENTS.md` | 10 |
+| `GGML_CUDA_STAGED_COPY_MIB=128` against unset, best prefill row: the checkpoint copy times in a trace (3 per prompt), 16k and 64k prefill, and a checkpoint restore (a second request reusing the prompt gives the same tokens with and without) | P13 | 10 |
 | `GGML_CUDA_GRAPH_OPT=1` on the pack's prompt and decode graphs: does it fire, launches, wall, KLD at 4,096 tokens | scheduler step (b) | 15 |
 | The scheduler step's code (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD | scheduler step (d) | 25 |
 | One load with `GGML_CUDA_REGISTER_HOST=1`: the pinned MiB on the pack | the page-locking note | 3 |
