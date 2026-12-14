@@ -1092,7 +1092,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     bool success = true;
 
     // round B of the Basalt port (llama-elastic.h): the cells the ubatches can take are backed first (the KV grows by
-    // steps, taking the expert cache's first slots), and what a shrunken conversation left goes back to the cache
+    // steps, taking the expert cache's first slots); giving cells back is llama_elastic_trim's, at Basalt's trim points
     if (elastic_manager() != nullptr && n_stream == 1) {
         int64_t need = v_cells[0].used_max_p1();
         for (const auto & ubatch : ubatches) {

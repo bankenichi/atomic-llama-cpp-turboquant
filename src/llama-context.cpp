@@ -628,10 +628,35 @@ llama_context::llama_context(
             for (const auto & why : ereq->refused) {
                 LLAMA_LOG_WARN("%s: elastic KV: %s\n", __func__, why.c_str());
             }
+            // a draft context (cparams.ctx_other) on the target's card whose caches hold as many cells as the target's
+            // (an MTP head's own KV and indexer): they join the target's manager, so they grow, are trimmed and take the
+            // MoE cache's slots with the target's cells (one manager per card, as Basalt's one KV budget)
+            const std::shared_ptr<llama_elastic_kv> peer = cparams.ctx_other != nullptr ? cparams.ctx_other->elastic_kv : nullptr;
+            bool join = peer != nullptr && !ereq->caches.empty();
+            for (llama_kv_cache * kv : ereq->caches) {
+                join = join && (int64_t) kv->get_size() >= peer->max_cells &&
+                    ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kv->get_elastic()->arrays[0].buf.get())) == peer->dev;
+            }
             if (ereq->caches.empty()) {
                 LLAMA_LOG_WARN("%s: elastic KV: no cache of this model can be elastic, the KV stays whole\n", __func__);
+            } else if (join) {
+                const int64_t c = peer->cells();
+                for (llama_kv_cache * kv : ereq->caches) {
+                    std::string err;
+                    kv->get_elastic()->extent_cells = peer->step;
+                    if (!kv->get_elastic()->map(c, err)) {
+                        throw std::runtime_error("elastic KV: the draft's cache cannot back the target's " + std::to_string(c) +
+                            " cells: " + err);
+                    }
+                    kv->set_elastic_mgr(peer.get());
+                    peer->kvs.push_back(kv);
+                }
+                elastic_peer   = peer;
+                elastic_joined = ereq->caches;
+                LLAMA_LOG_INFO("%s: elastic KV: the draft's %zu caches move with the target's cells (%lld backed)\n", __func__,
+                    ereq->caches.size(), (long long) c);
             } else {
-                auto mgr = std::make_unique<llama_elastic_kv>();
+                auto mgr = std::make_shared<llama_elastic_kv>();
                 mgr->kvs     = ereq->caches;
                 mgr->floor   = ereq->floor;
                 mgr->reserve = (int64_t) cparams.vram_reserve_mib << 20;
@@ -902,6 +927,12 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (auto peer = elastic_peer.lock()) {
+        for (llama_kv_cache * kv : elastic_joined) {
+            peer->kvs.erase(std::remove(peer->kvs.begin(), peer->kvs.end(), kv), peer->kvs.end());
+            kv->set_elastic_mgr(nullptr);
+        }
+    }
     if (elastic_kv) {
         elastic_kv->log_stats();
     }
@@ -6136,6 +6167,38 @@ bool llama_context::elastic_trim(int32_t n_keep) {
 
 bool llama_elastic_trim(llama_context * ctx, int32_t n_keep) {
     return ctx->elastic_trim(n_keep);
+}
+
+bool llama_context::elastic_yield() {
+    if (!elastic_kv) {
+        return true;
+    }
+    std::string err;
+    if (!elastic_kv->yield(err)) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool llama_context::elastic_settle() {
+    if (!elastic_kv) {
+        return true;
+    }
+    std::string err;
+    if (!elastic_kv->settle(err)) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool llama_elastic_yield(llama_context * ctx) {
+    return ctx == nullptr || ctx->elastic_yield();
+}
+
+bool llama_elastic_settle(llama_context * ctx) {
+    return ctx == nullptr || ctx->elastic_settle();
 }
 
 float * llama_get_logits(llama_context * ctx) {

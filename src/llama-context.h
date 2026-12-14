@@ -64,6 +64,9 @@ struct llama_context {
 
     // round B of the Basalt port: see llama_elastic_trim
     bool elastic_trim(int32_t n_keep);
+    // round B: see llama_elastic_yield and llama_elastic_settle
+    bool elastic_yield();
+    bool elastic_settle();
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -404,7 +407,10 @@ private:
     llama_moe_cache_ptr moe_cache;
     // round B of the Basalt port (llama-elastic.h): the elastic KV's manager (after the memory and the MoE cache, so it
     // goes first)
-    std::unique_ptr<llama_elastic_kv> elastic_kv;
+    std::shared_ptr<llama_elastic_kv> elastic_kv;
+    // a draft context (cparams.ctx_other) whose caches joined the target's manager: they leave it when the draft goes
+    std::weak_ptr<llama_elastic_kv> elastic_peer;
+    std::vector<llama_kv_cache *>   elastic_joined;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

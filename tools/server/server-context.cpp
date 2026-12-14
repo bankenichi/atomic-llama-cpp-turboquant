@@ -1696,7 +1696,10 @@ private:
                 }
             }
 
+            // an elastic KV's MoE cache gives way while the projector allocates (no-ops without --kv-elastic)
+            llama_elastic_yield(ctx_tgt);
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+            llama_elastic_settle(ctx_tgt);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;

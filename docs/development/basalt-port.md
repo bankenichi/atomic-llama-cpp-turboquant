@@ -2191,6 +2191,12 @@ Decisions, one line each:
 - Elastic needs one KV stream, flash attention, no SWA, no turbo KV, no KV host tail and one buffer type; otherwise a
   warning and the whole KV.
 - The MoE cache must be one cached group on the KV's device; otherwise the KV still grows, from free VRAM only.
+- What allocates after the target (a draft model and context, a vision projector) runs between `llama_elastic_yield`
+  (the cache down to its floor) and `llama_elastic_settle` (the rest again, the dropped experts uploaded): load time
+  for a correct reserve.
+- A draft context's caches that hold as many cells as the target's (the MTP head's KV and indexer, about 680 MiB
+  whole at 512k in q8_0) join the target's manager. Alone they had no cache to take VRAM from and could not grow past
+  the floor once the cache filled the card. They fit in the cache's front because the front includes the reserve.
 - `LLAMA_ELASTIC_KV_FLOOR` and `LLAMA_ELASTIC_KV_STEP` change the floor and step for tests only; Basalt's values are
   the defaults until a measured row says otherwise.
 
@@ -2204,6 +2210,10 @@ The glue the fork needs that Basalt lacks (Basalt serves one session per card wi
 - **Several server slots.** They need a unified KV (one stream); the trim keeps every cell in use, so one slot's trim
   never takes another slot's cells.
 - **Slot save and restore.** A restored sequence or a whole restored state backs its cells before they are written.
+- **Allocations after the target.** Basalt makes its draft head and its projector before the cache takes the rest.
+  The fork makes the draft context and the projector after the target context, so the target's cache yields and
+  settles around them.
+- **A draft context with its own KV.** The MTP head's KV and indexer move with the target's cells in one manager.
 
 Rows owed (jobs ready: `rb_kld`, then `rb_rows`):
 

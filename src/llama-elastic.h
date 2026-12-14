@@ -154,6 +154,8 @@ private:
 
 // the manager: Basalt's kv_fit_side / kv_release_side / cache_regrow_side for one card and one solo session's rules
 struct llama_elastic_kv {
+    ~llama_elastic_kv();
+
     std::vector<llama_kv_cache *> kvs;  // the KV caches whose cells move together (attention, and an indexer's keys)
     llama_moe_cache * cache   = nullptr; // the expert cache that gives way, or null
     ggml_backend_dev_t dev    = nullptr;
@@ -164,8 +166,10 @@ struct llama_elastic_kv {
     int64_t max_cells = 0;
     size_t  gran      = 0;
 
+    bool settled = false; // the cache took the VRAM above the reserve once (its warm start ran)
+
     // stats
-    uint64_t n_grows = 0, n_releases = 0, n_short = 0, n_regrows = 0;
+    uint64_t n_grows = 0, n_releases = 0, n_short = 0, n_regrows = 0, n_yields = 0;
     int64_t  peak_cells = 0;
     double   ms_moves   = 0.0;
 
@@ -189,9 +193,16 @@ struct llama_elastic_kv {
     bool release(int64_t cells, std::string & err);
     // Basalt's cache_regrow_side: the cache maps the free VRAM above the reserve again and refills those slots
     bool regrow(std::string & err);
-    // at load, after the compute buffers: the cache takes the VRAM above the reserve (its warm start follows)
+    // at load, after the compute buffers: the cache takes the VRAM above the reserve (its warm start follows); called
+    // again after yield and later allocations, it takes the room left, or gives back what they took of the reserve
     bool settle(std::string & err);
+    // before allocations that come after the context (a draft context, a vision projector; Basalt makes everything
+    // before its cache takes the rest): the cache gives its VRAM down to its floor back to the driver, the experts it
+    // drops are what settle uploads again
+    bool yield(std::string & err);
     void log_stats() const;
     // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
     int64_t ceiling() const;
+    // Basalt's kv_cache_spare_granules: the granules the cache can give before its floor
+    int64_t cache_spare_granules() const;
 };

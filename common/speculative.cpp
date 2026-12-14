@@ -5359,7 +5359,12 @@ llama_pos common_speculative_draft_window_capacity(const common_speculative * sp
 }
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
-    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
+    // an elastic KV's MoE cache took the card above the reserve when the target was made: it gives way while the draft
+    // model and context allocate, then takes the rest again (no-ops without --kv-elastic)
+    llama_elastic_yield(ctx_tgt);
+    auto res = std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
+    llama_elastic_settle(ctx_tgt);
+    return res;
 }
 
 int64_t common_speculative_parse_metadata_int(

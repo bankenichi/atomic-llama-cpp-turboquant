@@ -669,6 +669,8 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-moe-cache.cpp`, `src/llama-moe-cache.h`, `src/llama-moe-cache-lru.h` | `init`, the constructor, `elastic_*`, the LRU | `elastic_settle(`, `elastic_shrink(`, `n_retired` | the cache's banks on a segmented arena; its first slots retired to the KV and refilled when they come back |
 | `common/arg.cpp`, `common/common.cpp`, `common/common.h` | the options, the cparams | `--kv-elastic`, `--vram-reserve-mib` | the switches |
 | `tools/server/server-context.cpp` | the prompt truncation, `SERVER_TASK_TYPE_SLOT_ERASE`, the context shift's rebuild | `llama_elastic_trim(` | Basalt's trim points |
+| `common/speculative.cpp`, `tools/server/server-context.cpp`, `include/llama.h` | `common_speculative_init_from_params`, `load_model` (the projector) | `llama_elastic_yield(ctx_tgt)`, `llama_elastic_settle(ctx_tgt)` | the cache gives way while a draft or a projector allocates after the target, then takes the rest again (Basalt allocates everything before its cache) |
+| `src/llama-context.cpp`, `src/llama-context.h` | the constructor, `~llama_context` | `elastic_peer` | a draft context's caches that hold the target's cells join the target's manager, and leave it with the draft |
 | `src/CMakeLists.txt`, `tests/CMakeLists.txt` | file | `llama-elastic.cpp`, `llama-elastic-arena.cpp`, `test-elastic-arena.cpp` | the manager, the arenas and their CPU test |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

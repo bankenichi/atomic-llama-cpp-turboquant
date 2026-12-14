@@ -45,6 +45,12 @@ llama_elastic_request * llama_elastic_request::current() {
 // llama_elastic_kv (Basalt's kv_fit_side / kv_release_side / cache_regrow_side, one card, a solo session)
 //
 
+llama_elastic_kv::~llama_elastic_kv() {
+    for (llama_kv_cache * kv : kvs) {
+        kv->set_elastic_mgr(nullptr);
+    }
+}
+
 int64_t llama_elastic_kv::cells() const {
     int64_t c = max_cells;
     for (const llama_kv_cache * kv : kvs) {
@@ -281,11 +287,30 @@ bool llama_elastic_kv::regrow(std::string & e) {
 
 bool llama_elastic_kv::settle(std::string & e) {
     if (cache != nullptr && cache->elastic()) {
-        const int64_t r = std::max<int64_t>(0, room());
-        if (!cache->elastic_settle(cache->elastic_mapped() + (size_t) r, e)) {
+        const int64_t r = room();
+        if (r < 0 && settled) {
+            // what was allocated since the last settle took part of the reserve: the cache gives it back, down to its
+            // floor (Basalt allocates everything before its cache takes the rest, so it never needs this)
+            const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
+            const int64_t mapped = (int64_t) cache->elastic_mapped();
+            const int64_t keep   = std::max<int64_t>(mapped - (-r + g - 1)/g*g, mapped - g*cache_spare_granules());
+            if (keep < mapped) {
+                if (drain) {
+                    drain();
+                }
+                if (!cache->elastic_shrink(keep, e)) {
+                    return false;
+                }
+            }
+            if (room() < 0) {
+                LLAMA_LOG_WARN("%s: elastic KV: %lld MiB of the %lld MiB reserve are in use after the expert cache gave what "
+                    "it can\n", __func__, (long long) (-room() >> 20), (long long) (reserve >> 20));
+            }
+        } else if (!cache->elastic_settle(cache->elastic_mapped() + (size_t) std::max<int64_t>(0, r), e)) {
             return false;
         }
     }
+    settled = true;
     const int64_t full = max_cells;
     const int64_t c    = ceiling();
     LLAMA_ELASTIC_LOG("%s: elastic KV: %lld cells backed (floor %lld, grow step %lld, -c %lld); about %lld cells fit before "
@@ -296,25 +321,54 @@ bool llama_elastic_kv::settle(std::string & e) {
     return true;
 }
 
+int64_t llama_elastic_kv::cache_spare_granules() const {
+    if (cache == nullptr || !cache->elastic()) {
+        return 0;
+    }
+    const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
+    const int64_t mapped = (int64_t) cache->elastic_mapped();
+    const int64_t cfloor = std::min<int64_t>(cache->elastic_floor(), cache->elastic_slots());
+    int64_t lo = 0;
+    int64_t hi = mapped/g;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1)/2;
+        if (cache->elastic_slots_after_shrink(mapped - mid*g) >= cfloor) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+bool llama_elastic_kv::yield(std::string & e) {
+    const int64_t n = cache_spare_granules();
+    if (n <= 0) {
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (drain) {
+        drain();
+    }
+    const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
+    const int64_t before = cache->elastic_live();
+    const int64_t mapped = (int64_t) cache->elastic_mapped();
+    if (!cache->elastic_shrink(mapped - g*n, e)) {
+        return false;
+    }
+    n_yields++;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    LLAMA_ELASTIC_LOG("%s: elastic KV: the expert cache yields %lld -> %lld slots (%.0f MiB) for the allocations that "
+        "follow, in %.1f ms\n", __func__, (long long) before, (long long) cache->elastic_live(),
+        (mapped - (int64_t) cache->elastic_mapped())/1048576.0, ms);
+    return true;
+}
+
 int64_t llama_elastic_kv::ceiling() const {
     // kv_ceiling_side: the free VRAM above the reserve, plus what the cache's segments down to its floor pay for
     int64_t spare = room();
     if (cache != nullptr && cache->elastic()) {
-        const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
-        const int64_t mapped = (int64_t) cache->elastic_mapped();
-        const int64_t cfloor = std::min<int64_t>(cache->elastic_floor(), cache->elastic_slots());
-        // kv_cache_spare_granules
-        int64_t lo = 0;
-        int64_t hi = mapped/g;
-        while (lo < hi) {
-            const int64_t mid = lo + (hi - lo + 1)/2;
-            if (cache->elastic_slots_after_shrink(mapped - mid*g) >= cfloor) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        spare += g*lo;
+        spare += (int64_t) std::max<size_t>(gran, 1)*cache_spare_granules();
     }
     spare = std::max<int64_t>(0, spare);
     // kv_ceiling for one session
@@ -333,7 +387,8 @@ int64_t llama_elastic_kv::ceiling() const {
 }
 
 void llama_elastic_kv::log_stats() const {
-    LLAMA_ELASTIC_LOG("llama_elastic_kv: %llu grows, %llu releases, %llu cache regrows, %llu refused, peak %lld cells, "
-        "%.1f ms moving\n", (unsigned long long) n_grows, (unsigned long long) n_releases, (unsigned long long) n_regrows,
-        (unsigned long long) n_short, (long long) peak_cells, ms_moves);
+    LLAMA_ELASTIC_LOG("llama_elastic_kv: %llu grows, %llu releases, %llu cache regrows, %llu refused, %llu yields, peak "
+        "%lld cells, %.1f ms moving\n", (unsigned long long) n_grows, (unsigned long long) n_releases,
+        (unsigned long long) n_regrows, (unsigned long long) n_short, (unsigned long long) n_yields, (long long) peak_cells,
+        ms_moves);
 }

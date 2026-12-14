@@ -709,3 +709,7 @@ elastic-kv	src/CMakeLists.txt	(file)	\bllama-elastic-arena\.cpp\b	1	required
 elastic-kv	tests/CMakeLists.txt	(file)	\btest-elastic-arena\.cpp\b	1	required	
 elastic-kv	src/llama-moe-cache.cpp	(file)	\belastic_(settle|shrink|grow)\(	3	required	the MoE cache gives its first slots to the KV and takes them back
 elastic-kv	src/llama-moe-cache-lru.h	(file)	\bn_retired\b	6	required	the retired slots stay out of the LRU, the refill and the loans
+elastic-kv	common/speculative.cpp	(file)	\bllama_elastic_(yield|settle)\(ctx_tgt\)	2	required	the target's cache gives way while a draft model and context allocate
+elastic-kv	tools/server/server-context.cpp	(file)	\bllama_elastic_(yield|settle)\(ctx_tgt\)	2	required	the same around the vision projector
+elastic-kv	src/llama-context.cpp	(file)	\belastic_peer\b	2	required	a draft context's caches join the target's manager and leave it when the draft goes
+elastic-kv	include/llama.h	(file)	\bllama_elastic_(yield|settle)\s*\(	2	required	

@@ -1244,6 +1244,13 @@ extern "C" {
     // Returns false when the context has no elastic KV or the driver refused a mapping [EXPERIMENTAL]
     LLAMA_API bool llama_elastic_trim(struct llama_context * ctx, int32_t n_keep);
 
+    // elastic KV: the MoE cache takes the VRAM above --vram-reserve-mib when the context is made. Before allocations that
+    // follow on the same card (a draft context, a vision projector), llama_elastic_yield gives the cache's VRAM down to
+    // its floor back; llama_elastic_settle afterwards takes what is left above the reserve again and uploads the experts
+    // it dropped. Both return true without an elastic KV [EXPERIMENTAL]
+    LLAMA_API bool llama_elastic_yield (struct llama_context * ctx);
+    LLAMA_API bool llama_elastic_settle(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
