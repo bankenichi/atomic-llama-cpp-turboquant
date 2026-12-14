@@ -446,6 +446,7 @@ basalt-build	src/CMakeLists.txt	(file)	add_subdirectory\(basalt\)	1	required	the
 basalt-build	src/CMakeLists.txt	(file)	\bllama-basalt-port\b	1	required	
 basalt-build	src/CMakeLists.txt	(file)	llama-basalt\.cpp	1	required	the .basalt loader
 basalt-build	src/CMakeLists.txt	(file)	\bLLAMA_BASALT_CPU_POOL\b	1	required	the hosted MoE on Basalt's CPU expert pool
+basalt-build	src/CMakeLists.txt	(file)	llama-moe-tier\.cpp	1	required	the adaptive tier's ranking (Basalt's tier_rank.hpp) compiled as C++20 with the hosted MoE (Basalt port D1a, 2026-12-13)
 basalt-build	tests/CMakeLists.txt	(file)	test-basalt-view	1	required	
 basalt-loader	src/llama-model-loader.cpp	(file)	\bllama_basalt_is_pack\b	1	required	a .basalt file opens as a pack
 basalt-loader	src/llama-model-loader.cpp	(file)	\bbasalt_filled\b	1	required	tensors derived from the pack at load
@@ -459,6 +460,8 @@ moe-stream	src/llama-moe-cache.cpp	(file)	\bkStreamAllMinDefault\b	1	required	th
 moe-stream	include/llama.h	(file)	\bmoe_stream\b	1	required	
 moe-host-op	src/llama-moe-cache.cpp	(file)	\bbasalt::platform::lock_resident\b	1	required	the pool's pages kept resident
 moe-host-op	include/llama.h	(file)	\bmoe_host_op\b	1	required	
+moe-host-op	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_ADAPT	1	required	Basalt's adaptive tier in place of the LRU's admissions for the hosted MoE, on by default (Basalt port D1a, 2026-12-13)
+moe-host-op	src/llama-moe-cache.cpp	hosted_begin	tier_window\(backend	1	required	the tier's decode window: usage counts, empty slots, a round
 moe-host-op	common/common.h	(file)	\bmoe_host_op\b	1	required	
 host-register	src/llama-model-loader.cpp	llama_model_loader::load_all_data	pinned %\.2f MiB of mapped model memory	1	required	a warning, so that the pinned size shows by default; Task Manager counts it as shared GPU memory
 qwen4exp	src/models/qwen4exp.cpp	(file)	\bLLM_TENSOR_NEXTN_DRAFT_HEAD_IDS\b	1	required	the MTP head's draft vocabulary

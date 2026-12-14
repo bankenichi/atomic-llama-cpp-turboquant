@@ -2,6 +2,7 @@
 #include "llama-moe-cache-lru.h"
 #include "llama-moe-host.h"
 #include "llama-moe-profile.h"
+#include "llama-moe-tier.h"
 
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/platform/memory.hpp"
@@ -1085,6 +1086,33 @@ struct llama_moe_cache::impl {
     size_t n_admit_skipped = 0; // hosted graphs whose misses were not admitted, the admitter's queue being full (stats)
     std::vector<std::pair<void *, size_t>> host_locked; // host expert ranges locked resident for the hosted MoE
 
+    // Basalt's adaptive tier for the hosted MoE (src/models/qwen4exp/serve/tiers.cpp and batch.cpp, a server on one
+    // card), on by default since its run on the card (LLAMA_MOE_CACHE_ADAPT=0 keeps the LRU's admission of every miss):
+    // each expert's routed entries are counted, and a round swaps the most-routed missed experts for the least-routed
+    // resident ones (Basalt's SwapRanker, llama-moe-tier.h) with a gain of 1.5 entries or more, at most tier_base a
+    // round (Basalt's swaps for the probed link, four times as many after a saturated round); the counts decay by
+    // kTierDecay a round. A round with swaps is followed by two windows without one (Basalt's copy and landing steps);
+    // the admitter copies the swaps. A miss takes an empty slot at once (Basalt's server starts with a full cache).
+    static constexpr int   kTierSwaps      = 96;    // Basalt's --adapt-swaps default (options.hpp)
+    static constexpr int   kTierSwapsFloor = 8;     // its floor on a slow link (qfn_run.cpp)
+    static constexpr int   kTierSatRatio   = 2;     // a round ranking kTierSatRatio*base pairs is saturated (qfn_engine.hpp)
+    static constexpr int   kTierSatBoost   = 4;     // the round after a saturated one swaps kTierSatBoost*base (engine_local.hpp)
+    static constexpr float kTierDecay      = 0.85f; // the usage kept by each round (tiers.cpp, fast_decay)
+    std::unique_ptr<llama_moe_tier> tier; // nullptr if off
+    int32_t tier_group = -1;
+    std::vector<float>   tier_usage; // [n_layer][n_expert] routed entries, decayed each round
+    std::vector<int32_t> tier_res;   // [n_layer][n_expert] the ranking's residency: slot, -1 if none
+    std::vector<int32_t> tier_prof;  // [n_layer][n_expert] the profile's rank (it orders ties), all 0 without a profile
+    std::vector<int32_t> tier_free;  // the empty slots
+    std::vector<llama_moe_tier_swap> tier_swaps;
+    std::vector<std::array<int32_t, 3>> tier_fills; // layer, expert, slot of the window's copies
+    int    tier_stage     = 0;     // Basalt's xq_stage: 0 a round may run, 1 and 2 the windows after one with swaps
+    bool   tier_saturated = false;
+    size_t tier_base      = kTierSwaps;
+    double tier_gbps      = 0.0;
+    size_t n_tier_rounds = 0, n_tier_sat = 0, n_tier_swaps = 0, n_tier_fills = 0, tier_bytes = 0;
+    size_t n_tier_rows = 0, n_tier_hit_rows = 0; // routed entries of the hosted graphs, and those resident when read
+
     // prefill streaming (--moe-stream), nullptr if off: each group of the device lends its last n_buf*n_expert slots
     // as a ring of n_buf layers while the graphs of stream_min tokens or more run
     std::unique_ptr<moe_cache_streamer> stream;
@@ -1119,6 +1147,9 @@ struct llama_moe_cache::impl {
         }
         if (host_op) {
             init_host(model);
+        }
+        if (host) {
+            init_tier(); // before the warm start: its probe writes into the empty slots
         }
         if (stream_on) {
             init_stream();
@@ -1635,6 +1666,68 @@ struct llama_moe_cache::impl {
                 reader ? "direct I/O reads the experts" : "no events or second stream on the device");
         }
         lock_host_experts(hl);
+    }
+
+    // Basalt's adaptive tier, for one cache on the hosted MoE's device (LLAMA_MOE_CACHE_ADAPT=0: off)
+    void init_tier() {
+        const char * e = getenv("LLAMA_MOE_CACHE_ADAPT");
+        if (e != nullptr && atoi(e) <= 0) {
+            return;
+        }
+        int32_t ig = -1;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (groups[i].n_slots == 0) {
+                continue;
+            }
+            if (ig >= 0 || groups[i].id != host_device) {
+                LLAMA_LOG_WARN("%s: the adaptive tier ranks one cache on one device: off\n", __func__);
+                return;
+            }
+            ig = (int32_t) i;
+        }
+        tier = ig >= 0 ? llama_moe_tier::create() : nullptr;
+        if (!tier) {
+            return;
+        }
+        tier_group = ig;
+        tier_usage.assign(layers.size()*(size_t) n_expert_model, 0.0f);
+        tier_res.assign(tier_usage.size(), -1);
+        tier_gbps = probe_h2d_gbps(groups[ig]);
+        tier_base = (size_t) basalt::models::qwen4exp::generate::adapt_swaps_for_gbps(tier_gbps, kTierSwaps, kTierSwapsFloor);
+        fprintf(stderr, "llama_moe_cache: adaptive tier: at most %zu swaps a round (%.1f GB/s link)\n", tier_base, tier_gbps);
+        fflush(stderr);
+    }
+
+    // Basalt's PCIe probe (core/card_link.cpp, probe_h2d_gbps): 1 GiB as four bursts of 256 MiB from page-locked host
+    // memory, the fastest burst is the link's figure (a disturbance only slows a copy); -1 if it cannot run. Here with
+    // the device's host buffer type, into the group's slots before the warm start fills them, timed on the host.
+    double probe_h2d_gbps(const group & g) const {
+        ggml_backend_t backend = devices[g.id].backend;
+        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+        ggml_tensor * dst = g.blob.on ? g.blob_bank : g.banks[0];
+        const size_t n = std::min<size_t>((size_t) 256 << 20, ggml_nbytes(dst));
+        if (hbt == nullptr || n < ((size_t) 16 << 20)) {
+            return -1.0;
+        }
+        ggml_backend_buffer_ptr hb(ggml_backend_buft_alloc_buffer(hbt, n));
+        if (!hb) {
+            return -1.0;
+        }
+        void * h = ggml_backend_buffer_get_base(hb.get());
+        memset(h, 0, n); // fault the pages in before timing
+        ggml_backend_tensor_set_async(backend, dst, h, 0, n); // warm-up: the copy engine primed
+        ggml_backend_synchronize(backend);
+        double best = -1.0;
+        for (int b = 0; b < 4; ++b) {
+            const int64_t t0 = ggml_time_us();
+            ggml_backend_tensor_set_async(backend, dst, h, 0, n);
+            ggml_backend_synchronize(backend);
+            const int64_t us = ggml_time_us() - t0;
+            if (us > 0) {
+                best = std::max(best, (double) n/((double) us*1e-6)/1e9);
+            }
+        }
+        return best;
     }
 
     // the host experts of the hosted layers stay resident while the hosted MoE runs, as Basalt keeps its expert arena
@@ -2231,8 +2324,11 @@ struct llama_moe_cache::impl {
         n_admit_skipped += admit_full;
         const uint64_t batch = admit ? admit->n_submitted + 1 : 0;
         admit_jobs.clear();
+        if (tier) {
+            tier_window(backend, admit_full, batch);
+        }
         static const std::vector<llama_moe_host_served> none;
-        for (const llama_moe_host_served & sv : admit_full ? none : host_served) {
+        for (const llama_moe_host_served & sv : admit_full || tier ? none : host_served) {
             layer & l = layers[sv.il];
             group & g = groups[l.ig];
             const uint32_t share_q = g.lru.n_filled == g.lru.n_slots - g.lru.n_lent ? cpu_share_q : 0;
@@ -2291,6 +2387,138 @@ struct llama_moe_cache::impl {
         }
         host->set_residency(host_res);
         host->arm(host_list);
+    }
+
+    // the adaptive tier: expert e of layer il takes slot s of the tier's group, whose expert (if any) leaves the cache;
+    // the copy goes into the window's batch
+    void tier_place(group & g, int32_t il, int32_t e, int32_t s) {
+        const int32_t old = g.lru.key_of[s];
+        if (old >= 0) {
+            g.lru.slot_map[g.lru.key_layer(old)][g.lru.key_expert(old)] = g.lru.empty;
+        } else {
+            g.lru.n_filled++;
+        }
+        g.lru.key_of[s]       = g.lru.make_key(il, e);
+        g.lru.slot_map[il][e] = s;
+        tier_fills.push_back({ il, e, s });
+    }
+
+    // the profile's rank of each expert, which orders the ranking's ties (Basalt's prof_rank): by share, then key
+    void tier_init_prof() {
+        tier_prof.assign(tier_usage.size(), 0);
+        if (prof.p.empty() || prof.n_expert != n_expert_model) {
+            return;
+        }
+        std::vector<int32_t> keys;
+        for (size_t i = 0; i < tier_prof.size() && i < prof.p.size(); ++i) {
+            if (prof.p[i] > 0.0f) {
+                keys.push_back((int32_t) i);
+            }
+        }
+        std::sort(keys.begin(), keys.end(), [&](int32_t a, int32_t b) {
+            return prof.p[a] != prof.p[b] ? prof.p[a] > prof.p[b] : a < b;
+        });
+        std::fill(tier_prof.begin(), tier_prof.end(), (int32_t) keys.size());
+        for (size_t r = 0; r < keys.size(); ++r) {
+            tier_prof[keys[r]] = (int32_t) r;
+        }
+    }
+
+    // one decode window of the adaptive tier (the last hosted graph is served): its routed entries are counted
+    // (Basalt's expert_dispatch.cpp counts every entry), its misses take the empty slots, and a round may run
+    // (batch.cpp round_begin, tiers.cpp xq_round); the copies join the admitter's next batch
+    void tier_window(ggml_backend_t backend, bool admit_full, uint64_t batch) {
+        group & g = groups[tier_group];
+        const int32_t ne = n_expert_model;
+        tier_fills.clear();
+        for (const llama_moe_host_served & sv : host_served) {
+            const int32_t * res = host_res.data() + (size_t) sv.il*ne; // the residency the graph read
+            float * u = tier_usage.data() + (size_t) sv.il*ne;
+            for (int32_t e : sv.ids) {
+                u[e] += 1.0f;
+                n_tier_hit_rows += res[e] >= 0;
+            }
+            n_tier_rows += sv.ids.size();
+        }
+        if (admit_full || g.lru.n_lent > 0) {
+            return; // the copies would queue behind a full admitter, or the prompt's ring holds slots: a later window
+        }
+        if (g.lru.n_filled < g.n_slots) {
+            tier_free.clear();
+            for (int32_t s = 0; s < g.n_slots; ++s) {
+                if (g.lru.key_of[s] < 0) {
+                    tier_free.push_back(s);
+                }
+            }
+            size_t k = 0;
+            for (const llama_moe_host_served & sv : host_served) {
+                const int32_t * slots = g.lru.slot_map[sv.il];
+                for (size_t i = 0; i < sv.ids.size() && k < tier_free.size(); ++i) {
+                    if (slots[sv.ids[i]] >= g.n_slots) {
+                        tier_place(g, sv.il, sv.ids[i], tier_free[k++]);
+                    }
+                }
+            }
+            n_tier_fills += k;
+        }
+        // a round runs in a window with no swaps in flight; one with swaps is followed by the window of its copies and
+        // that of its landing (Basalt's xq_advance steps; here the admitter's batch, queued now, lands when done)
+        if (tier_stage != 0) {
+            tier_stage = tier_stage == 1 ? 2 : 0;
+        } else {
+            const size_t cap        = tier_saturated ? tier_base*kTierSatBoost : tier_base;
+            const size_t saturation = tier_base*kTierSatRatio;
+            std::fill(tier_res.begin(), tier_res.end(), -1);
+            for (int32_t il : g.layers) {
+                const int32_t * slots = g.lru.slot_map[il];
+                for (int32_t e = 0; slots != nullptr && e < ne; ++e) {
+                    if (slots[e] < g.n_slots) {
+                        tier_res[(size_t) il*ne + e] = slots[e];
+                    }
+                }
+            }
+            if (tier_prof.empty()) {
+                tier_init_prof();
+            }
+            tier_saturated = tier->across((int64_t) layers.size(), ne, tier_usage.data(), tier_res.data(), tier_prof.data(),
+                tier_base, cap, saturation, tier_swaps);
+            for (const llama_moe_tier_swap & s : tier_swaps) {
+                const int32_t slot = g.lru.slot_map[s.lout][s.out];
+                if (slot < g.n_slots) {
+                    tier_place(g, s.layer, s.in, slot);
+                }
+            }
+            n_tier_rounds++;
+            n_tier_sat   += tier_saturated;
+            n_tier_swaps += tier_swaps.size();
+            if (!tier_swaps.empty()) {
+                tier_stage = 1;
+            }
+            for (float & v : tier_usage) {
+                v *= kTierDecay;
+            }
+        }
+        if (tier_fills.empty()) {
+            return;
+        }
+        // the copies, one layer at a time (upload_fills groups consecutive experts into consecutive slots)
+        std::sort(tier_fills.begin(), tier_fills.end());
+        for (size_t i0 = 0; i0 < tier_fills.size(); ) {
+            const int32_t il = tier_fills[i0][0];
+            fills.clear();
+            size_t i1 = i0;
+            for (; i1 < tier_fills.size() && tier_fills[i1][0] == il; ++i1) {
+                fills.push_back({ tier_fills[i1][1], tier_fills[i1][2] });
+            }
+            tier_bytes += upload_fills(backend, layers[il], g, admit ? &admit_jobs : nullptr);
+            i0 = i1;
+        }
+        if (admit) {
+            for (const auto & f : tier_fills) {
+                g.slot_batch[f[2]] = batch;
+            }
+            g.pending = batch;
+        }
     }
 
     // prefill streaming: the experts of a group's layers, and the first slot of its ring
@@ -2753,6 +2981,14 @@ struct llama_moe_cache::impl {
             n_hosted_graphs ? st.bytes/1048576.0/n_hosted_graphs : 0.0, n_admit_skipped,
             n_hosted_graphs ? (double) n_res_held/n_hosted_graphs : 0.0, slots, experts,
             experts ? 100.0*slots/experts : 0.0, filled, lent, host ? host->stats_str().c_str() : "no host");
+        if (tier) {
+            fprintf(stderr, "moe-cache-stats: adaptive tier: %zu rounds (%zu saturated), %zu swaps (%.1f a round), %zu empty "
+                "slots filled, %.1f MiB uploaded (%.3f MiB a graph), at most %zu swaps a round (%.1f GB/s); %zu of %zu "
+                "routed entries resident when read (%.2f%%)\n",
+                n_tier_rounds, n_tier_sat, n_tier_swaps, n_tier_rounds ? (double) n_tier_swaps/n_tier_rounds : 0.0,
+                n_tier_fills, tier_bytes/1048576.0, n_hosted_graphs ? tier_bytes/1048576.0/n_hosted_graphs : 0.0,
+                tier_base, tier_gbps, n_tier_hit_rows, n_tier_rows, n_tier_rows ? 100.0*n_tier_hit_rows/n_tier_rows : 0.0);
+        }
         fflush(stderr);
     }
 

@@ -80,8 +80,9 @@ add_subdirectory(basalt)
 target_link_libraries(llama PRIVATE llama-basalt-port)
 if (LLAMA_BASALT_CPU_POOL)
     # the hosted MoE (llama-moe-host.cpp) computes the experts in host memory with Basalt's CPU expert pool, whose
-    # headers are C++20: the file is compiled on its own as C++20 and its objects go into llama, which stays C++17
-    add_library(llama-moe-host OBJECT llama-moe-host.cpp)
+    # headers are C++20: the file is compiled on its own as C++20 and its objects go into llama, which stays C++17;
+    # so is the ranking of the cache's adaptive tier (llama-moe-tier.cpp, Basalt's tier_rank.hpp)
+    add_library(llama-moe-host OBJECT llama-moe-host.cpp llama-moe-tier.cpp)
     target_include_directories(llama-moe-host PRIVATE . ../include)
     target_compile_features(llama-moe-host PRIVATE cxx_std_20)
     target_link_libraries(llama-moe-host PRIVATE ggml llama-basalt-cpu)
@@ -93,9 +94,10 @@ if (LLAMA_BASALT_CPU_POOL)
     target_sources(llama PRIVATE $<TARGET_OBJECTS:llama-moe-host>)
     target_link_libraries(llama PRIVATE llama-basalt-cpu)
 else()
-    # without the pool, llama-moe-host.cpp only holds the create() that reports the hosted MoE as unavailable
-    target_sources(llama PRIVATE llama-moe-host.cpp)
-    set_source_files_properties(llama-moe-host.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    # without the pool, llama-moe-host.cpp only holds the create() that reports the hosted MoE as unavailable, and
+    # llama-moe-tier.cpp the one that reports the adaptive tier so
+    target_sources(llama PRIVATE llama-moe-host.cpp llama-moe-tier.cpp)
+    set_source_files_properties(llama-moe-host.cpp llama-moe-tier.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 endif()
 
 if (BUILD_SHARED_LIBS)
