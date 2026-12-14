@@ -8739,11 +8739,14 @@ struct test_moe_blob : public test_case {
     const int       n_tokens;
     const bool      merged; // one gate_up view of the blob (the gate rows then the up rows), as a merged gate_up tensor
     const ggml_prec prec_act; // the activations the graph asks for: 8 bits, or 4 (the FP4 prompt experts on Blackwell)
+    const bool      gguf;     // three expert tensors of their own, as a GGUF model has them, instead of one blob an expert
 
     size_t off_up = 0, off_down = 0, bytes = 0, stride = 0;
+    size_t mat_gu = 0, mat_up = 0, mat_d = 0; // one expert's matrix of each tensor
 
     std::string vars() override {
-        return VARS_TO_STR11(type_gu, type_up, type_d, gelu, n_mats, n_used, n_embd, n_ff, n_tokens, merged, prec_act);
+        return VARS_TO_STR11(type_gu, type_up, type_d, gelu, n_mats, n_used, n_embd, n_ff, n_tokens, merged, prec_act) +
+            (gguf ? ",gguf=1" : "");
     }
     std::string op_desc(ggml_tensor *) override { return "MOE_BLOB"; }
     bool run_whole_graph() override { return true; }
@@ -8755,14 +8758,28 @@ struct test_moe_blob : public test_case {
     double max_nmse_err() override { return prec_act == GGML_PREC_Q4 ? 4e-2 : 1e-3; }
 
     test_moe_blob(ggml_type type_gu, ggml_type type_up, ggml_type type_d, bool gelu, int n_mats, int n_used,
-            int64_t n_embd, int64_t n_ff, int n_tokens, bool merged = false, ggml_prec prec_act = GGML_PREC_Q8)
+            int64_t n_embd, int64_t n_ff, int n_tokens, bool merged = false, ggml_prec prec_act = GGML_PREC_Q8,
+            bool gguf = false)
         : type_gu(type_gu), type_up(type_up), type_d(type_d), gelu(gelu), n_mats(n_mats), n_used(n_used),
-          n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens), merged(merged), prec_act(prec_act) {
+          n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens), merged(merged), prec_act(prec_act), gguf(gguf) {
         GGML_ASSERT(n_used <= n_mats);
         GGML_ASSERT(!merged || (type_up == type_gu && type_gu != GGML_TYPE_NVFP4));
-        off_up   = (size_t) n_ff*ggml_row_size(type_gu, n_embd);
-        off_down = off_up + (size_t) n_ff*ggml_row_size(type_up, n_embd);
-        bytes    = off_down + (size_t) n_embd*ggml_row_size(type_d, n_ff) + (type_gu == GGML_TYPE_NVFP4 ? 16 : 0);
+        GGML_ASSERT(!(merged && gguf));
+        mat_gu = (size_t) n_ff*ggml_row_size(type_gu, n_embd);
+        mat_up = (size_t) n_ff*ggml_row_size(type_up, n_embd);
+        mat_d  = (size_t) n_embd*ggml_row_size(type_d, n_ff);
+        if (gguf) {
+            // all the gate matrices, then all the up, then all the down (the blob tensor is only their storage); the
+            // scales live in the scale tensors alone
+            off_up   = (size_t) n_mats*mat_gu;
+            off_down = off_up + (size_t) n_mats*mat_up;
+            stride   = mat_gu + mat_up + mat_d;
+            bytes    = stride;
+            return;
+        }
+        off_up   = mat_gu;
+        off_down = off_up + mat_up;
+        bytes    = off_down + mat_d + (type_gu == GGML_TYPE_NVFP4 ? 16 : 0);
         // the MoE cache's stride: whole 16 bytes and whole blocks of each type (ggml-cuda counts nb[2] in blocks)
         size_t unit = 16;
         for (ggml_type t : { type_gu, type_up, type_d }) {
@@ -8777,10 +8794,11 @@ struct test_moe_blob : public test_case {
         stride = (bytes + unit - 1)/unit*unit;
     }
 
-    ggml_tensor * expert_view(ggml_context * ctx, ggml_tensor * blob, ggml_type type, int64_t ne0, int64_t ne1, size_t offs) {
+    ggml_tensor * expert_view(ggml_context * ctx, ggml_tensor * blob, ggml_type type, int64_t ne0, int64_t ne1, size_t offs,
+            size_t nb2) {
         ggml_tensor * t = ggml_new_tensor_3d(ctx, type, ne0, ne1, n_mats);
-        t->nb[2]     = stride;
-        t->nb[3]     = stride*n_mats;
+        t->nb[2]     = nb2;
+        t->nb[3]     = nb2*n_mats;
         t->view_src  = blob;
         t->view_offs = offs;
         return t;
@@ -8793,11 +8811,11 @@ struct test_moe_blob : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_w) override {
         ggml_tensor * blob = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I8, stride, n_mats);
         ggml_set_name(blob, "blob");
-        ggml_tensor * gate_w = expert_view(ctx_w, blob, type_gu, n_embd, n_ff, 0);
+        ggml_tensor * gate_w = expert_view(ctx_w, blob, type_gu, n_embd, n_ff, 0, gguf ? mat_gu : stride);
         ggml_set_name(gate_w, "gate_w");
-        ggml_tensor * up_w = expert_view(ctx_w, blob, type_up, n_embd, n_ff, off_up);
+        ggml_tensor * up_w = expert_view(ctx_w, blob, type_up, n_embd, n_ff, off_up, gguf ? mat_up : stride);
         ggml_set_name(up_w, "up_w");
-        ggml_tensor * down_w = expert_view(ctx_w, blob, type_d, n_ff, n_embd, off_down);
+        ggml_tensor * down_w = expert_view(ctx_w, blob, type_d, n_ff, n_embd, off_down, gguf ? mat_d : stride);
         ggml_set_name(down_w, "down_w");
 
         ggml_tensor * s[3] = { nullptr, nullptr, nullptr };
@@ -8822,7 +8840,7 @@ struct test_moe_blob : public test_case {
         ggml_tensor * gu = nullptr;
         if (merged) {
             // as llm_graph_context::build_moe_ffn builds a merged gate_up tensor: one product, two views
-            ggml_tensor * gate_up_w = expert_view(ctx_w, blob, type_gu, n_embd, 2*n_ff, 0);
+            ggml_tensor * gate_up_w = expert_view(ctx_w, blob, type_gu, n_embd, 2*n_ff, 0, stride);
             ggml_set_name(gate_up_w, "gate_up_w");
             gu = ggml_mul_mat_id_ext(ctx, gate_up_w, x, ids, nullptr, nullptr);
             g = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
@@ -8859,6 +8877,10 @@ struct test_moe_blob : public test_case {
             std::default_random_engine gen(seeds[e]);
             std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
             uint8_t * base = data.data() + (size_t) e*stride;
+            // a GGUF model's tensors: expert e's matrix in each, one matrix apart
+            uint8_t * at_gu = gguf ? data.data() + (size_t) e*mat_gu : base;
+            uint8_t * at_up = gguf ? data.data() + off_up + (size_t) e*mat_up : base + off_up;
+            uint8_t * at_d  = gguf ? data.data() + off_down + (size_t) e*mat_d : base + off_down;
             auto quantize = [&](ggml_type type, int64_t rows, int64_t cols, uint8_t * dst) {
                 std::vector<float> f((size_t) rows*cols);
                 for (float & v : f) {
@@ -8867,10 +8889,10 @@ struct test_moe_blob : public test_case {
                 std::vector<float> im(cols, 1.0f);
                 ggml_quantize_chunk(type, f.data(), dst, 0, rows, cols, im.data());
             };
-            quantize(type_gu, n_ff, n_embd, base);
-            quantize(type_up, n_ff, n_embd, base + off_up);
-            quantize(type_d, n_embd, n_ff, base + off_down);
-            if (type_gu == GGML_TYPE_NVFP4) {
+            quantize(type_gu, n_ff, n_embd, at_gu);
+            quantize(type_up, n_ff, n_embd, at_up);
+            quantize(type_d, n_embd, n_ff, at_d);
+            if (type_gu == GGML_TYPE_NVFP4 && !gguf) {
                 const ggml_type types[3] = { type_gu, type_up, type_d };
                 float tail[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
                 for (int i = 0; i < 3; ++i) {
@@ -16650,6 +16672,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 256, 8, 2048, 512, 1100, false, GGML_PREC_Q4));
     test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 32, 8, 2048, 512, 1024));
     test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, true, 32, 8, 2048, 512, 1024, false, GGML_PREC_Q4));
+    // prompt chunks with 8-bit activations (round K, design c): with GGML_CUDA_BASALT_ON=mmqprompt, Basalt's MMQ walk,
+    // else ggml-cuda's MMQ. The pack's blobs (NVFP4 at 64 tokens; with the cases above at 17 and 1024), a merged MXFP4
+    // gate_up, and a GGUF model's three expert tensors (NVFP4 with its scale tensors at 17, 64 and 1024 tokens; MXFP4)
+    test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 32, 8, 2048, 512, 64));
+    test_cases.emplace_back(new test_moe_blob(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, false, 16, 4, 512, 256, 64, true));
+    {
+        const bool gguf_layout = true;
+        for (int n : { 17, 64, 1024 }) {
+            test_cases.emplace_back(new test_moe_blob(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, false, 32, 8, 2048, 512, n,
+                false, GGML_PREC_Q8, gguf_layout));
+        }
+        test_cases.emplace_back(new test_moe_blob(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, false, 16, 4, 512, 256, 64,
+            false, GGML_PREC_Q8, gguf_layout));
+    }
     // binary-factor routed experts (test_factor_experts): a small shape with short rank rows (2 and 3 sign words), F16
     // and F32 scale tables; the Flash-Next student's trunk shape with 32 experts (many entries per expert) and with its
     // 512 (one entry each); its MTP layer's ranks. 1 and 16 tokens on the Basalt-frame chain, 17 on ggml-cuda's ops.

@@ -913,7 +913,7 @@ trace at the start of K2 unless the row says otherwise:
 
 | # | Component | Fork | Basalt | State |
 |---|---|---:|---:|---|
-| P1 | Routed NVFP4 experts (kernels) | ~820 ms | ~165 ms | **done, opt-in** (`a4prompt`, Basalt's `moe_fp4`: 147 → 46 ms a ubatch with both opt-ins); the default stays on ggml-cuda's MMQ, as Basalt's FP4 activations sit at KLD 0.055 against a floor of 0.019. An 8-bit-activation NVFP4 path is **not tried yet** (design c below) |
+| P1 | Routed NVFP4 experts (kernels) | ~820 ms | ~165 ms | **done, opt-in** (`a4prompt`, Basalt's `moe_fp4`: 147 → 46 ms a ubatch with both opt-ins); the default stays on ggml-cuda's MMQ, as Basalt's FP4 activations sit at KLD 0.055 against a floor of 0.019. The 8-bit-activation NVFP4 path is **coded, opt-in, not measured** (`mmqprompt`, design c below) |
 | P2 | Dense int8 projections | 310 ms | 125 ms | **done, opt-in** (`i8prompt`, Basalt's `i8::gemm`: 96 → 51 ms a ubatch); default **blocked** on numerics: Basalt rounds a token's activations under one scale (KLD 0.025 against the floor 0.019; `src/prefill/i8_gemm.cu`) |
 | P3 | Dense FP8 projections | ~245 ms | 19 ms | **done** (`fp8prompt` default, at the floor); the FP8 activation quantization (amax and quantize passes, ~180 ms in the trace) that Basalt fuses into `hc_read` is **not tried yet** (Qwen4 chain step) |
 | P4 | Gated DeltaNet | ~360 ms | ~70 ms | **done** (step 4, Basalt's `gdn_recurrence`, default: kernels -232 ms, wall -172 ms per 16k, prefill +7 % / +6 % at 16k / 64k, KLD at the floor) |
@@ -1108,6 +1108,39 @@ stores it.
 **Measurements.** Expert ms per ubatch (default MMQ, ported MMQ, `a4prompt`), prefill 16k / 64k, KLD (must stay at the
 floor), as one column per row.
 
+**Status (2026-12-13): coded, opt-in (`GGML_CUDA_BASALT_ON=mmqprompt`), compiled, not run on the card.** Basalt's MMQ
+(the NVFP4 and MXFP4 instances among the rest), `quantize`, `swiglu` and the fused `swiglu_clamped_quantize` were already
+in the tree and compiled since round K0 (target `ggml-basalt-mmq`); what is new is the walk and its dispatch, glue in
+`basalt-experts.cu` with the decision and the product plan in `basalt-mmq-prompt.h`:
+
+- *Where it runs.* A gate, up, GLU, down chain of 17 tokens or more (above the grouped decode kernel's window) that the
+  decode and FP4 prompt paths leave to ggml-cuda, of NVFP4 or MXFP4 SwiGLU experts (gate and up of one type), when
+  ggml-cuda's MMQ would round every product's activations to 8 bits (a `.basalt` pack's experts ask for 8; a GGUF NVFP4
+  model on Blackwell gets 4 by default and stays where it is), up to 512 experts, every matrix with an MMQ tile on the
+  card and none read past its last row. `GGML_CUDA_BASALT_LOG=1` prints the walk once, and why a chain of 17 tokens or
+  more was refused (`mmqprompt-skip <reason>`).
+- *What runs.* Basalt's `compute_mmq` (`src/models/qwen4exp/prefill/expert_mmq.cpp`) on the fork's tensors: `moe_sort`
+  groups the pairs by expert; `mmq::quantize` writes the activations as q8_1 rows in that order; the gate and up rows as
+  one product when the up rows follow each expert's gate rows (the pack's blobs, a merged `gate_up`), else two into the
+  two halves of the GU rows; `mmq::swiglu` with the per-expert scales {s_gate, s_up, s_down}; H as q8_1 rows; the down
+  product writes ggml's (token, slot) rows through `moe_sort`'s map. The weights are read in place in all three layouts.
+- *What differs from Basalt.* Basalt walks groups of up to 16 experts whose row counts its host knows (they come with
+  its expert streaming); the fork's router writes its choices on the device, so the walk takes every expert in one
+  launch per product with the device bounds, the grid covering T rows an expert as ggml-cuda's MMQ does for
+  MUL_MAT_ID. The scales come from the products' scale tensors (a GGUF model has no blob tails; the pack's tails hold
+  the same values). The fused `swiglu_clamped_quantize` is not used: Basalt uses it on its fused path, and its tail
+  lookup scans the experts' bounds for every row, which is cheap over a group of 16 and not over 256; Basalt's MMQ walk
+  itself uses `swiglu` and `quantize`, as here (`swiglu` reads each row's expert from `moe_sort`).
+- *Tests.* `tests/test-basalt-mmq-prompt.cpp` (CPU): each refusal and its reason, the product plan of the three layouts
+  with byte offsets worked out by hand, the scales. `test_moe_blob` gained a GGUF layout (`gguf_layout`) and 8-bit
+  prompt cases (NVFP4 at 17, 64 and 1024 tokens over blobs and over GGUF tensors; MXFP4 merged and GGUF): with
+  `GGML_CUDA_BASALT_ON=mmqprompt` they run the walk against the CPU, without it ggml-cuda's MMQ.
+- *Risks still open.* Memory: the GU rows (P x 2 n_ff floats) and H (P x n_ff) of a 4,096-token ubatch with 8 experts a
+  token are 128 and 64 MiB of pool. The first launch of each MMQ tile loads its kernel, and the stream-k fixup may
+  allocate its scratch (`cudaMalloc`, once per size): a prompt graph can be under CUDA graph capture then (ggml-cuda
+  turns capture off for MUL_MAT_ID only where its own path synchronizes), and ggml-cuda captures in relaxed mode, which
+  allows both; the run on the card checks for capture errors.
+
 #### d. Chunking with slot lending
 
 **Basalt.** A prompt runs in chunks of `chunk_len(at)` tokens (`run.hpp`: the chunk size, except a shorter first chunk
@@ -1272,25 +1305,24 @@ excluded):
 | `--spec-draft-cum` on the conv fixture with the pack's MTP head, beside the default (`--spec-draft-p-min`) and `--spec-draft-auto`, one column each: tokens accepted per step, drafts per step, decode tok/s, outputs identical at temperature 0 | design e, the rule (D2) | 10 |
 | What a draft costs on the pack's MTP head, conv fixture, no `--spec-draft-cum`: tokens accepted per step, drafts per step, draft time per draft and per chain, launches and host syncs per chain (one nsys trace of 64 decode steps), default loop against `LLAMA_MTP_CHAIN=1` (with `--spec-draft-p-min 0`) | design e, the chain cost (D3) | 10 |
 | The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
+| `test-backend-ops -b CUDA0 -o MOE_BLOB` without and with `GGML_CUDA_BASALT_ON=mmqprompt` (the 8-bit prompt cases, the GGUF layout among them), then on the pack with `GGML_CUDA_BASALT_LOG=1`: expert ms per ubatch (default MMQ, `mmqprompt`, `a4prompt`), 16k and 64k prefill, KLD at 4,096 tokens (must stay at the floor), one column each | design c (P1) | 20 |
 
 ### Round K: where the work without the card stands (hand-off, 2026-12-13)
 
 Done without the card, each opt-in with its row in the table above: the staged batched copies (P13,
 `GGML_CUDA_STAGED_COPY_MIB`), the stream plan's first step (design a, `GGML_CUDA_STREAM_PLAN=1`, log only) and the draft
-rule (design e, `--spec-draft-cum`). Design e's chain cost (D3) is written ("What a draft costs" in design e) with its
+rule (design e, `--spec-draft-cum`), the 8-bit NVFP4 prompt experts on Basalt's MMQ (design c, `mmqprompt`).
+Design e's chain cost (D3) is written ("What a draft costs" in design e) with its
 run in the table above; its code (the chain graph kept across drafts, then the device-side stop) waits for that run.
 Next, in this order:
 
-1. **Design c.** Basalt's NVFP4 MMQ instance, the grouped walk and `quantize_swiglu`, compiled, opt-in
-   (`GGML_CUDA_BASALT_ON=mmqprompt`), with CPU tests of the grouping tables, the dispatch decision and the GGUF scale
-   source.
-2. **Design d, the cache side.** The lending and refill rule in the MoE cache's residency table with CPU tests, and the
+1. **Design d, the cache side.** The lending and refill rule in the MoE cache's residency table with CPU tests, and the
    P8 row corrected against the fork trace's copy rate: 42.4 GB of copies per 16k prompt is about 1.8 s of bus time at
    the rate Basalt's own trace shows, hidden today behind 2.5 s of kernels but the floor once they shrink toward the
    ~990 ms target, so d is on the critical path.
-3. **Design b.** The mode-4 reader port (compile only), and a row in the owed table for the fork's turbo4 cache (already
+2. **Design b.** The mode-4 reader port (compile only), and a row in the owed table for the fork's turbo4 cache (already
    rotated 4-bit): whether the mode-4 reader can take it, or what differs.
-4. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
+3. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
    scheduler allocation and reserve, llama-side batch preparation, the streamer thread), with the run that measures it
    in the table above and a change for the largest part once known; step 2 becomes P14 and the 53 ms of stream
    synchronizations; the side-branch launch is written only if the stream-plan log on the card shows regions whose size

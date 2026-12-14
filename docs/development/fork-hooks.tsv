@@ -470,3 +470,5 @@ draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum_adapt\[
 draft-cum	common/common.h	common_params_speculative_draft	\bdraft_cum\b	1	required	the switch, off by default
 draft-cum	common/arg.cpp	(file)	--spec-draft-cum	1	required	the flag
 draft-cum	tests/CMakeLists.txt	(file)	test-draft-cum	1	required	the rule's CPU test
+basalt-experts	tests/CMakeLists.txt	(file)	test-basalt-mmq-prompt	1	required	the CPU test of the MMQ prompt walk's decision, plan and scales (GGML_CUDA_BASALT_ON=mmqprompt; Basalt port design c, 2026-12-13)
+basalt-experts	tests/test-backend-ops.cpp	make_test_cases_eval	\bgguf_layout\b	1	required	test_moe_blob over a GGUF model's three expert tensors (the MMQ prompt walk's third layout)

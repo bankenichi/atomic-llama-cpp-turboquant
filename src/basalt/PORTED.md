@@ -326,6 +326,7 @@ blob layout. `docs/development/basalt-port.md` says for each what is Basalt's an
 |---|---|
 | `ggml/src/ggml-cuda/basalt/glue/fork_fmts.cuh` | `Fmt` specialisations for Q4_0, Q4_1, Q1_0, PQ1_0, PQ2_0 and PTQ1_0, beside Basalt's in `iq_kernels.cu` (through its fork hook). The dots of the first five are the CUDA branches of the fork's `ggml-cuda/vecdotq.cuh`, renamed; the PTQ1_0 dot is new (the fork's CUDA dot reads a q8_1 variant with exact integer sums, which Basalt's activations do not carry). It also instantiates the gate/up kernels for two of Basalt's own formats that Basalt compiles only as the down matrix, IQ4_NL and Q5_1 (their `Fmt` is Basalt's, unchanged). `basalt/CMakeLists.txt` defines `BASALT_FORK_FMTS` and adds `glue/` to the include path of `ggml-basalt-kernels` |
 | `ggml/src/ggml-cuda/basalt-experts.cu` (merged `gate_up`) | the glue's matcher also takes a merged `gate_up` expert tensor (the gate rows, then the up rows, of each expert: Basalt's blob order) in a MoE cache blob bank, with `src/llama-moe-cache.cpp` laying such a layer out as blobs. Glue, no kernel change |
+| `ggml/src/ggml-cuda/basalt-experts.cu` (`mmqprompt`), `basalt-mmq-prompt.h` | prompt chunks of NVFP4 or MXFP4 SwiGLU experts with 8-bit activations on Basalt's MMQ (its instances from round K0, read in place), opted in with `GGML_CUDA_BASALT_ON=mmqprompt`: Basalt's MMQ expert walk (`compute_mmq`, `src/models/qwen4exp/prefill/expert_mmq.cpp`) over every expert in one launch per product with `moe_sort`'s bounds (the router's choices are on the device), for the pack's blobs, a merged `gate_up` and a GGUF model's three expert tensors, the per-expert scales from the products' scale tensors (design c) |
 | `ggml/src/ggml-cuda/basalt-factor.cu`, `basalt-factor.cuh` | the binary-factor (S1_32) routed experts of the fork's factored models: the gate-up bank, SwiGLU and the down bank as one launch sequence on Basalt's plan (`basalt-plan.cuh`) and q8_1 rows. New code; the sign unpack is the fork's `vec_dot_s1_32` |
 
 The target `llama-basalt-port` builds the reader and the platform files, and `llama-basalt-cpu` the expert pool and its
@@ -389,6 +390,8 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the draft loop, `begin`, `accept` | `cum_adapt`, `DraftCumAdapt` | with `--spec-draft-cum`, an MTP draft stops by Basalt's cumulative rule instead of `p_min`, and each verified window moves the request's threshold (design e) |
 | `common/common.h`, `common/arg.cpp` | `common_params_speculative_draft`, flags | `draft_cum`, `--spec-draft-cum` | the switch, off by default |
 | `tests/CMakeLists.txt` | file | `test-draft-cum` | the rule's CPU test |
+| `tests/CMakeLists.txt` | file | `test-basalt-mmq-prompt` | the MMQ prompt walk's CPU test (decision, plan, scales) |
+| `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `gguf_layout` | `test_moe_blob` over a GGUF model's three expert tensors |
 | `ggml/src/ggml-cuda/batch-copy.cu` | `ggml_cuda_copy_tensor_n` | `ggml_cuda_staged_copy_n` | batched copies through the page-locked staging buffer (`pinned-staging.cu`, glue, off unless `GGML_CUDA_STAGED_COPY_MIB` is set; ledger row P13) |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

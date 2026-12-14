@@ -562,8 +562,9 @@ hooks for the port. A new hook and its row go in the same commit.
 - Hook sites: include of `basalt-wgemm.cuh`; `ggml_cuda_compute_forward`, `case GGML_OP_MUL_MAT` in `ggml-cuda.cu`: `ggml_cuda_basalt_wgemm_supported` / `ggml_cuda_basalt_wgemm`, `ggml_cuda_basalt_fp8_prompt_supported` / `ggml_cuda_basalt_fp8_prompt`, with the per-row scale `ggml_cuda_op_mul_mat_scale` after it.
 
 ### basalt-experts — grouped routed-expert FFN kernels
-- Hook table rows: 3 required.
-- Fork-owned files: `ggml/src/ggml-cuda/basalt-experts.cu` / `.cuh`, `basalt-plan.cuh`.
+- Hook table rows: 5 required, 1 orphan row.
+- Fork-owned files: `ggml/src/ggml-cuda/basalt-experts.cu` / `.cuh`, `basalt-plan.cuh`, `basalt-mmq-prompt.h`.
+- Opt-in `GGML_CUDA_BASALT_ON=mmqprompt` (design c, not yet measured): a chain of 17 tokens or more that the decode and FP4 prompt paths leave to ggml-cuda, of NVFP4 or MXFP4 SwiGLU experts whose products ggml-cuda's MMQ would run with 8-bit activations, runs Basalt's MMQ walk (moe_sort, q8_1 rows in expert order, Basalt's MMQ in place, the tail-scaled SwiGLU, the down product into ggml's rows); blobs, merged `gate_up` or a GGUF model's three tensors. Tests: `tests/test-basalt-mmq-prompt.cpp` (CPU) and `test_moe_blob`'s 8-bit prompt cases, `gguf_layout` among them (GPU).
 - Hook sites: include of `basalt-experts.cuh`; `ggml_cuda_graph_evaluate_and_capture` in `ggml-cuda.cu`: at a `GGML_OP_MUL_MAT_ID` node, `ggml_cuda_basalt_try_experts(*cuda_ctx, cgraph, i)` consumes the gate, up, GLU, down chain · `test-backend-ops` `test_moe_blob`.
 
 ### basalt-factor — binary-factor (S1_32) routed experts of a decode window

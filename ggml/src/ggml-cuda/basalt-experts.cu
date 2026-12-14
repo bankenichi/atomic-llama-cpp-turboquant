@@ -25,11 +25,17 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context &, ggml_cgraph *, int
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "basalt-mmq-prompt.h"
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
+#include <string>
 
 namespace bk  = basalt::kernels;
 namespace fp4 = basalt::prefill::fp4;
+namespace mmqp = basalt::prefill::mmq;
 
 // Basalt's prompt path runs the NVFP4 experts on the FP4 kernels from this many tokens a chunk, its int8 MMQ below
 // (FP4_MIN_TOKENS, src/models/qwen4exp/prefill/layout.hpp; the int8 products are ggml-cuda's MMQ here)
@@ -167,14 +173,15 @@ static bool basalt_range_private(const ggml_cgraph * cgraph, int i, int last) {
     return true;
 }
 
-static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basalt_experts_match & m) {
-    // GGML_CUDA_BASALT_LOG: why a product of a prompt chunk (FP4_MIN_TOKENS tokens or more) keeps ggml-cuda's path, once
-    // per reason (the matcher sees every MUL_MAT_ID: lines for the up and down products' own patterns are expected)
-    const ggml_tensor * ids0 = cgraph->nodes[i]->src[2];
-    const bool diag = ids0 != nullptr && ids0->ne[1] >= k_basalt_fp4_min_tokens;
-#define BASALT_SKIP(why, ...) do {                                                         \
-        if (diag) { ggml_cuda_basalt_log_once("fp4prompt-skip " why, __VA_ARGS__); }  \
-        return false;                                                                     \
+// The chain at node i that every path takes: the next computing nodes after i, with only views between them: gate,
+// up, GLU, down; or, for a merged gate_up tensor (fork addition: the gate rows then the up rows of each expert,
+// Basalt's blob order), gate-up, GLU, down. SwiGLU or GEGLU in split form, not swapped; one ids tensor and one input
+// for the products; x one F32 row a token; the down product's F32 rows contiguous; nothing outside the chain reads a
+// result inside it. Fills gate, up, glu, down, last and merged. `skip` names the path in GGML_CUDA_BASALT_LOG lines.
+static bool basalt_experts_pattern(const ggml_cgraph * cgraph, int i, bool diag, const char * skip, basalt_experts_match & m) {
+#define BASALT_SKIP(why, ...) do {                                                                      \
+        if (diag) { ggml_cuda_basalt_log_once((std::string(skip) + " " why).c_str(), __VA_ARGS__); }  \
+        return false;                                                                                  \
     } while (0)
 
     // the next computing nodes after i, with only views between them: gate, up, GLU, down; or, for a merged gate_up
@@ -237,14 +244,6 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
     const ggml_tensor * U = up->src[0];
     const ggml_tensor * D = down->src[0];
     const ggml_tensor * x = gate->src[1];
-    if (!basalt_expert_type(G->type) || !basalt_expert_type(U->type) || !basalt_expert_type(D->type)) {
-        BASALT_SKIP("types", "%s: %s, %s, %s", gate->name, ggml_type_name(G->type), ggml_type_name(U->type),
-            ggml_type_name(D->type));
-    }
-    // a merged NVFP4 gate_up has one weight scale an expert for both halves; Basalt's tail has one each
-    if (merged && G->type == GGML_TYPE_NVFP4) {
-        BASALT_SKIP("types", "%s: a merged NVFP4 gate_up", gate->name);
-    }
     const int64_t n_embd = G->ne[0], n_ff = merged ? G->ne[1]/2 : G->ne[1], n_e = G->ne[2];
     const int64_t n_used = ids->ne[0], T = ids->ne[1];
     if ((merged ? G->ne[1] != 2*n_ff : !ggml_are_same_shape(G, U)) || D->ne[0] != n_ff || D->ne[1] != n_embd ||
@@ -266,6 +265,61 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
             ggml_type_name(ids->type), ids->nb[0], ggml_type_name(down->type), (int) ggml_is_contiguous(down),
             (long long) down->ne[0], (long long) down->ne[1], (long long) down->ne[2]);
     }
+
+    // nothing outside the pattern reads the gate, up or GLU results
+    if (merged) {
+        if (!basalt_range_private(cgraph, idx[0], idx[2])) {
+            BASALT_SKIP("private", "%s: a result read outside the pattern", gate->name);
+        }
+    } else {
+        const ggml_op ops[] = { a->op, b->op, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
+        const int outputs[] = { idx[3] };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 4, ops, outputs, 1)) {
+            BASALT_SKIP("private", "%s: a result read outside the pattern", gate->name);
+        }
+    }
+#undef BASALT_SKIP
+    m.gate   = gate;
+    m.up     = up;
+    m.glu    = glu;
+    m.down   = down;
+    m.last   = idx[nn - 1];
+    m.merged = merged;
+    return true;
+}
+
+static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basalt_experts_match & m) {
+    // GGML_CUDA_BASALT_LOG: why a product of a prompt chunk (FP4_MIN_TOKENS tokens or more) keeps ggml-cuda's path, once
+    // per reason (the matcher sees every MUL_MAT_ID: lines for the up and down products' own patterns are expected)
+    const ggml_tensor * ids0 = cgraph->nodes[i]->src[2];
+    const bool diag = ids0 != nullptr && ids0->ne[1] >= k_basalt_fp4_min_tokens;
+    if (!basalt_experts_pattern(cgraph, i, diag, "fp4prompt-skip", m)) {
+        return false;
+    }
+#define BASALT_SKIP(why, ...) do {                                                         \
+        if (diag) { ggml_cuda_basalt_log_once("fp4prompt-skip " why, __VA_ARGS__); }  \
+        return false;                                                                     \
+    } while (0)
+
+    const ggml_tensor * gate = m.gate;
+    const ggml_tensor * up   = m.up;
+    const ggml_tensor * down = m.down;
+    const bool          merged = m.merged;
+    const ggml_glu_op   gop  = ggml_get_glu_op(m.glu);
+    const ggml_tensor * ids  = gate->src[2];
+    const ggml_tensor * G    = gate->src[0];
+    const ggml_tensor * U    = up->src[0];
+    const ggml_tensor * D    = down->src[0];
+    if (!basalt_expert_type(G->type) || !basalt_expert_type(U->type) || !basalt_expert_type(D->type)) {
+        BASALT_SKIP("types", "%s: %s, %s, %s", gate->name, ggml_type_name(G->type), ggml_type_name(U->type),
+            ggml_type_name(D->type));
+    }
+    // a merged NVFP4 gate_up has one weight scale an expert for both halves; Basalt's tail has one each
+    if (merged && G->type == GGML_TYPE_NVFP4) {
+        BASALT_SKIP("types", "%s: a merged NVFP4 gate_up", gate->name);
+    }
+    const int64_t n_embd = G->ne[0], n_ff = merged ? G->ne[1]/2 : G->ne[1], n_e = G->ne[2];
+    const int64_t n_used = ids->ne[0], T = ids->ne[1];
     // a decode window on the grouped kernel, or a prompt chunk of NVFP4 SwiGLU experts on the FP4 prompt kernels
     const bool prompt = T >= k_basalt_fp4_min_tokens;
     if (!prompt && (T < 1 || T > k_basalt_experts_max_tokens || n_used*T > k_basalt_experts_max_pairs)) {
@@ -336,25 +390,7 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
         BASALT_SKIP("align", "%s: up at %zu, down at %zu", gate->name, (size_t) L.up_off, (size_t) L.down_off);
     }
 
-    // nothing outside the pattern reads the gate, up or GLU results
-    if (merged) {
-        if (!basalt_range_private(cgraph, idx[0], idx[2])) {
-            BASALT_SKIP("private", "%s: a result read outside the pattern", gate->name);
-        }
-    } else {
-        const ggml_op ops[] = { a->op, b->op, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
-        const int outputs[] = { idx[3] };
-        if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 4, ops, outputs, 1)) {
-            BASALT_SKIP("private", "%s: a result read outside the pattern", gate->name);
-        }
-    }
 #undef BASALT_SKIP
-    m.gate   = gate;
-    m.up     = up;
-    m.glu    = glu;
-    m.down   = down;
-    m.last   = idx[nn - 1];
-    m.merged = merged;
     m.prompt = prompt;
     m.L      = L;
     return true;
@@ -436,6 +472,212 @@ static void basalt_experts_prompt(ggml_backend_cuda_context & ctx, const basalt_
     }
 }
 
+// ---- prompt chunks on Basalt's MMQ with 8-bit activations (GGML_CUDA_BASALT_ON=mmqprompt; design c) ----
+
+namespace {
+
+struct basalt_mmqp_match {
+    basalt_experts_match m;
+    basalt_mmqp_layout   L;
+    const ggml_tensor *  scale[3] = { nullptr, nullptr, nullptr }; // gate, up, down (a merged gate_up's for both halves)
+};
+
+}
+
+// ggml-cuda's MMQ would round this product's activations to 8 bits (q8_1): the products the walk takes over
+static bool basalt_mmqp_act_q8(const ggml_tensor * mm, int cc) {
+    const ggml_prec p = ggml_prec_get_src(mm, 1);
+    return ggml_cuda_mmq_prec_src1_supported(p) && ggml_cuda_mmq_get_prec_src1(mm->src[0]->type, p, cc) == GGML_PREC_Q8;
+}
+
+static bool basalt_mmqp_scale_of(const ggml_tensor * mm, int64_t n_e) {
+    const ggml_tensor * s = ggml_get_src_scale(mm, 0);
+    return basalt_mmqp_scale_ok(s != nullptr, s && s->type == GGML_TYPE_F32, s && ggml_is_contiguous(s),
+        s ? ggml_nelements(s) : 0, n_e, ggml_get_src_scale(mm, 1) != nullptr);
+}
+
+static bool basalt_mmqp_find(const ggml_cgraph * cgraph, int i, int cc, basalt_mmqp_match & q) {
+    const ggml_tensor * ids0 = cgraph->nodes[i]->src[2];
+    const bool diag = ids0 != nullptr && ids0->ne[1] >= k_basalt_mmqp_min_tokens;
+    basalt_experts_match & m = q.m;
+    if (!basalt_experts_pattern(cgraph, i, diag, "mmqprompt-skip", m)) {
+        return false;
+    }
+    const ggml_tensor * G = m.gate->src[0];
+    const ggml_tensor * U = m.up->src[0];
+    const ggml_tensor * D = m.down->src[0];
+    const int64_t n_embd = G->ne[0], n_ff = m.merged ? G->ne[1]/2 : G->ne[1], n_e = G->ne[2];
+
+    basalt_mmqp_req r;
+    r.opt_in    = true; // the caller asked ggml_cuda_basalt_opt_in(cc, "mmqprompt")
+    r.tokens    = m.gate->src[2]->ne[1];
+    r.n_expert  = n_e;
+    r.swiglu    = ggml_get_glu_op(m.glu) == GGML_GLU_OP_SWIGLU;
+    r.act_q8    = basalt_mmqp_act_q8(m.gate, cc) && basalt_mmqp_act_q8(m.up, cc) && basalt_mmqp_act_q8(m.down, cc);
+    r.type_g    = G->type;
+    r.type_u    = U->type;
+    r.type_d    = D->type;
+    r.scales_ok = basalt_mmqp_scale_of(m.gate, n_e) && basalt_mmqp_scale_of(m.up, n_e) && basalt_mmqp_scale_of(m.down, n_e);
+    if (basalt_mmqp_type(G->type) && basalt_mmqp_type(U->type) && basalt_mmqp_type(D->type)) {
+        // mmq::fits takes only the types Basalt's MMQ covers, and says once when a card has no tile
+        r.fits      = mmqp::fits((int) G->type, m.merged ? 2*n_ff : n_ff) && mmqp::fits((int) U->type, n_ff) &&
+                      mmqp::fits((int) D->type, n_embd);
+        r.read_past = mmqp::read_past_bytes((int) G->type, n_embd) + mmqp::read_past_bytes((int) U->type, n_embd) +
+                      mmqp::read_past_bytes((int) D->type, n_ff);
+    }
+    const basalt_mmqp_why why = basalt_mmqp_choose(r);
+    if (why != BASALT_MMQP_OK) {
+        if (diag) {
+            ggml_cuda_basalt_log_once((std::string("mmqprompt-skip ") + basalt_mmqp_why_name(why)).c_str(),
+                "%s: %s, %s, %s, %lld experts, %lld tokens, activations asked %d %d %d", m.gate->name,
+                ggml_type_name(G->type), ggml_type_name(U->type), ggml_type_name(D->type), (long long) n_e,
+                (long long) r.tokens, (int) ggml_prec_get_src(m.gate, 1), (int) ggml_prec_get_src(m.up, 1),
+                (int) ggml_prec_get_src(m.down, 1));
+        }
+        return false;
+    }
+    // the weights read in place: contiguous rows, whole blocks from one expert to the next (mmq_args counts the expert
+    // stride in blocks)
+    const size_t rg = ggml_row_size(G->type, n_embd), ru = ggml_row_size(U->type, n_embd), rd = ggml_row_size(D->type, n_ff);
+    if (G->nb[1] != rg || U->nb[1] != ru || D->nb[1] != rd ||
+            G->nb[2] % ggml_type_size(G->type) != 0 || U->nb[2] % ggml_type_size(U->type) != 0 ||
+            D->nb[2] % ggml_type_size(D->type) != 0 ||
+            G->nb[2] < (size_t) G->ne[1]*rg || U->nb[2] < (size_t) n_ff*ru || D->nb[2] < (size_t) n_embd*rd) {
+        if (diag) {
+            ggml_cuda_basalt_log_once("mmqprompt-skip layout", "%s: rows %zu/%zu %zu/%zu %zu/%zu, experts %zu %zu %zu apart",
+                m.gate->name, G->nb[1], rg, U->nb[1], ru, D->nb[1], rd, G->nb[2], U->nb[2], D->nb[2]);
+        }
+        return false;
+    }
+    basalt_mmqp_layout & L = q.L;
+    L.type_g   = G->type;
+    L.type_u   = U->type;
+    L.type_d   = D->type;
+    L.n_embd   = n_embd;
+    L.n_ff     = n_ff;
+    L.merged   = m.merged;
+    L.up_off   = m.merged ? (int64_t) (n_ff*G->nb[1]) : (int64_t) ((const char *) U->data - (const char *) G->data);
+    L.down_off = (int64_t) ((const char *) D->data - (const char *) G->data);
+    L.g_stride = (int64_t) G->nb[2];
+    L.u_stride = (int64_t) U->nb[2];
+    L.d_stride = (int64_t) D->nb[2];
+    q.scale[0] = ggml_get_src_scale(m.gate, 0);
+    q.scale[1] = m.merged ? q.scale[0] : ggml_get_src_scale(m.up, 0);
+    q.scale[2] = ggml_get_src_scale(m.down, 0);
+    return true;
+}
+
+// {s_gate, s_up, s_down, 0} per expert from the products' scale tensors (basalt_mmqp_tail_of)
+static __global__ void basalt_mmqp_tails_kernel(const float * sg, int64_t ng, const float * su, int64_t nu,
+        const float * sd, int64_t nd, int64_t n_e, float4 * tails) {
+    const int64_t e = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (e < n_e) {
+        const basalt_mmqp_tail t = basalt_mmqp_tail_of(e, sg, ng, su, nu, sd, nd);
+        tails[e] = make_float4(t.g, t.u, t.d, t.z);
+    }
+}
+
+// Basalt's MMQ launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup), one per device
+static mmqp::Context & basalt_mmqp_context(int device) {
+    static std::mutex mtx;
+    static std::unique_ptr<mmqp::Context> ctxs[GGML_CUDA_MAX_DEVICES];
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!ctxs[device]) {
+        ggml_cuda_set_device(device);
+        ctxs[device].reset(new mmqp::Context());
+    }
+    return *ctxs[device];
+}
+
+// A prompt chunk's experts as Basalt's MMQ walk runs a group (compute_mmq, src/models/qwen4exp/prefill/expert_mmq.cpp),
+// over every expert at once: the pairs sorted by expert (moe_sort), the activations as q8_1 rows in that order
+// (mmq::quantize through the rows' tokens), the gate/up product(s), the tail-scaled SwiGLU (mmq::swiglu, each row's
+// expert given), H as q8_1 rows, the down product into ggml's (token, slot) rows. The grid covers T rows an expert (no
+// expert takes a token twice), as ggml-cuda's MMQ does for MUL_MAT_ID.
+static void basalt_experts_mmq(ggml_backend_cuda_context & ctx, const basalt_mmqp_match & q) {
+    const basalt_experts_match & m = q.m;
+    const ggml_tensor * G   = m.gate->src[0];
+    const ggml_tensor * x   = m.gate->src[1];
+    const ggml_tensor * ids = m.gate->src[2];
+    const int64_t N  = q.L.n_embd;
+    const int64_t FF = q.L.n_ff;
+    const int     E  = (int) G->ne[2];
+    const int     K  = (int) ids->ne[0];
+    const int     T  = (int) ids->ne[1];
+    const int64_t P  = (int64_t) K*T;
+    cudaStream_t stream = ctx.stream();
+    mmqp::Context & mctx = basalt_mmqp_context(ctx.device);
+
+    // the router's choices as [T][K] rows (moe_sort's input)
+    const int32_t * idp = (const int32_t *) ids->data;
+    ggml_cuda_pool_alloc<int32_t> ids_rows(ctx.pool());
+    if (ids->nb[1] != (size_t) K*sizeof(int32_t)) {
+        ids_rows.alloc(P);
+        CUDA_CHECK(cudaMemcpy2DAsync(ids_rows.get(), K*sizeof(int32_t), ids->data, ids->nb[1], K*sizeof(int32_t), T,
+            cudaMemcpyDeviceToDevice, stream));
+        idp = ids_rows.get();
+    }
+    ggml_cuda_pool_alloc<char>    sort_scratch(ctx.pool(), bk::moe_sort_scratch((int) P, E));
+    ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
+    ggml_cuda_pool_alloc<int32_t> tok(ctx.pool(), P);
+    ggml_cuda_pool_alloc<int32_t> dst(ctx.pool(), P);
+    ggml_cuda_pool_alloc<int32_t> row_expert(ctx.pool(), P);
+    bk::moe_sort(idp, T, K, E, sort_scratch.get(), bounds.get(), tok.get(), dst.get(), row_expert.get(), stream);
+
+    // the activations as q8_1 rows in expert order, for the gate's type (Basalt's prepare_products)
+    ggml_cuda_pool_alloc<char> xq(ctx.pool(), mmqp::q8_bytes(P, N));
+    mmqp::quantize((const float *) x->data, tok.get(), xq.get(), (int) q.L.type_g, N, N, P, stream);
+    ggml_cuda_pool_alloc<int32_t> ident(ctx.pool(), P);
+    mmqp::iota(ident.get(), P, stream);
+
+    basalt_mmqp_product prod[3];
+    const int n_prod = basalt_mmqp_plan(q.L, prod);
+    const char * w0 = (const char *) G->data;
+    ggml_cuda_pool_alloc<float> gu(ctx.pool(), (size_t) P*2*FF);
+    ggml_cuda_pool_alloc<char>  hq(ctx.pool(), mmqp::q8_bytes(P, FF));
+    for (int k = 0; k < n_prod; ++k) {
+        const basalt_mmqp_product & b = prod[k];
+        if (b.from_h) {
+            // the tail-scaled SwiGLU over the GU rows, then H as q8_1 rows for the down product's type
+            ggml_cuda_pool_alloc<float> tails(ctx.pool());
+            const float * tail = nullptr;
+            if (q.scale[0] || q.scale[1] || q.scale[2]) {
+                tails.alloc((size_t) 4*E);
+                const float * s[3];
+                int64_t       n[3];
+                for (int j = 0; j < 3; ++j) {
+                    s[j] = q.scale[j] ? (const float *) q.scale[j]->data : nullptr;
+                    n[j] = q.scale[j] ? ggml_nelements(q.scale[j]) : 0;
+                }
+                basalt_mmqp_tails_kernel<<<(E + 255)/256, 256, 0, stream>>>(s[0], n[0], s[1], n[1], s[2], n[2], E,
+                    (float4 *) tails.get());
+                CUDA_CHECK(cudaGetLastError());
+                tail = tails.get();
+            }
+            ggml_cuda_pool_alloc<float> h(ctx.pool(), (size_t) P*FF);
+            mmqp::SwigluForm form;
+            form.row_expert = row_expert.get();
+            mmqp::swiglu(gu.get(), h.get(), P, FF, false, stream, tail, bounds.get(), E, form);
+            mmqp::quantize(h.get(), nullptr, hq.get(), (int) q.L.type_d, FF, FF, P, stream);
+        }
+        mmqp::Product pr;
+        pr.w            = w0 + b.w_off;
+        pr.type         = (int) b.type;
+        pr.w_rows       = b.w_rows;
+        pr.w_cols       = b.w_cols;
+        pr.expert_bytes = (size_t) b.expert_bytes;
+        pr.n            = E;
+        pr.xq           = b.from_h ? (const void *) hq.get() : (const void *) xq.get();
+        pr.bounds       = bounds.get();
+        pr.ids          = b.from_h ? dst.get() : ident.get();
+        pr.total_rows   = P;
+        pr.max_rows     = T;
+        pr.dst          = b.from_h ? (float *) m.down->data : gu.get() + b.dst_col;
+        pr.ld_dst       = b.ld_dst;
+        mctx.run(pr, stream);
+    }
+}
+
 int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     // the device and GGML_CUDA_BASALT_OFF=all here; each path's own switch in basalt_experts_find
@@ -444,7 +686,18 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context & ctx, ggml_cgraph * 
     }
     basalt_experts_match m;
     if (!basalt_experts_find(cgraph, i, cc, m)) {
-        return 0;
+        // a prompt chunk the paths above leave to ggml-cuda: Basalt's MMQ walk, opted in
+        basalt_mmqp_match q;
+        if (!ggml_cuda_basalt_opt_in(cc, "mmqprompt") || !basalt_mmqp_find(cgraph, i, cc, q)) {
+            return 0;
+        }
+        ggml_cuda_basalt_log_once("mmqprompt",
+            "Basalt's MMQ walk runs gate %s, up %s, down %s%s with 8-bit activations, %lld x %lld, %lld experts, %lld tokens",
+            ggml_type_name(q.L.type_g), ggml_type_name(q.L.type_u), ggml_type_name(q.L.type_d),
+            q.m.merged ? " (merged gate_up)" : "", (long long) q.L.n_embd, (long long) q.L.n_ff,
+            (long long) q.m.gate->src[0]->ne[2], (long long) q.m.gate->src[2]->ne[1]);
+        basalt_experts_mmq(ctx, q);
+        return q.m.last - i + 1;
     }
     if (m.prompt) {
         ggml_cuda_basalt_log_once("fp4prompt",

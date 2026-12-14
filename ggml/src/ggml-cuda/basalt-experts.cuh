@@ -16,6 +16,13 @@
 // 4 bits (GGML_CUDA_BASALT_ON=a4prompt also over an 8-bit request), at the widths those kernels take (n_ff 512; n_embd
 // 512, 2048 or 2560) and up to 512 experts. GGML_CUDA_BASALT_OFF=fp4prompt keeps them on ggml-cuda, =experts keeps
 // the decode windows there.
+//
+// Opted in with GGML_CUDA_BASALT_ON=mmqprompt (off until measured on the card): a chain of 17 tokens or more that the
+// paths above leave to ggml-cuda, of NVFP4 or MXFP4 SwiGLU experts whose products ggml-cuda's MMQ would run with 8-bit
+// activations (a .basalt pack's experts ask for 8 bits), runs on Basalt's MMQ walk instead (its MMQ instances, read in
+// place; the decision and the product plan in basalt-mmq-prompt.h). Any of the three layouts: the blobs above, a merged
+// gate_up tensor, or a GGUF model's three expert tensors; the per-expert weight scales come from the products' scale
+// tensors.
 
 #include "common.cuh"
 

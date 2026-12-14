@@ -29,3 +29,4 @@ factored-experts	src/llama-factored.h	llama-factored\.h	required
 staged-copy	ggml/src/ggml-cuda/pinned-staging.cu,ggml/src/ggml-cuda/pinned-staging.cuh	pinned-staging	required	included by batch-copy.cu
 stream-plan	ggml/src/ggml-cuda/stream-plan.cu,ggml/src/ggml-cuda/stream-plan.hpp	stream-plan	required	included by ggml-cuda.cu and tests/test-stream-plan.cpp
 draft-cum	src/basalt/include/basalt/core/draft_cum.hpp	draft_cum\.hpp	required	included by common/speculative.cpp and tests/test-draft-cum.cpp
+basalt-experts	ggml/src/ggml-cuda/basalt-mmq-prompt.h	basalt-mmq-prompt\.h	required	included by basalt-experts.cu and tests/test-basalt-mmq-prompt.cpp
