@@ -10,6 +10,9 @@
 //     expert (moe_sort, expert_plan.cu), the tokens rounded to FP4 once, then per batch of experts the tail-scaled SwiGLU
 //     gate/up product into BF16 H, H rounded to FP4 and the down product (run_batch, the TMA kernels), its rows written
 //     straight to ggml's (token, slot) rows.
+//   in place (fork addition): a bank of more slots than the sort takes, whose ids are get_rows(slot map, experts) (a
+//     MoE cache's prefill streaming by default), runs on the two-term product as the map's experts, each expert's blob
+//     at its slot (Basalt's Product::blobs, as its prompt path reads experts where its tier keeps them).
 
 #include "basalt-experts.cuh"
 #include "basalt-wgemm.cuh"
@@ -84,6 +87,10 @@ struct basalt_experts_match {
     bool merged = false; // gate and up rows from one merged gate_up tensor (gate == up, the gate-up product)
     bool prompt = false; // a prompt chunk on the FP4 prompt kernels, else a decode window on the grouped kernel
     bool two = false;    // the prompt chunk's activations as two FP4 terms (on by default over an 8-bit request)
+    // fork addition (a prompt chunk read in place from a MoE cache's slots): the ids are get_rows(map, experts), map
+    // I32 [1, n_experts] each expert's slot in the products' bank; the chunk runs as n_experts experts whose blobs are
+    // at their slots (Basalt's Product::blobs), nullptr if the ids are the experts
+    const ggml_tensor * map = nullptr;
     bk::NativeExpertLayout L;
 };
 
@@ -103,6 +110,53 @@ static bool basalt_prec_q8(const ggml_tensor * mm) {
 }
 
 // a weight scale on a MUL_MAT_ID: none, or for a NVFP4 matrix one per expert (the blob's tail holds the same values)
+// fork addition: ids that are rows of a slot map for the selected experts, get_rows(map, experts) seen through reshapes
+// and views at offset 0, with map I32 [1, n_map] contiguous; the map, or nullptr
+static const ggml_tensor * basalt_slot_map_of(const ggml_tensor * ids) {
+    const ggml_tensor * t = ids;
+    while (t != nullptr && (t->op == GGML_OP_RESHAPE || (t->op == GGML_OP_VIEW && t->view_offs == 0))) {
+        t = t->src[0];
+    }
+    if (t == nullptr || t->op != GGML_OP_GET_ROWS || t->src[0] == nullptr) {
+        return nullptr;
+    }
+    const ggml_tensor * map = t->src[0];
+    if (map->type != GGML_TYPE_I32 || map->ne[0] != 1 || map->ne[2] != 1 || map->ne[3] != 1 ||
+            map->nb[1] != sizeof(int32_t) || map->data == nullptr) {
+        return nullptr;
+    }
+    return map;
+}
+
+// fork addition: expert e's blob at its slot map[e] of the bank (Product::blobs) and the inverse, the expert in each
+// slot (-1: none; two experts in one slot read the same blob, so either one serves)
+static __global__ void basalt_slot_blobs(const int32_t * map, int n_map, int64_t n_slots, const uint8_t * base,
+        uint64_t stride, int32_t * inv, unsigned long long * blobs) {
+    const int e = blockIdx.x*blockDim.x + threadIdx.x;
+    if (e >= n_map) {
+        return;
+    }
+    const int32_t s = map[e];
+    const bool ok = s >= 0 && s < n_slots;
+    blobs[e] = ok ? (unsigned long long) (uintptr_t) (base + (uint64_t) s*stride) : 0ull;
+    if (ok) {
+        inv[s] = e;
+    }
+}
+
+// fork addition: the pairs' slots as the experts in them
+static __global__ void basalt_slot_experts(const int32_t * slots, int64_t n, const int32_t * inv, int32_t * out) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int32_t e = inv[slots[i]];
+    if (e < 0) {
+        __trap(); // a slot no expert of the map is in: the ids are not the map's rows
+    }
+    out[i] = e;
+}
+
 static bool basalt_scale_ok(const ggml_tensor * mm) {
     if (ggml_get_src_scale(mm, 1) != nullptr) {
         return false; // an activation scale
@@ -359,13 +413,21 @@ static bool basalt_experts_find(const ggml_cgraph * cgraph, int i, int cc, basal
         if (!ggml_cuda_basalt_on(cc, "fp4prompt")) {
             BASALT_SKIP("off", "%s: GGML_CUDA_BASALT_OFF", gate->name);
         }
+        // a bank of more slots than the sort takes: its slots read in place through the slot map (fork addition)
+        const ggml_tensor * map = n_e > k_basalt_sort_max_experts ? basalt_slot_map_of(ids) : nullptr;
         if (G->type != GGML_TYPE_NVFP4 || U->type != GGML_TYPE_NVFP4 || D->type != GGML_TYPE_NVFP4 ||
-                gop != GGML_GLU_OP_SWIGLU || n_e > k_basalt_sort_max_experts) {
+                gop != GGML_GLU_OP_SWIGLU ||
+                (n_e > k_basalt_sort_max_experts && (map == nullptr || map->ne[1] > k_basalt_sort_max_experts))) {
             BASALT_SKIP("prompt-types", "%s: %s, %s, %s, glu %d, %lld experts", gate->name, ggml_type_name(G->type),
                 ggml_type_name(U->type), ggml_type_name(D->type), (int) gop, (long long) n_e);
         }
         // two FP4 terms where MMQ would round to 8 bits; else one FP4 term where the request allows 4 bits
         m.two = basalt_prompt_two(gate, cc) && basalt_prompt_two(up, cc) && basalt_prompt_two(down, cc);
+        if (map != nullptr && !m.two) {
+            BASALT_SKIP("in-place", "%s: %lld slots read in place take the two-term product only", gate->name,
+                (long long) n_e);
+        }
+        m.map = map;
         if (m.two) {
             if (!basalt_prompt_two_widths(n_embd, n_ff)) {
                 BASALT_SKIP("widths", "%s: %lld x %lld (two terms)", gate->name, (long long) n_embd, (long long) n_ff);
@@ -514,11 +576,12 @@ static void basalt_experts_prompt_two(ggml_backend_cuda_context & ctx, const bas
     const ggml_tensor * ids = m.gate->src[2];
     const int64_t N  = G->ne[0];
     const int64_t FF = G->ne[1];
-    const int     E  = (int) G->ne[2];
     const int     K  = (int) ids->ne[0];
     const int     T  = (int) ids->ne[1];
     const int64_t P  = (int64_t) K*T;
     cudaStream_t stream = ctx.stream();
+    // the experts: the bank's, or, read in place from a MoE cache's slots, the slot map's (fork addition)
+    const int     E  = m.map != nullptr ? (int) m.map->ne[1] : (int) G->ne[2];
 
     const int32_t * idp = (const int32_t *) ids->data;
     ggml_cuda_pool_alloc<int32_t> ids_rows(ctx.pool());
@@ -527,6 +590,23 @@ static void basalt_experts_prompt_two(ggml_backend_cuda_context & ctx, const bas
         CUDA_CHECK(cudaMemcpy2DAsync(ids_rows.get(), K*sizeof(int32_t), ids->data, ids->nb[1], K*sizeof(int32_t), T,
             cudaMemcpyDeviceToDevice, stream));
         idp = ids_rows.get();
+    }
+
+    // in place (fork addition): each expert's blob at its slot, and the pairs' slots as their experts
+    ggml_cuda_pool_alloc<unsigned long long> blobs(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> slot_expert(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> pair_expert(ctx.pool());
+    if (m.map != nullptr) {
+        blobs.alloc(E);
+        slot_expert.alloc(G->ne[2]);
+        pair_expert.alloc(P);
+        CUDA_CHECK(cudaMemsetAsync(slot_expert.get(), 0xff, G->ne[2]*sizeof(int32_t), stream));
+        basalt_slot_blobs<<<(E + 255)/256, 256, 0, stream>>>((const int32_t *) m.map->data, E, G->ne[2],
+            (const uint8_t *) G->data, (uint64_t) G->nb[2], slot_expert.get(), blobs.get());
+        CUDA_CHECK(cudaGetLastError());
+        basalt_slot_experts<<<(unsigned) ((P + 255)/256), 256, 0, stream>>>(idp, P, slot_expert.get(), pair_expert.get());
+        CUDA_CHECK(cudaGetLastError());
+        idp = pair_expert.get();
     }
 
     ggml_cuda_pool_alloc<char>    sort_scratch(ctx.pool(), bk::moe_sort_scratch((int) P, E));
@@ -550,6 +630,7 @@ static void basalt_experts_prompt_two(ggml_backend_cuda_context & ctx, const bas
     fp4::Product gu;
     gu.base     = (const uint8_t *) G->data;
     gu.stride   = G->nb[2];
+    gu.blobs    = m.map != nullptr ? blobs.get() : nullptr;
     gu.blk_off  = blk_off.get();
     gu.blocks   = fp4::max_blocks(P, E);
     gu.n        = E;
@@ -843,6 +924,11 @@ int ggml_cuda_basalt_try_experts(ggml_backend_cuda_context & ctx, ggml_cgraph * 
             (long long) q.m.gate->src[0]->ne[2], (long long) q.m.gate->src[2]->ne[1]);
         basalt_experts_mmq(ctx, q);
         return q.m.last - i + 1;
+    }
+    if (m.prompt && m.two && m.map != nullptr) {
+        ggml_cuda_basalt_log_once("a4x2prompt-in-place",
+            "moe_fp4 reads the NVFP4 experts in place from %lld slots of a bank through the slot map of %lld experts, "
+            "%lld tokens", (long long) m.gate->src[0]->ne[2], (long long) m.map->ne[1], (long long) m.gate->src[2]->ne[1]);
     }
     if (m.prompt && m.two) {
         ggml_cuda_basalt_log_once("a4x2prompt",

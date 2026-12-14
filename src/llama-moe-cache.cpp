@@ -740,8 +740,10 @@ struct moe_cache_admitter {
 // then a wait on the entry's event), each entry's copies record an event that the compute waits for, the copy stream
 // is flushed after each entry, and a counter publishes the entries issued. Changes: an entry is a whole layer (Basalt:
 // one expert blob), the ring is n_buf layers of cache slots lent from the LRU (Basalt: a dedicated staging ring), and
-// the cached experts are copied into the ring rather than read in place, so that one expert tensor per projection
-// serves ggml_mul_mat_id with the selected experts' ids.
+// with LLAMA_MOE_STREAM_INPLACE=0 the cached experts are copied into the ring, so that one expert tensor per projection
+// serves ggml_mul_mat_id with the selected experts' ids. By default they are read in place, as Basalt does: an entry
+// also uploads the layer's slot map (the cached experts' slots, the ring slots of the others), the matmuls take the
+// whole banks with the selected experts' slots, and only the uploads go through the ring.
 // Written by an AI agent (Claude Opus 5.5) for the fork's owner.
 struct moe_cache_streamer {
     static constexpr int n_buf = 2; // ring entries (layers) in flight
@@ -771,6 +773,7 @@ struct moe_cache_streamer {
         bool     fence  = false; // wait for the compute stream at the start of the graph (the ring was just lent)
         std::vector<upload> uploads;
         std::vector<move>   moves;
+        std::vector<int32_t> map; // in place: the slot of each expert of the layer, uploaded with the job
     };
 
     ggml_backend_t   compute; // not owned
@@ -1037,6 +1040,9 @@ struct llama_moe_cache::impl {
         // hosted MoE admissions: the batch that last filled each slot (0: none), and the last batch of the group
         std::vector<uint64_t> slot_batch;
         uint64_t pending = 0;
+        // prefill streaming in place (LLAMA_MOE_STREAM_INPLACE): I32 [1, n_buf*n_expert] on the device, each ring
+        // entry's map of the layer's experts to the slots the matmuls read them from
+        ggml_tensor * stream_map = nullptr;
     };
 
     struct layer {
@@ -1199,6 +1205,12 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, ggml_tensor *> stream_views; // host experts -> waited ring view, for the layer being built
     std::unordered_map<const ggml_tensor *, llama_moe_cache_scales> stream_scales; // host experts -> their scales for the ring view, on the device
     size_t n_stream_lends = 0;
+    // in place (on by default since prefill row 4a; LLAMA_MOE_STREAM_INPLACE=0 copies): the matmuls read the cached
+    // experts from their own slots and the uploaded ones from the ring, through each ring entry's slot map, as Basalt's
+    // prompt path reads a layer's experts where its tier keeps them; the ring gets no device-to-device copies
+    bool stream_inplace = false;
+    ggml_context_ptr       stream_map_ctx;
+    ggml_backend_buffer_ptr stream_map_buf;
 
     // design d, opt-in until its run on the card (LLAMA_MOE_CACHE_LOAN_REFILL=1): before the ring's lend, the experts
     // their layers used lately trade places out of the lent slots, and after the prompt the slots are refilled with the
@@ -2797,6 +2809,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: prefill streaming: before a ring's lend the experts used lately trade places out of its "
                 "slots, and after the prompt its slots are refilled (LLAMA_MOE_CACHE_LOAN_REFILL)\n", __func__);
         }
+        if (const char * e = getenv("LLAMA_MOE_STREAM_INPLACE"); e == nullptr || strcmp(e, "0") != 0) {
+            init_stream_inplace();
+        }
         stream_ticket.assign(layers.size(), 0);
         stream_buf.assign(layers.size(), 0);
         stream_waited.assign(layers.size(), 0);
@@ -2807,6 +2822,43 @@ struct llama_moe_cache::impl {
                     g.n_slots, g.layers.size(), moe_cache_streamer::n_buf, (long long) stream_min);
             }
         }
+    }
+
+    // in place: a slot map per ring entry for each streamed group, on the stream's device
+    void init_stream_inplace() {
+        size_t n = 0;
+        for (const group & g : groups) {
+            n += stream_group_ok(g, stream_device) ? 1 : 0;
+        }
+        if (n == 0) {
+            return;
+        }
+        ggml_init_params params = {
+            /*.mem_size   =*/ n*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        stream_map_ctx.reset(ggml_init(params));
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (stream_group_ok(g, stream_device)) {
+                g.stream_map = ggml_new_tensor_2d(stream_map_ctx.get(), GGML_TYPE_I32, 1,
+                    (int64_t) moe_cache_streamer::n_buf*stream_n_expert(g));
+                ggml_format_name(g.stream_map, "moe_cache.%zu.stream_map", ig);
+            }
+        }
+        stream_map_buf.reset(ggml_backend_alloc_ctx_tensors(stream_map_ctx.get(), devices[stream_device].backend));
+        if (!stream_map_buf) {
+            LLAMA_LOG_WARN("%s: prefill streaming in place: no device memory for the slot maps; the ring copies the "
+                "cached experts\n", __func__);
+            for (group & g : groups) {
+                g.stream_map = nullptr;
+            }
+            return;
+        }
+        stream_inplace = true;
+        LLAMA_LOG_INFO("%s: prefill streaming in place: the matmuls read the cached experts from their slots, the ring "
+            "holds only the uploaded ones (LLAMA_MOE_STREAM_INPLACE=0 copies them into the ring)\n", __func__);
     }
 
     static void * stream_hook(void * user, int phase, int il) {
@@ -2837,20 +2889,21 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // the views of layer il's experts in its ring entry, behind their waits, for a ubatch of stream_min tokens or more
-    // returns false if the layer keeps the copy of its host experts by the scheduler
-    bool build_stream(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) {
+    // the views of layer il's experts in its ring entry, behind their waits, for a ubatch of stream_min tokens or more;
+    // returns the ids the matmuls take (the selected experts, or in place their slots), or nullptr if the layer keeps
+    // the copy of its host experts by the scheduler
+    ggml_tensor * build_stream(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) {
         const int32_t il = layer.il;
         if (!stream || il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
-            return false;
+            return nullptr;
         }
         // below Basalt's stream-all size the routed experts take today's path and the cache keeps its slots
         if (selected_experts->ne[1] < stream_min) {
-            return false;
+            return nullptr;
         }
         const group & gr = groups[layers[il].ig];
         if (!stream_group_ok(gr, stream_device) || selected_experts->ne[1] == 0) {
-            return false;
+            return nullptr;
         }
 
         // the ring entry follows the order of the streamed layers in the graph; a layer computed twice in one graph
@@ -2864,7 +2917,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             if (p[1] == il) {
-                return false;
+                return nullptr;
             }
             if (p[1] != last) {
                 n_streamed++;
@@ -2877,6 +2930,29 @@ struct llama_moe_cache::impl {
 
         ggml_context * ctx0 = g.ctx0;
         ggml_backend_t backend = devices[gr.id].backend;
+
+        // in place: the matmuls take the selected experts' slots, read from the ring entry's slot map behind its wait
+        // (the wait orders the compute stream after the entry's uploads), and the whole banks
+        const bool inplace = stream_inplace && gr.stream_map != nullptr;
+        ggml_tensor * map_wait = nullptr;
+        ggml_tensor * slots    = nullptr;
+        ggml_tensor * mm_ids   = selected_experts;
+        if (inplace) {
+            ggml_tensor * map = ggml_view_2d(ctx0, gr.stream_map, 1, ne, gr.stream_map->nb[1],
+                (size_t) buf*ne*gr.stream_map->nb[1]);
+            map_wait = ggml_moe_host_stream_wait(ctx0, map, &stream_desc, il, buf);
+            ggml_tensor * ids = selected_experts;
+            if (!ggml_is_contiguous(ids)) {
+                ids = ggml_cont(ctx0, ids);
+            }
+            ids   = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+            slots = ggml_get_rows(ctx0, map_wait, ids); // [1, n_expert_used*n_tokens]
+            if (!ggml_backend_supports_op(backend, map_wait) || !ggml_backend_supports_op(backend, slots)) {
+                return nullptr;
+            }
+            mm_ids = ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
+        }
+
         struct stream_view {
             const ggml_tensor *    w;
             ggml_tensor *          vw;
@@ -2889,46 +2965,57 @@ struct llama_moe_cache::impl {
             }
             const auto it = bindings.find(w);
             if (it == bindings.end() || it->second.il != il || w->ne[2] != ne) {
-                return false;
+                return nullptr;
             }
             ggml_tensor * bank = gr.banks[it->second.ip];
-            ggml_tensor * v = ggml_view_3d(ctx0, bank, bank->ne[0], bank->ne[1], ne, bank->nb[1], bank->nb[2], rb*bank->nb[2]);
-            // the ring holds the experts in expert order: the matmul reads them with the selected experts, and their
-            // scales from the device: the scale banks' columns of the ring slots, which stream_begin fills with the
-            // layer's scales in expert order, or the device copy of a per-tensor scale (a scale in a host buffer would
-            // start a split of the scheduler at every matmul, between the gate, up and down products)
+            // in place, the whole bank and its scales by slot; else the ring holds the experts in expert order: the
+            // matmul reads them with the selected experts, and their scales from the device: the scale banks' columns
+            // of the ring slots, which stream_begin fills with the layer's scales in expert order, or the device copy
+            // of a per-tensor scale (a scale in a host buffer would start a split of the scheduler at every matmul,
+            // between the gate, up and down products)
+            ggml_tensor * v = inplace ? it->second.cached :
+                ggml_view_3d(ctx0, bank, bank->ne[0], bank->ne[1], ne, bank->nb[1], bank->nb[2], rb*bank->nb[2]);
             llama_moe_cache_scales rs = {};
             for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                 if ((k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? g.get_weight_scale(w) : g.get_input_scale(w)) == nullptr) {
                     continue;
                 }
                 ggml_tensor * sb = gr.scale_banks[it->second.ip][k];
-                rs[k] = sb == nullptr ? it->second.scales[k] : sb->ne[0] == 1 ?
+                rs[k] = sb == nullptr || inplace ? it->second.scales[k] : sb->ne[0] == 1 ?
                     ggml_view_1d(ctx0, sb, ne, rb*sb->nb[1]) :
                     ggml_view_2d(ctx0, sb, sb->ne[0], ne, sb->nb[1], rb*sb->nb[1]);
             }
             ggml_tensor * b = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, w->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
-            if (!ggml_backend_supports_op(backend, ggml_mul_mat_id_ext(ctx0, v, b, selected_experts,
+            if (!ggml_backend_supports_op(backend, ggml_mul_mat_id_ext(ctx0, v, b, mm_ids,
                     rs[LLAMA_MOE_CACHE_SCALE_WEIGHT], rs[LLAMA_MOE_CACHE_SCALE_INPUT]))) {
-                return false;
+                return nullptr;
             }
-            ggml_tensor * vw = ggml_moe_host_stream_wait(ctx0, v, &stream_desc, il, buf);
-            if (!ggml_backend_supports_op(backend, vw)) {
-                return false;
+            ggml_tensor * vw = inplace ? v : ggml_moe_host_stream_wait(ctx0, v, &stream_desc, il, buf);
+            if (!inplace && !ggml_backend_supports_op(backend, vw)) {
+                return nullptr;
             }
             views.push_back({ w, vw, rs });
         }
         if (views.empty()) {
-            return false;
+            return nullptr;
+        }
+        if (inplace) {
+            ggml_backend_sched_set_tensor_backend(g.sched, map_wait, backend);
+            ggml_backend_sched_set_tensor_backend(g.sched, slots, backend);
+            g.cb(map_wait, "ffn_moe_stream_map", il);
+            g.cb(slots, "ffn_moe_stream_slots", il);
+            ggml_build_forward_expand(g.gf, mm_ids);
         }
         for (const auto & sv : views) {
-            ggml_backend_sched_set_tensor_backend(g.sched, sv.vw, backend);
-            g.cb(sv.vw, "ffn_moe_stream_wait", il);
-            ggml_build_forward_expand(g.gf, sv.vw);
+            if (!inplace) {
+                ggml_backend_sched_set_tensor_backend(g.sched, sv.vw, backend);
+                g.cb(sv.vw, "ffn_moe_stream_wait", il);
+                ggml_build_forward_expand(g.gf, sv.vw);
+            }
             stream_views[sv.w]  = sv.vw;
             stream_scales[sv.w] = sv.scales;
         }
-        return true;
+        return mm_ids;
     }
 
     // before a graph: lend the rings and queue the copies of the streamed layers of gf, in order; a graph without
@@ -3014,6 +3101,18 @@ struct llama_moe_cache::impl {
                 const int32_t s = slots[e];
                 return s < g.n_slots && (!admit || g.slot_batch[s] <= done) ? s : -1;
             };
+            // in place: the cached experts stay in their slots, the others go to their ring slots; the map goes up
+            // with the entry's copies, ahead of the wait the matmuls' slot lookup is behind
+            const bool inplace = stream_inplace && g.stream_map != nullptr;
+            if (inplace) {
+                j.map.resize(ne);
+                for (int32_t e = 0; e < ne; ++e) {
+                    const int32_t s = cached(e);
+                    j.map[e] = s >= 0 ? s : rb + e;
+                }
+                const size_t size = (size_t) ne*sizeof(int32_t);
+                j.uploads.push_back({ g.stream_map, (size_t) buf*size, j.map.data(), size, 1, size });
+            }
             if (g.blob.on) {
                 // blobs: runs of host experts into the ring's blobs (one 2D copy per piece), runs of cached experts
                 // moved as whole blobs
@@ -3044,7 +3143,9 @@ struct llama_moe_cache::impl {
                         while (e + n < ne && cached(e + n) == s + n) {
                             n++;
                         }
-                        j.moves.push_back({ g.blob_bank, s, rb + e, n });
+                        if (!inplace) {
+                            j.moves.push_back({ g.blob_bank, s, rb + e, n });
+                        }
                     }
                     e += n;
                 }
@@ -3065,7 +3166,9 @@ struct llama_moe_cache::impl {
                         while (e + n < ne && cached(e + n) == s + n) {
                             n++;
                         }
-                        j.moves.push_back({ bank, s, rb + e, n });
+                        if (!inplace) {
+                            j.moves.push_back({ bank, s, rb + e, n });
+                        }
                     }
                     e += n;
                 }
@@ -3282,11 +3385,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
         // prefill streaming: the matmuls read the layer's experts from a ring of cache slots, in expert order, filled
-        // on a second stream; otherwise the scheduler copies the host experts for the matmuls
-        if (pimpl->build_stream(g, layer, selected_experts)) {
+        // on a second stream (in place: the cached ones from their own slots); otherwise the scheduler copies the
+        // host experts for the matmuls
+        if (ggml_tensor * ids = pimpl->build_stream(g, layer, selected_experts)) {
             llama_moe_cache_lookup res;
             res.il     = il;
-            res.slots  = selected_experts;
+            res.slots  = ids;
             res.stream = true;
             return res;
         }

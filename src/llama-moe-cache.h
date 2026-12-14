@@ -27,7 +27,7 @@ struct llama_moe_cache_lookup {
     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
     ggml_tensor * pub     = nullptr; // hosted MoE: the publish of the layer (ggml_moe_host_publish), its misses computed by the host thread
-    bool          stream  = false;   // prefill streaming: slots are the selected experts, the matmuls read the ring (get_stream_weight)
+    bool          stream  = false;   // prefill streaming: slots are the selected experts, the matmuls read the ring (get_stream_weight); in place, their slots in the whole banks
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]

@@ -1134,6 +1134,44 @@ the calls), then attention (125 ms, P5), the hyper-connection prompt kernels (10
 quantize passes (161 ms together: the epilogue fusions), the expert combine (65 ms), the PLE conv (55 ms), QSA
 selection (23 ms) and GDN (15 ms). Four rows are larger than attention.
 
+### Round K3, prefill row 4a: the streamed experts read in place
+
+The ledger's D2D row: with `--moe-stream`, every 4,096-token piece copied each layer's cached experts from their cache
+slots into the ring entry (27.6 GB of device copies, 93.7 ms with no kernel running, a 16k prompt). Basalt computes
+from the cache slots in place. Now each ring entry carries a slot map on the cache device (an I32 per expert: its
+cache slot, or the ring slot its upload went to), uploaded by the streamer with the entry's weights, and the layer's
+products read the whole banks with `get_rows(slot map, selected)` as their ids. The Basalt glue takes that pattern for
+the two-term FP4 product and runs it on Basalt's per-expert pointer table (`Product::blobs`), with 256 experts in the
+plan; ggml-cuda's own path (GGUF models) takes the slots as ids over the bank. `LLAMA_MOE_STREAM_INPLACE=0` keeps the
+copies.
+
+KLD, in place against the ring copies (2 x 4,096 tokens, ub 4096, `--moe-stream`, one build):
+
+| Model | Mean KLD | 99.9 % | Same top |
+|---|---:|---:|---:|
+| Swift-Qwen4-35B-A3B NVFP4 (pack, Basalt glue) | -0.000000 | 0.000050 | 100 % |
+| Qwen3.6-35B-A3B Q8_0 (GGUF, ggml-cuda) | -0.000000 | 0.000048 | 100 % |
+
+Speed, prefill tok/s, the best prefill row with the trunk-only `-ot` (ub 4096, `--moe-stream`, `--moe-host-op`, cache
+8,000 MiB), one job a model, each variant's server reading 16k, 16k again, then 64k as its first requests, in the
+order copies, in place, copies, in place (both runs given):
+
+| Row | Ring copies | In place | Change |
+|---|---:|---:|---|
+| Pack, 16k first request | 5,326 / 5,317 | 5,488 / 5,465 | +2.9 % |
+| Pack, 16k warm | 7,329 / 7,255 (2,239 / 2,262 ms) | 7,659 / 7,578 (2,143 / 2,166 ms) | +4.5 %, -96 ms a prompt |
+| Pack, 64k | 5,635 / 5,670 | 5,746 / 5,737 | +1.6 % |
+| Pack, card peak | 14,300 / 14,324 MiB | 14,295 / 14,305 MiB | unchanged |
+| GGUF, 16k first request | 2,261 / 2,272 | 2,268 / 2,264 | none |
+| GGUF, 16k warm | 2,548 / 2,556 | 2,539 / 2,564 | none |
+| GGUF, 64k | 2,678 / 2,679 | 2,721 / 2,715 | +1.5 % |
+| GGUF, card peak | 13,425 / 13,424 MiB | 13,436 / 13,425 MiB | unchanged |
+
+The warm 16k prompt's 96 ms matches the trace's 93.7 ms of copies. The GGUF row (Q8_0 experts, old `-ot`) is bound by
+its uploads, which the change does not touch. Decision: in place by default for every model; the copies stay behind
+`LLAMA_MOE_STREAM_INPLACE=0`. What is left of the expert movement is the uploads (307 ms): every piece uploads its
+layers' uncached experts again; row 4b is the layer-major order with one upload an expert a prompt.
+
 ### Round K: the avenues ledger
 
 Targets (owner): prefill at 85 % of Basalt, decode at 90 %, and as close to Basalt as the avenues allow, with every
@@ -1155,7 +1193,7 @@ trace at the start of K2 unless the row says otherwise:
 | P5 | Attention (QSA) | ~340 ms | ~190 ms | **assessed, more than two hours, deferred behind P1 and decode** (2026-12-13). Basalt's prompt path for 16 query heads is `qsa_prompt_attn_union` (NInfer's block union, 1,002 lines): eight queries share a CTA that walks the union of their selected 4-cell blocks, reading per-query selected cell ids and the pools as INT8 codes with FP16 scales per 64 in separate arrays, or as FP16; it refuses Q8_0, Q4_0 and K8V5 pools. The best row's cache is q8_0 and the fork's selection is a mask (`top_k_mask`), so the shortest path is the kernel ported, a Q8_0 staging variant of its loads (fork-written: one F16 scale per 32 inside each 34-byte block, and `page_size` 1 maps the fork's `[cell][kv_head][256]` rows), the ids from `indexer_top_k` and the tail passed beside the mask, and a FlashAttention dispatch hook for the QSA node; design b's KV table after the first row runs |
 | P6 | Dense BF16 and its input converts | ~130 ms | ~8 ms | **not tried yet** (Qwen4 chain step: the converts, 74 ms) |
 | P7 | Hyper-connections and norms | ~410 ms | ~165 ms | **not tried yet** (Qwen4 chain step) |
-| P8 | Expert copies per 16k prompt (after step 4): 44.8 GB against 10.5 GB. Bus time at the fork's measured rate of 34.7 GB/s (44.8 GB in 1,292 ms of copies, of which 1,069 ms run under kernels and 223 ms do not; this row gave only the 223 ms before) | 1,292 ms | ~300 ms at the fork's rate (Basalt's own trace: 9.1 GiB in 413 ms, 23.7 GB/s) | **critical path** (design d): the copies alone are above the ~990 ms target, so once the kernels fall below ~1.3 s they bound the prompt. Cache side coded (the loan rules, opt-in `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the ring's lend, not measured); the chunk's buffers in lent slots (design d steps 2 and 3) not tried yet |
+| P8 | Expert copies per 16k prompt (after step 4): 44.8 GB against 10.5 GB. Bus time at the fork's measured rate of 34.7 GB/s (44.8 GB in 1,292 ms of copies, of which 1,069 ms run under kernels and 223 ms do not; this row gave only the 223 ms before) | 1,292 ms | ~300 ms at the fork's rate (Basalt's own trace: 9.1 GiB in 413 ms, 23.7 GB/s) | **critical path** (design d): the copies alone are above the ~990 ms target, so once the kernels fall below ~1.3 s they bound the prompt. Cache side coded (the loan rules, opt-in `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the ring's lend, not measured); the chunk's buffers in lent slots (design d steps 2 and 3) not tried yet. **Row 4a done, default** (2026-12-14): the cached experts read in place, no D2D gather (-96 ms a warm 16k prompt, +4.5 %); the layer-major order (one upload an expert a prompt) is row 4b |
 | P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step; design a: step 2 is P14 and the 53 ms of synchronizations). The 113 ms are split by phase with `LLAMA_HOST_TIMING=1` (coded, opt-in, not measured: batch preparation, graph build, the scheduler's reset and allocation, inputs, compute call, outputs; "P9's host work, split by phase" in design a); the change goes to the largest part once measured |
 | P10 | Launches (after step 4) | 19,850 | 6,643 | tracked per step (fused chains remove launches) |
 | P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |

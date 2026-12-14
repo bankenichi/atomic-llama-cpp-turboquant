@@ -2267,7 +2267,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots; streamed experts are in expert order in the cache's
-    // ring, selected by their ids, their scales on the cache's device in expert order too
+    // ring, selected by their ids, their scales on the cache's device in expert order too (streamed in place: the
+    // whole banks, selected by the slots the ring entry's map gives)
     ggml_tensor * streamed = slots != nullptr && cached ? moe_cache->get_stream_weight(w) : nullptr;
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :

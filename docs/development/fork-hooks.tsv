@@ -564,6 +564,10 @@ moe-stream	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_LOAN_REFILL	1	required
 moe-stream	src/llama-moe-cache.cpp	(file)	\btrade_loan\(g, stream_ring0\(g\)\)	1	required	stream_begin trades the lent slots' residents before the lend (review of round K, M4: the switch alone passed the row)
 moe-stream	src/llama-moe-cache.cpp	(file)	\brefill_loan\(g\);	1	required	the refill of the lent slots after the prompt (review of round K, M4)
 moe-stream	src/basalt/CMakeLists.txt	(file)	serve/loan_moves\.cpp	1	required	Basalt's loan rules compiled into llama-basalt-port
+moe-stream	src/llama-moe-cache.cpp	(file)	\bLLAMA_MOE_STREAM_INPLACE\b	1	required	prefill row 4a: the ring reads the cached experts in place (on by default; =0 copies them into the ring)
+moe-stream	src/llama-moe-cache.cpp	(file)	\binit_stream_inplace\b	2	required	the ring entries' slot maps on the cache device, allocated at init_stream
+moe-stream	ggml/src/ggml-cuda/basalt-experts.cu	(file)	\bbasalt_slot_map_of\b	2	required	the Basalt glue recognizes the streamed ids (get_rows of a ring entry's slot map) and runs on the whole bank
+moe-stream	ggml/src/ggml-cuda/basalt-experts.cu	(file)	gu\.blobs	1	required	the two-term product reads each expert through Basalt's per-expert pointer table built from the slot map
 basalt-build	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml-basalt-prompt-attn	1	required	design b: Basalt's QSA prompt attention compiled, not linked (the link check takes it)
 host-timing	src/llama-context.cpp	(file)	LLAMA_HOST_TIMING	1	required	the switch of P9's host-time split (Basalt port design a, 2026-12-13)
 host-timing	src/llama-context.cpp	llama_context::process_ubatch	host_t\.	1	required	the phases of a ubatch of more than one token
