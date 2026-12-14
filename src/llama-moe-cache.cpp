@@ -3924,7 +3924,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (!seen) {
             ggml_tensor * res = host->res();
             ggml_tensor * row = ggml_view_1d(ctx0, res, res->ne[0], il*res->nb[1]);
-            ggml_tensor * pub = ggml_moe_host_publish(ctx0, layer.cur, selected_experts, row, host->desc(), il);
+            // a miss reads the group's last slot, whose result the gather replaces: with the elastic KV (round B) the
+            // first slots may have no memory, the last always has (every shrink keeps the floor, a suffix of the slots)
+            const int32_t miss_slot = pimpl->groups[pimpl->layers[il].ig].n_slots - 1;
+            ggml_tensor * pub = ggml_moe_host_publish(ctx0, layer.cur, selected_experts, row, host->desc(), il, miss_slot);
             if (ggml_backend_supports_op(pimpl->backend(il), pub)) {
                 ggml_backend_sched_set_tensor_backend(g.sched, pub, pimpl->backend(il));
                 g.cb(pub, "ffn_moe_publish", il);

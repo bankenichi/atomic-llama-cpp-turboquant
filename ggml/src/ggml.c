@@ -6900,8 +6900,9 @@ struct ggml_tensor * ggml_moe_host_publish(
         struct ggml_tensor         * ids,
         struct ggml_tensor         * res,
         const struct ggml_moe_host * mh,
-        int                          il) {
-    GGML_ASSERT(mh != NULL && il >= 0);
+        int                          il,
+        int                          miss_slot) {
+    GGML_ASSERT(mh != NULL && il >= 0 && miss_slot >= 0);
     GGML_ASSERT(x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && res->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous_rows(x) && x->ne[0] == mh->n_embd && x->ne[2] == 1 && x->ne[3] == 1);
     GGML_ASSERT(ids->ne[1] == x->ne[1] && ids->ne[2] == 1 && ids->ne[3] == 1 && ids->nb[0] == sizeof(int32_t));
@@ -6910,7 +6911,7 @@ struct ggml_tensor * ggml_moe_host_publish(
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 2);
 
-    const struct ggml_moe_host_params p = { GGML_MOE_HOST_PUBLISH, il, 0, 0, mh };
+    const struct ggml_moe_host_params p = { GGML_MOE_HOST_PUBLISH, il, miss_slot, 0, mh }; // aux: the miss slot
     ggml_set_op_params(result, &p, sizeof(p));
 
     result->op     = GGML_OP_MOE_HOST;

@@ -2204,8 +2204,8 @@ Next: the runs still waiting above; the Qwen4 chains (P7, P3, P6), design b's gl
 
 Basalt's virtual memory layer (`core/vmm.cpp`, unchanged) under two arenas and a manager, rewritten as glue
 (`src/basalt/PORTED.md`, round B; inventory entry `elastic-kv`). Opt-in: `--kv-elastic`, with `--vram-reserve-mib N`
-(default 1,024) for the VRAM left to other programs. Code in 2dfc62575 (port) and 961ab8298 (glue); not yet run on the
-card.
+(default 1,024) for the VRAM left to other programs. Code in 2dfc62575 (port) and 961ab8298 (glue); first run on the
+card 2026-12-14 (below).
 
 Decisions, one line each:
 
@@ -2246,14 +2246,19 @@ The glue the fork needs that Basalt lacks (Basalt serves one session per card wi
   settles around them.
 - **A draft context with its own KV.** The MTP head's KV and indexer move with the target's cells in one manager.
 
-Rows owed (jobs ready: `rb_kld`, then `rb_rows`):
+First run on the card (2026-12-14, build b1775399a): the KLD gate passed, and every elastic server arm stopped in the
+load's warm-up with an illegal memory access in Basalt's grouped expert kernel. The hosted op published a miss as
+slot 0 and computed it before the gather replaced its rows; with the elastic KV, slot 0 is among the first slots the KV
+takes, so it had no memory. Bisected on the card: with the hosted op off the server loads; the profile, the adaptive
+tier, the MTP head and `-bs` make no difference. Fix: a miss reads the group's last slot, which every shrink keeps
+backed (the floor is a suffix of the slots); its rows are replaced as before, so the output does not change.
 
 | Row | Fixed cache | Elastic KV | Basalt |
 |---|---|---|---|
-| KLD against the whole KV, 8,192 tokens, the KV growing three times (test floor and step) and at Basalt's floor | (base) | run owed | |
-| conv fixture at 512k, daily configuration: first, warm, card peak, desktop share | run owed | run owed | run owed |
-| conv fixture at 64k | run owed | run owed | |
-| 64k document, then conv decode | run owed | run owed | run owed |
+| KLD against the whole KV, 8,192 tokens, the KV growing three times (test floor and step) and at Basalt's floor | (base) | 0 (both; PPL equal) | |
+| conv fixture at 512k, daily configuration: first, warm, card peak, desktop share | 98.8 / 103.3 tok/s (the morning's run, reused) | stopped at load (fixed above); rerun owed | 297.8 / 327.7 tok/s (temperature 0) |
+| conv fixture at 64k | 231.6 / 245.6 tok/s, 2.65 tokens a step, peak 15,498 MiB with 1,021 MiB desktop | stopped at load; rerun owed | |
+| 64k document, then conv decode | run owed | stopped at load; rerun owed | 275.3 / 296.6 tok/s |
 | a conversation growing past the floor to 160k: step time and hit rate by window | run owed | run owed | |
 | the same conversation after compression: steps until the hit rate recovers | run owed | run owed | |
 
@@ -2282,15 +2287,15 @@ Rules for the agent's runs, recorded as they were set (2026-12-14):
   their exes. Without a mode flag it also refuses anything that links the CUDA backend (an exe beside `ggml-cuda.dll`,
   a path into a CUDA build tree).
 - A process the agent started that is left behind a dialog is ended; processes it did not start are not touched.
+- A job holds an arm only if its result can change a decision; a baseline measured today on an earlier build is reused
+  when the expected difference is far above the build-to-build spread, and ABAB runs only for gains within a few %.
+- One job serves several rows: one baseline arm, then one arm per change (a second pass only for arms within 5 % of
+  it), KLD bases kept on disk under a name of their settings and build, and the free figures recorded in every run.
 
 Slips, with their count:
 
 - Missing CUDA runtime DLLs: 3. Twice queued runs failed at their start because a frozen copy of the build lacked
   cudart and cuBLAS (four runs the first time, one the second); on 2026-12-14 a CUDA-linked test was started twice
-- A job holds an arm only if its result can change a decision; a baseline measured today on an earlier build is reused
-  when the expected difference is far above the build-to-build spread, and ABAB runs only for gains within a few %.
-- One job serves several rows: one baseline arm, then one arm per change (a second pass only for arms within 5 % of
-  it), KLD bases kept on disk under a name of their settings and build, and the free figures recorded in every run.
   under ctest without the toolkit's bin folder on PATH, and four "System Error ... was not found" dialogs reached the
   desktop. Fixed by the launcher above.
 - Python read from standard input against the rule (`python -`): 3, none ran anything (the third had an empty

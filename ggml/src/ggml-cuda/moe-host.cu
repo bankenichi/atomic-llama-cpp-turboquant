@@ -25,8 +25,8 @@
 static __global__ void moe_host_publish_kernel(
         const char * __restrict__ x, const int64_t x_nb1, const char * __restrict__ ids, const int64_t ids_nb1,
         const int32_t * __restrict__ res, const int n_expert, const int n_embd, const int n_used, const int n_tokens,
-        int32_t * __restrict__ pub, float * x_out, int32_t * ids_out, int32_t * info, uint32_t * seq,
-        uint32_t * count, uint32_t * miss) {
+        const int miss_slot, int32_t * __restrict__ pub, float * x_out, int32_t * ids_out, int32_t * info,
+        uint32_t * seq, uint32_t * count, uint32_t * miss) {
     __shared__ int s_miss;
     if (threadIdx.x == 0) {
         s_miss = 0;
@@ -40,7 +40,7 @@ static __global__ void moe_host_publish_kernel(
         const int j = i % n_used;
         const int32_t e = *(const int32_t *) (ids + t*ids_nb1 + j*sizeof(int32_t));
         const int32_t s = e >= 0 && e < n_expert ? res[e] : -1;
-        pub[i]     = s >= 0 ? s : 0;
+        pub[i]     = s >= 0 ? s : miss_slot; // a slot with memory (the elastic KV takes the first ones), rows replaced
         pub[n + i] = s >= 0 ? 0 : 1;
         ids_out[i] = e;
         my_miss += s < 0;
@@ -231,7 +231,7 @@ void ggml_cuda_op_moe_host(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const int n_tokens = (int) ids->ne[1];
         moe_host_publish_kernel<<<1, 1024, 0, stream>>>(
             (const char *) x->data, x->nb[1], (const char *) ids->data, ids->nb[1], (const int32_t *) res->data,
-            (int) ggml_nelements(res), (int) x->ne[0], n_used, n_tokens, (int32_t *) dst->data,
+            (int) ggml_nelements(res), (int) x->ne[0], n_used, n_tokens, p.aux, (int32_t *) dst->data,
             mh->x + (size_t) il*mh->n_tokens*mh->n_embd, mh->ids + (size_t) il*mh->n_tokens*mh->n_used,
             mh->info + 4*(size_t) il, mh->seq + il, mh->count + il, mh->miss + il);
         CUDA_CHECK(cudaGetLastError());

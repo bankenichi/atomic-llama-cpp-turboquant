@@ -50,8 +50,9 @@ void store_word(uint32_t * w, uint32_t v) {
 float host_value(int e, int t, int c) { return 0.5f*(t*n_embd + c) + 100.0f*e; }
 float hit_value(int i, int c)         { return 10000.0f + 10.0f*i + 0.001f*c; }
 
-// even experts are in the cache, at slot e/2
+// even experts are in the cache, at slot e/2; a miss reads k_miss_slot (not 0: the elastic KV may own slot 0)
 int32_t slot_of(int e) { return e % 2 == 0 ? e/2 : -1; }
+constexpr int32_t k_miss_slot = 7;
 
 struct fixture {
     ggml_backend_t backend = nullptr;
@@ -110,7 +111,7 @@ bool setup(fixture & f, ggml_backend_dev_t dev) {
     f.hits    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, n_tokens);
     f.count   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_layer, 2);
     ggml_tensor * ids = ggml_view_2d(ctx, f.ids_all, n_used, n_tokens, f.ids_all->nb[1], 0);
-    f.pub = ggml_moe_host_publish(ctx, f.x, ids, f.res, &f.mh, il);
+    f.pub = ggml_moe_host_publish(ctx, f.x, ids, f.res, &f.mh, il, k_miss_slot);
     f.out = ggml_moe_host_gather(ctx, f.pub, f.hits, &f.mh, il);
     if (!ggml_backend_supports_op(f.backend, f.pub) || !ggml_backend_supports_op(f.backend, f.out)) {
         return false;
@@ -218,7 +219,7 @@ void verify(fixture & f, const std::vector<int32_t> & sel) {
     int bad = 0;
     for (int i = 0; i < n; ++i) {
         const int32_t s = slot_of(sel[i]);
-        bad += pub[i] != (s >= 0 ? s : 0);
+        bad += pub[i] != (s >= 0 ? s : k_miss_slot);
         bad += pub[n + i] != (s >= 0 ? 0 : 1);
         for (int c = 0; c < n_embd; ++c) {
             const float want = s >= 0 ? hit_value(i, c) : host_value(sel[i], i / n_used, c);
@@ -354,7 +355,7 @@ int main() {
         ggml_tensor * res  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert);
         ggml_tensor * hits = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_embd, n_used, n_tokens);
         ggml_tensor * w    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_embd, n_embd, n_expert);
-        ggml_tensor * pub  = ggml_moe_host_publish(ctx.get(), x, ids, res, &mh, il);
+        ggml_tensor * pub  = ggml_moe_host_publish(ctx.get(), x, ids, res, &mh, il, k_miss_slot);
         ggml_tensor * out  = ggml_moe_host_gather(ctx.get(), pub, hits, &mh, il);
         ggml_tensor * wait = ggml_moe_host_stream_wait(ctx.get(), w, &mh, il, 0);
         ggml_tensor * done = ggml_moe_host_stream_done(ctx.get(), out, &mh, il);

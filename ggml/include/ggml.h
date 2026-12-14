@@ -2659,7 +2659,8 @@ extern "C" {
 
     // x: F32 [n_embd, n_tokens], ids: I32 [n_used, n_tokens], res: I32 [n_expert], the slot of each expert of the
     // layer in the device cache or -1
-    // result: I32 [n_used, n_tokens, 2], plane 0 the slots for ggml_mul_mat_id (0 for a miss), plane 1 1 for a miss
+    // result: I32 [n_used, n_tokens, 2], plane 0 the slots for ggml_mul_mat_id (miss_slot for a miss: a slot whose
+    // memory stays, its rows are replaced by the gather), plane 1 1 for a miss
     // mh must outlive the graph
     GGML_API struct ggml_tensor * ggml_moe_host_publish(
             struct ggml_context        * ctx,
@@ -2667,7 +2668,8 @@ extern "C" {
             struct ggml_tensor         * ids,
             struct ggml_tensor         * res,
             const struct ggml_moe_host * mh,
-            int                          il);
+            int                          il,
+            int                          miss_slot);
 
     // pub: the result of ggml_moe_host_publish, hits: F32 [n_embd, n_used, n_tokens] the expert outputs computed with
     // its slots; result: hits with the rows of the misses replaced by the host's outputs
