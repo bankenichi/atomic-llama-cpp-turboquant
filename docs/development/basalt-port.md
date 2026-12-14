@@ -1219,9 +1219,31 @@ the piece order. Models: the toy qwen4exp with its PLE block on layer 0 (the fir
 group), and the toy qwen35moe; g = 1, 2, 3. Prompts of 128 and 96 tokens in pieces of 32, then one token. Every logit
 is equal (max |diff| 0) and both prompt batches count as layer-major: 9 of 9, on seeds 42 and 7.
 
-Owed on the card (pending list): KLD of g = 2 against the piece order's base with the engagement lines asserted, then
-one server each for the piece order and g = 2 on 16k, 16k and 64k with the card peak and the GiB uploaded per 16k
-prompt (the claim: 44.8 GB down to about 11 GB); g = 4 only if g = 2 gains.
+Measured (2026-12-14, build f76f0f07b, the prefill row's flags, two passes A / B a server each, tok/s):
+
+| Arm | 16k first | 16k warm | 64k | GiB uploaded, 16k warm / 64k | Card peak |
+|---|---:|---:|---:|---:|---:|
+| piece order (`pp`) | 5,462 / 5,531 | 7,514 / 7,759 | 5,682 / 5,864 | 49.4 / 185.3 | 14,964 MiB |
+| layer-major, g = 2 (`lm2`) | 5,476 / 5,608 | 7,753 / 7,959 | 5,483 / 5,604 | 22.7 / 55.2 | 14,955 MiB |
+| host upload level 3 (`h3`, P14) | 5,374 / 5,532 | 7,791 / 7,826 | 5,814 / 5,874 | | 15,617 / 14,933 MiB |
+
+- **Engaged:** `layer-major prompt order ON` at load and a `layer-major batch` line for every prompt batch (6).
+- **Uploads:** cut to 46 % at 16k and 30 % at 64k.
+- **Wall time:** did not move. 16k warm is within 3 %; 64k is 3.5 % and 4.4 % slower.
+- **Host timing (`LLAMA_HOST_TIMING=1`):**
+  - The order runs 80 graphs a 16k batch where the piece order runs 4.
+  - Every graph is allocated again ("graph reallocs 40/0", not reused, because the parameters differ): 10 to 15 ms of
+    allocation a graph.
+  - Inputs take 3 to 5 ms and the compute call 13 to 24 ms.
+  - The groups before the last took 1.4 to 3.0 s to queue.
+  - The piece order: 2 ms of allocation, 27 to 48 ms of inputs (the PLE input 26 to 47 ms of it), 375 to 421 ms of compute
+    call a graph.
+- **KLD against the piece order's base:** 0.0145 (mean; median per token 0.0056, 99 % 0.150). The card's default against
+  its own base is exactly 0.000000, so the card is deterministic for one piece arrangement. The cause of the difference
+  between arrangements is open (round L, below).
+- **Status: open, not default.** The uploads fell to about a third and the time did not. Either the uploads were not on
+  the prompt's critical path, or the 80 graphs' host cost takes what the uploads saved. The trace of one warm 16k prompt
+  in each order decides it (round L, below).
 
 ### Round K3, prefill row 5: the prompt path warmed at load
 
@@ -1255,6 +1277,47 @@ Decision (2026-12-14): the warm-up's sizes follow the server's `n_batch` (Basalt
 8,705 tokens, so the second prompt exercises a partial batch on any configuration.
 Decision (2026-12-14): unlike Basalt (which warms only with its elastic KV), `--prompt-warmup` also runs without
 `--kv-elastic`: the KV is then backed whole and no pass can take the cache's VRAM.
+
+### Round L: the prefill ledger's rows on the card (2026-12-14)
+
+Each row is an opt-in switch (`GGML_CUDA_BASALT_ON=NAME`) with an ON line at load and a use counter; one arm against the
+piece order on the prefill row's flags (16k, 16k again, 64k), build f76f0f07b. Two passes A / B, tok/s:
+
+| Arm | 16k first | 16k warm | 64k | Card peak | Uses |
+|---|---:|---:|---:|---:|---:|
+| piece order (`pp`) | 5,554 / 5,229 | 7,757 / 7,158 | 5,856 / 5,710 | 14,608 / 15,421 MiB | |
+| row 1, `q8prompt` | 5,584 / 5,468 | 8,019 / 7,309 | 6,059 / 5,427 | 14,631 / 15,533 MiB | 838 |
+| row 2, `qsaunion` | 5,534 / 5,438 | 8,008 / 6,369 | 7,944 / 7,284 | 15,122 / 15,320 MiB | 256 |
+
+- **Pass B was disturbed.** Desktop memory went from 1.2 to 1.9 GB during it, and every B arm is slower, the piece order
+  included.
+- **`qsaunion`'s 64k gain holds in both passes:** +36 % and +28 %. Its 16k is undecided (+3 % and -11 %). The card peak
+  is about 500 MiB higher: the glue converts the whole cache to F16. Converting only the selected blocks is the
+  follow-up.
+- **`q8prompt` is undecided:** +3 % in pass A, -5 % in pass B at 64k.
+- **Rerun owed:** once on a quiet card, one baseline: `pp`, `q8p`, `qsa`, `qsa` + `q8p`, and `qsa` + `q8p` + layer-major
+  at the g the trace picks. Each switch gets its own column and the stacked arms are named.
+
+KLD on one 8,192-token chunk (2,048-token ubatches, q8_0 KV), against the piece order's base:
+
+| Arm | Mean KLD | Median per token | 99 % | Max | Same top |
+|---|---:|---:|---:|---:|---:|
+| default, its own base | 0.000000 | | | | |
+| layer-major, g = 2 | 0.014503 | 0.0056 | 0.150 | 0.86 | |
+| ubatch fit (1,024-token ubatches) | 0.015653 | 0.0062 | 0.145 | 1.27 | |
+| `q8prompt` | 0.015963 ± 0.000689 | 0.0061 | 0.168 | 1.42 | |
+| `qsaunion` | 0.014612 ± 0.000591 | 0.0054 | 0.163 | 1.00 | |
+
+- **Determinism:** the default against its own base reads exactly 0. A base written again at f76f0f07b is
+  byte-identical to the one from 313fa906e.
+- **Two arms change no maths:** layer-major (the CPU check gives max |diff| 0) and the fit (only the ubatch size
+  changes). Both still read 0.0145 and 0.0157, the same as the rows that do change the maths. So some op on the card
+  gives a result that depends on the piece boundaries or the run order.
+- **The gates:** they first required exactly 0 and were moved to "below the pack's floor 0.019" (the ggml-cuda path
+  alone at another ubatch) after these arms failed. That move needs the cause first. Finding the op is owed before any
+  of these rows becomes default.
+- **Distance to Basalt:** each row is also to be measured against the reference the 0.019 floor is defined on, not only
+  against the piece order. A row becomes default on that number.
 
 ### Round K: the avenues ledger
 
@@ -2417,7 +2480,31 @@ Done without the card (2026-12-14, the card in the owner's use):
    If they hold, blocker 3 goes away. The single configuration's buffers are 178 MiB below the daily configuration's,
    so its cache should hold about the daily configuration's 5,031 slots, far above the 896-slot stream floor.
 
-The card job is pending, in one batch with the layer-major rows:
+Measured (2026-12-14, build f76f0f07b; the single configuration's job, one server an arm, tok/s):
+
+| Arm | 16k first / warm | 64k | 96k | conv first / warm | conv after the prompts | Card peak | Cache slots |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `S` | 4,374 / 5,105 | 4,060 | 3,489 | 194.3 / 205.2 | 196.2 | 15,744 MiB | 5,215 |
+| `S` + `--prompt-warmup` (7.0 s at load) | 4,747 / 5,232 | 4,085 | | 175.3 / 174.9 | 197.3 | 15,767 MiB | |
+| daily configuration (`D`) | 778 / 793 | 763 | | 188.8 / 198.6 | 182.4 | 15,733 MiB | 5,031 |
+| `D` + fit 65536 (`Dfit`) | | | | 154.4 / 221.9 | | 15,800 MiB | 5,843 |
+| Basalt v0.7.2 | | TTFT 3.77 s | | 297.8 / 327.7 | | 14,844 MiB | |
+
+- **The single configuration works.** One command line serves 64k and 96k prompts. Its decode is the daily
+  configuration's (194.3 / 205.2 against 188.8 / 198.6 on the same build). Its cache holds 5,215 slots against the
+  daily configuration's 5,031.
+- **Its prompts are slow.** They run at 66 to 70 % of the prefill row on the same build (16k 4,374 / 5,105 against
+  5,462 / 7,514 to 7,759; 64k 4,060 against 5,682 to 5,864). S's prompt speed is the prefill headline from now on; what
+  takes the difference is open.
+- **`--prompt-warmup` lowers the first decode.** The first conversation decode falls to 175.3 / 174.9 and comes back
+  to 197.3 after the prompts. The warm-up leaves the cache or its usage counts worse than a cold start. It stays opt-in
+  until that is found.
+- **Dfit:** one sample each (conv first 154.4 against 188.8, warm 221.9 against 198.6). A repeat decides whether
+  lending the prompt buffers from the cache only while a prompt runs is worth building.
+- **The fit's KLD:** 0.0157 against the piece order's base (its batch ran in 1,024-token ubatches against 2,048; median
+  per token 0.0062). It shares the open question of round L below.
+
+The card job as it was planned:
 
 | Arm | Flags | Requests | What it answers |
 |---|---|---|---|
