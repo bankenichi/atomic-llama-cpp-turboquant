@@ -2376,6 +2376,16 @@ void llama_sampler_chain_set_token_only(struct llama_sampler * chain, bool token
     }
 }
 
+// fork (round K3, D3): the chain runs on the backend as the lean greedy argmax (llm_graph_context::build_sampling then
+// takes the argmax of all rows at once)
+bool llama_sampler_backend_greedy_lean(const llama_sampler * smpl) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    return chain->is_init && llama_sampler_chain_greedy_lean(chain);
+}
+
 // xtc
 
 struct llama_sampler_xtc {

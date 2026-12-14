@@ -1193,6 +1193,7 @@ public:
     std::vector<ggml_tensor *> t_layer_inp;
 
     std::vector<ggml_tensor *> t_sampled;
+    ggml_tensor *              t_sampled_rows = nullptr; // fork: I32 [n_outputs], the lean greedy tokens of all rows, or null
     std::vector<ggml_tensor *> t_dspark_greedy;
 
     // ARC-LAB: chained MTP draft (cparams.mtp_chain_n): per step, the argmax row of the draft logits (I32 [1]); an

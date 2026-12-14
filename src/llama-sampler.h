@@ -42,6 +42,9 @@ struct llama_sampler_chain {
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
+// fork (round K3, D3): true if the chain's backend form is the lean greedy argmax (it sends back only the token)
+bool llama_sampler_backend_greedy_lean(const llama_sampler * smpl);
+
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,
         float   dry_base,

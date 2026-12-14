@@ -1763,6 +1763,7 @@ void llm_graph_result::reset() {
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
     t_sampled.clear();
+    t_sampled_rows = nullptr;
     t_dspark_greedy.clear();
     t_mtp_chain.clear();
     t_mtp_chain_ids = nullptr;
@@ -5241,6 +5242,39 @@ void llm_graph_context::build_sampling() const {
 
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+
+    // fork (round K3, D3): every output row's chain is the lean greedy one (llama_sampler_backend_greedy_lean): one
+    // argmax over all the rows and one copy of their tokens, as Basalt's verify takes the argmax of each column of its
+    // window in one launch, instead of a padded copy of the logits and a chain, an argmax and a copy a row
+    // (LLAMA_SAMPLER_GREEDY_BATCH=0 builds a chain a row)
+    {
+        static const bool batch_on = [] {
+            const char * e = getenv("LLAMA_SAMPLER_GREEDY_BATCH");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        bool all_lean = batch_on && n_rows > 0 && res->t_dspark_greedy.empty() && ggml_is_contiguous(res->t_logits) &&
+                        res->t_logits->ne[1] == (int64_t) n_rows;
+        for (auto it = sampling_rows.begin(); all_lean && it != sampling_rows.end(); ++it) {
+            const auto s = samplers.find(it->first);
+            all_lean = s != samplers.end() && llama_sampler_backend_greedy_lean(s->second);
+        }
+        if (all_lean) {
+            for (const auto & entry : samplers) {
+                if (entry.second->iface->backend_reset) {
+                    entry.second->iface->backend_reset(entry.second);
+                }
+            }
+            ggml_tensor * ids = ggml_argmax(ctx0, res->t_logits); // I32 [n_rows]
+            ggml_set_name(ids, "sampled_greedy_rows");
+            ggml_build_forward_expand(gf, ids);
+            res->t_sampled_rows = ids;
+            res->t_sampling_all.push_back(ids);
+            for (uint32_t row = 0; row < n_rows; ++row) {
+                res->t_sampled[row] = ggml_view_1d(ctx0, ids, 1, row * ggml_element_size(ids));
+            }
+            return;
+        }
+    }
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     // DSpark reserve graphs can expose fewer draft rows than the output budget

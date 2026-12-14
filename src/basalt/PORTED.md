@@ -475,6 +475,12 @@ kernel; ledger row D3).
 |---|---|---|
 | `ggml/src/ggml-cuda/argmax.cu` (`argmax_cluster_f32`, `argmax_cluster_launch`) | `src/kernels/cuda/sampler.cu` (`sampler_greedy_cluster_kernel`, `am_take`, `am_merge`, `sample_greedy_cluster`) | renamed; a signed 64-bit row stride; the launch returns false where the kernel cannot run (no clusters, code for an older target, no room for a cluster) instead of exiting on a launch error, and ggml's kernel runs |
 
+Basalt launches that kernel once for its window, with a row a token (`grid (kAmCtas, n_rows)`), and reads the tokens
+back in one copy. The fork's sampling graph built, for every output row, a chain on a padded copy of the logits and
+copied each row's token on its own. When every output row's chain is the lean greedy one (`llama_sampler_backend_greedy_lean`),
+`build_sampling` now takes one argmax over the logits of all the rows and the decode copies the tokens in one copy
+(glue, on with `-bs` and the token-only mark, `LLAMA_SAMPLER_GREEDY_BATCH=0` builds a chain a row; ledger row D3).
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -482,7 +488,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `host-timing`, `step-timing` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `host-timing`, `step-timing` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -533,6 +539,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-sampler.cpp`, `src/llama-ext.h`, `common/sampling.cpp` | `llama_sampler_chain_backend_apply`, `llama_sampler_chain_greedy_lean`, `llama_sampler_chain_set_token_only`; `common_sampler_init`, `common_sampler_sample` | `llama_sampler_chain_greedy_lean`, `LLAMA_SAMPLER_GREEDY_LEAN`, `!chain->token_only`, `llama_sampler_chain_set_token_only`, `bid = llama_get_sampled_token_ith` | with backend sampling (`-bs`), a chain that ends in greedy and whose other samplers keep the largest logit (top-k, top-p, min-p, a temperature) computes only the argmax on the device and sends back only the token, as Basalt's verify reads back its tokens, if its owner reads only the token (`llama_sampler_chain_set_token_only`; the common sampler without `n_probs` says so, other chains keep upstream's filtered logits and candidates); the common sampler returns that token before it sets any logits (glue, on with `-bs` since its run on the card, `LLAMA_SAMPLER_GREEDY_LEAN=0` runs the whole chain; ledger row D3) |
 | `ggml/include/ggml.h`, `ggml/src/ggml-impl.h`, `ggml/src/ggml.c`, `src/llama-graph.h`, `src/llama-context.cpp`, `src/CMakeLists.txt`, `src/models/models.h` | `ggml_host_input_copy`; `llm_graph_input_i::compute_failed`, `llama_context::process_ubatch`; `llama_model_qwen4exp::ple_defer` | `ggml_host_input_copy`, `GGML_MOE_HOST_INPUT`, `compute_failed`, `llama-host-rows.cpp`, `ple_defer` | Basalt's deferred PLE gather: the op that waits for the rows and copies them from mapped memory, the withdrawal after a failed compute, the worker's source file and the model's worker (glue, `LLAMA_PLE_DEFER`; ledger row D3) |
 | `ggml/src/ggml-cuda/argmax.cu`, `tests/test-backend-ops.cpp` | `ggml_cuda_argmax`; `make_test_cases_eval` | `argmax_cluster_launch(src0_d`, `GGML_CUDA_ARGMAX_CLUSTER`; the 248,320 x 4 argmax case | Basalt's cluster argmax on rows of 32,768 values or more, and its test cases (port; ledger row D3) |
+| `src/llama-graph.cpp` / `.h`, `src/llama-context.cpp`, `src/llama-sampler.cpp`, `tests/test-backend-sampler.cpp` | `llm_graph_context::build_sampling`, `llm_graph_result::t_sampled_rows`, `llama_context::decode`, `llama_sampler_backend_greedy_lean`; `test_multi_output_greedy_token_only` | `llama_sampler_backend_greedy_lean(s->second)`, `LLAMA_SAMPLER_GREEDY_BATCH`, `t_sampled_rows`, `test_multi_output_greedy_token_only` | the lean greedy rows in one argmax and one copy, and their CPU test against a context without samplers (glue; ledger row D3) |
 | `src/llama-moe-host.cpp` | the host thread's constructor | `LLAMA_MOE_HOST_FULL_SPEED` | Basalt's `keep_full_speed` (`src/platform/system.cpp`, called by its CLI startup, `program/cli/startup.cpp`): the process opts out of Windows' power throttling when the CPU expert pool starts (glue, opt-in: no gain on the card, and Basalt's serve mode returns before the call; ledger row D3) |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `gguf_layout` | `test_moe_blob` over a GGUF model's three expert tensors |
 | `ggml/src/ggml-cuda/batch-copy.cu` | `ggml_cuda_copy_tensor_n` | `ggml_cuda_staged_copy_n` | batched copies through the page-locked staging buffer (`pinned-staging.cu`, glue, off unless `GGML_CUDA_STAGED_COPY_MIB` is set; ledger row P13) |

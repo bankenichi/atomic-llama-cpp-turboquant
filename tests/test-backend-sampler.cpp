@@ -3,6 +3,7 @@
 #include "llama-cpp.h"
 #include "common.h"
 #include "sampling.h"
+#include "../src/llama-ext.h" // fork: llama_sampler_chain_set_token_only
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -2060,6 +2061,64 @@ static void test_multi_output_cpu_suffix(const test_params & params) {
     printf("backend multi-output CPU suffix test PASSED\n");
 }
 
+// fork (round K3, D3): a greedy chain marked token-only (llama_sampler_chain_set_token_only) sends back only its
+// tokens; with every output row's chain lean, build_sampling takes one argmax over all the rows and the decode copies
+// the tokens at once. 4 output rows in ubatches of 2 (the second ubatch's tokens land after the first's), each token
+// against the argmax of a context without samplers (lowest id on a tie); LLAMA_SAMPLER_GREEDY_BATCH=0 checks the chain
+// a row the same way.
+static void test_multi_output_greedy_token_only(const test_params & params) {
+    const llama_seq_id seq_id = 0;
+    const int32_t n_out = 4;
+    const llama_vocab * vocab = llama_model_get_vocab(params.model.get());
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(8));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(0.0f));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+    llama_sampler_chain_set_token_only(chain.get(), true);
+    std::vector<llama_sampler_seq_config> configs = {{ seq_id, chain.get() }};
+    test_context test_ctx(params, configs, 1, n_out, 2, n_out);
+
+    std::vector<llama_sampler_seq_config> reference_configs;
+    test_context reference_ctx(params, reference_configs, 1, n_out, 2);
+
+    const llama_token toks[n_out] = { llama_vocab_bos(vocab), n_vocab / 7, n_vocab / 3, n_vocab / 2 };
+    auto make_batch = [&](llama_context * ctx, int32_t pos) {
+        common_batch batch(ctx);
+        for (int i = 0; i < n_out; ++i) {
+            batch.add(toks[i], pos + i, seq_id, true);
+        }
+        return batch;
+    };
+
+    for (int32_t pos : { 0, n_out }) {
+        common_batch batch = make_batch(test_ctx.ctx.get(), pos);
+        GGML_ASSERT(llama_process(test_ctx.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        common_batch batch_ref = make_batch(reference_ctx.ctx.get(), pos);
+        GGML_ASSERT(llama_process(reference_ctx.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch_ref.get()) == 0);
+
+        for (int i = 0; i < n_out; ++i) {
+            const float * ref = llama_get_logits_ith(reference_ctx.ctx.get(), i);
+            GGML_ASSERT(ref != nullptr);
+            llama_token expected = 0;
+            for (llama_token t = 1; t < n_vocab; ++t) {
+                if (ref[t] > ref[expected]) {
+                    expected = t;
+                }
+            }
+            const llama_token got = llama_get_sampled_token_ith(test_ctx.ctx.get(), i);
+            GGML_ASSERT(got == expected);
+            GGML_ASSERT(llama_get_sampled_logits_ith(test_ctx.ctx.get(), i) == nullptr);
+            GGML_ASSERT(llama_get_sampled_logits_count_ith(test_ctx.ctx.get(), i) == 0);
+            GGML_ASSERT(llama_get_sampled_candidates_count_ith(test_ctx.ctx.get(), i) == 0);
+            printf("token-only greedy pos %d row %d: token %d\n", pos, i, got);
+        }
+    }
+
+    printf("backend multi-output greedy token-only test PASSED\n");
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2092,6 +2151,8 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_multi_output_dist_transaction",       test_multi_output_dist_transaction,    true },
     { "test_multi_output_sampling_chain",         test_multi_output_sampling_chain,      true },
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },
+    // fork (round K3, D3)
+    { "test_multi_output_greedy_token_only",      test_multi_output_greedy_token_only,   true },
 };
 
 // TODO: add usage, examples

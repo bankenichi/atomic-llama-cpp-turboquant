@@ -3437,7 +3437,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+            // fork (round K3, D3): the lean greedy tokens of all rows in one tensor (llm_graph_context::build_sampling)
+            // come back in one copy
+            if (res->t_sampled_rows != nullptr && sampling.sampled.has_data()) {
+                ggml_tensor * ids = res->t_sampled_rows;
+                GGML_ASSERT(ggml_is_contiguous(ids) && (size_t) n_outputs_prev + ggml_nelements(ids) <= sampling.sampled.size);
+                ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), ids), ids,
+                                              sampling.sampled.data + n_outputs_prev, 0, ggml_nbytes(ids));
+            } else {
+                copy_tensor_async_rows(res->t_sampled,    sampling.sampled,    1,      n_outputs_prev, sched.get());
+            }
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
