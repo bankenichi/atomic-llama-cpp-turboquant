@@ -489,6 +489,9 @@ ple-defer	src/models/models.h	(file)	llama_host_rows \* ple_defer\(	1	required
 ple-defer	src/models/qwen4exp.cpp	llama_model_qwen4exp::graph::build_inp_ple	LLAMA_PLE_DEFER	1	required	the choice to defer
 ple-defer	src/models/qwen4exp.cpp	llm_graph_input_qwen4exp_ple::set_input	defer->submit\(	1	required	the rows go to the worker
 ple-defer	src/models/qwen4exp.cpp	(file)	ple_emb = build_ple_defer\(res_hc\)	1	required	the wait before the PLE layer
+argmax-cluster	ggml/src/ggml-cuda/argmax.cu	ggml_cuda_argmax	argmax_cluster_launch\(src0_d	1	required	rows of 32,768 values or more on Basalt's cluster argmax (Basalt port D3, 2026-12-14)
+argmax-cluster	ggml/src/ggml-cuda/argmax.cu	ggml_cuda_argmax	GGML_CUDA_ARGMAX_CLUSTER	1	required	the switch, on by default
+argmax-cluster	tests/test-backend-ops.cpp	make_test_cases_eval	test_argmax\(GGML_TYPE_F32, \{248320, 4, 1, 1\}\)	1	required	a vocabulary's rows, the cluster kernel against the CPU
 moe-host-op	src/llama-moe-host.cpp	(file)	LLAMA_MOE_HOST_FULL_SPEED	1	required	Basalt's keep_full_speed for the hosted MoE's process, opt-in (no gain on the card; Basalt port D3, 2026-12-14)
 moe-host-op	common/common.h	(file)	\bmoe_host_op\b	1	required	
 host-register	src/llama-model-loader.cpp	llama_model_loader::load_all_data	pinned %\.2f MiB of mapped model memory	1	required	a warning, so that the pinned size shows by default; Task Manager counts it as shared GPU memory
