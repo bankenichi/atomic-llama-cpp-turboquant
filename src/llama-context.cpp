@@ -2003,9 +2003,15 @@ int32_t llama_context::mtp_chain_support() const {
         cparams.nextn_layer_offset != 0 || !cparams.flash_attn || !cparams.embeddings_nextn_masked) {
         return 0;
     }
-    // per-step K/V views and index slices assume one plain KV cache with a non-transposed V
+    // per-step K/V views and index slices assume one plain KV cache with a non-transposed V; the chain's steps read no
+    // exact tail (fork, 2026-12-13)
     const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get());
-    if (kv == nullptr || kv->get_v_trans()) {
+    if (kv == nullptr || kv->get_v_trans() || kv->has_tail()) {
+        return 0;
+    }
+    // fork (2026-12-13): the chain builds Q/K/V per step from separate weights (build_qkv's fused views span the whole
+    // ubatch), and maps its argmax to tokens only through a draft head's ids, not a d2t vocabulary map
+    if (model.layers[model.hparams.n_layer()].wqkv != nullptr || model.d2t != nullptr) {
         return 0;
     }
     // the chain slices one mask over the whole cache; kv_rows masks (ggml_flash_attn_ext_rows) are laid out per cell list
@@ -2030,6 +2036,7 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
         return;  // keeps the last chain's ids readable
     }
     mtp_chain_n_out = 0;
+    mtp_chain_top_k_out = 0;
 
     if (mtp_chain_embd_tried) {
         return;
@@ -2097,7 +2104,8 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
 }
 
 llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_tokens) {
-    const uint32_t key = (cparams.mtp_chain_n << 16) | n_tokens;
+    // fork (Basalt port design e): the top-k output is part of the shape
+    const uint64_t key = ((uint64_t) cparams.mtp_chain_top_k << 48) | ((uint64_t) cparams.mtp_chain_n << 32) | n_tokens;
     auto it = mtp_chain_cache.find(key);
     if (it != mtp_chain_cache.end()) {
         return &it->second;
@@ -2153,6 +2161,27 @@ const int32_t * llama_context::get_mtp_chain_ids() {
         }
     }
     return tok.data();
+}
+
+// fork (Basalt port design e): the chain graph also outputs each step's k highest logits, so the draft driver can cut
+// the chain where p_min or the cumulative rule would have stopped the one-decode-per-draft loop
+void llama_context::set_mtp_chain_top_k(uint32_t k) {
+    cparams.mtp_chain_top_k = k;
+}
+
+const float * llama_context::get_mtp_chain_top(int32_t * k_out) {
+    synchronize();
+
+    if (mtp_chain_n_out == 0 || mtp_chain_top_k_out == 0) {
+        if (k_out) {
+            *k_out = 0;
+        }
+        return nullptr;
+    }
+    if (k_out) {
+        *k_out = (int32_t) mtp_chain_top_k_out;
+    }
+    return mtp_chain_top_out.data();
 }
 
 void llama_context::set_capture_layers(const std::vector<int32_t> & layer_ids) {
@@ -3087,6 +3116,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ggml_backend_tensor_get_async(b, t, &mtp_chain_out[s], 0, sizeof(int32_t));
                 }
                 mtp_chain_n_out = (uint32_t) res->t_mtp_chain.size();
+            }
+            // fork (Basalt port design e): each step's top logits, in the same wait as the ids
+            if (res && res->t_mtp_chain_top && !res->t_mtp_chain.empty()) {
+                ggml_tensor *  t = res->t_mtp_chain_top;
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                GGML_ASSERT(b != nullptr && t->ne[0] % (int64_t) res->t_mtp_chain.size() == 0);
+                mtp_chain_top_out.resize(t->ne[0]);
+                ggml_backend_tensor_get_async(b, t, mtp_chain_top_out.data(), 0, mtp_chain_top_out.size() * sizeof(float));
+                mtp_chain_top_k_out = (uint32_t) (t->ne[0] / (int64_t) res->t_mtp_chain.size());
             }
             std::swap(sched,       chain_e->sched);
             std::swap(gf_res_prev, chain_e->res);
@@ -5647,6 +5685,14 @@ void llama_set_mtp_chain(llama_context * ctx, int32_t n_steps) {
 
 const llama_token * llama_get_mtp_chain_ids(llama_context * ctx) {
     return ctx->get_mtp_chain_ids();
+}
+
+void llama_set_mtp_chain_top_k(llama_context * ctx, int32_t k) {
+    ctx->set_mtp_chain_top_k(k > 0 ? (uint32_t) k : 0u);
+}
+
+const float * llama_get_mtp_chain_top(llama_context * ctx, int32_t * k) {
+    return ctx->get_mtp_chain_top(k);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

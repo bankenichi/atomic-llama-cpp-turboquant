@@ -413,11 +413,18 @@ listed. The exact boundary is *(inferred)* from identifier counts at the merge b
 - Tests: `tests/test-dfly-fusion.cpp`, `tests/gen-tiny-dfly.py`, `tests/test_dflash2_pack.py`.
 
 ### mtp-nextn — MTP / NextN draft heads and the MTP chain
-- Hook table rows: 7 required.
+- Hook table rows: 19 required, 1 orphan row (`common/speculative-mtp-rule.h`).
+- The chain (`LLAMA_MTP_CHAIN=1`, `qwen35` heads only) aborted on every decode after the merge that moved the head's
+  hidden rows into the batch's state embedding, with no test failing; fixed 2026-12-13 together with the Q/K/V biases
+  and K/V scales it had dropped against the single-step graph. `tests/test-mtp-chain.cpp` (CTest, CPU) now runs it
+  against one decode per draft. With `--spec-draft-p-min` above 0 or `--spec-draft-cum` the chain returns each step's
+  top 10 logits (`llama_set_mtp_chain_top_k`) and the driver cuts it on the host with the loop's stop rule
+  (`draft_stops`; Basalt port design e). Refused (logged as not supported): a fused `wqkv`, a `d2t` map, an exact KV
+  tail, `qwen35moe` and `qwen4exp` heads.
 - Base is upstream (`LLAMA_CONTEXT_TYPE_MTP`, `LLM_TENSOR_NEXTN_*`, per-model `graph_mtp`). Fork additions: `LLAMA_MTP_*` env (`CHAIN`, `CHAIN_GPU_EMBD`, `CHAIN_TIGHT`, `DRAFT_HEAD_OFF`, `DRAFT_LOG`, `DRAFT_TIMING`, `EAGER_CATCHUP`, `KV_ONLY`, `PREFILL_LEAN`), `tools/mtp-export`, `MTP.md`, `NEXTN.md`; the draft-vocab trim (`d2t`) for Qwen MTP.
 - Hook sites: `src/llama-context.cpp` (`llama_context::decode`, `mtp_chain_support`, `h_nextn_dev_alloc`, `get_embeddings_nextn_gen_data`) · `src/llama-batch.cpp` / `.h` · `src/llama-graph.h` · `src/models/qwen35.cpp` (`graph_mtp::build_chain`) · `common/speculative.cpp` (`common_mtp_draft_log`, `op_offload = false` for the draft context) · `tools/imatrix/imatrix.cpp` (`nextn_collector_init`) · `tools/server/server-context.cpp`.
 - Log lines: `MTP chain graph (N steps …)`, `MTP chain: N draft-vocab token_embd rows …`, `QWEN MTP using d2t draft-vocab trim`.
-- Tests: `tests/test-speculative-mtp.cpp`, `tests/test-mtp-nextn-rows.cpp`, `tests/test-mtp-catchup-batch.cpp`, `tests/test-draft-target-positions.cpp`. Doc: `MTP.md`, `NEXTN.md`, `docs/development/mtp-cpumoe-vision-fixes.md`, `docs/development/mtp-mmproj-textonly-fix.md`.
+- Tests: `tests/test-speculative-mtp.cpp`, `tests/test-mtp-nextn-rows.cpp`, `tests/test-mtp-catchup-batch.cpp`, `tests/test-draft-target-positions.cpp`, `tests/test-mtp-chain.cpp`. Doc: `MTP.md`, `NEXTN.md`, `docs/development/mtp-cpumoe-vision-fixes.md`, `docs/development/mtp-mmproj-textonly-fix.md`.
 
 ### gemma4-assistant — Gemma 4 assistant draft architecture
 - Hook table rows: 4 required.

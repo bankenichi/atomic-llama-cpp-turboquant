@@ -939,7 +939,7 @@ Decode (conv fixture; Basalt 294.7 tok/s at about 2.6 tokens a verify step):
 |---|---|---:|---:|---|
 | D1 | Verify step at ~3.5 rows | ~9.0 ms | ~8.8 ms with its drafting | **done** (K1: window GEMMs, grouped experts, int8 rows) |
 | D2 | Tokens gained a step (the draft window and rule) | | ~2.6 | **not tried yet** (design e; the device-side stop is round C) |
-| D3 | Drafting cost per step | | | **not tried yet** (not measured apart from the step) |
+| D3 | Drafting cost per step | | | **not tried yet** on the pack (not measured apart from the step). The chain (one graph per draft, kept across drafts) is `qwen35`-only; it now runs again (it aborted since a merge), takes p_min and the cumulative rule by a host-side cut, and is checked on the CPU (design e, "Status of (1)"). The pack's head needs a `qwen4exp` chain graph, sized by the D3 run |
 
 Owed comparisons:
 
@@ -1116,6 +1116,10 @@ decode, KLD.
   32-value group in FP32. So there are no FP16 tiles in shared memory, but the products run on the FP16 tensor cores,
   not the int8 ones. The owner's int8 tensor-core read (the owed comparisons above) would be a different kernel; the
   table decides whether it is needed.
+- *Decision rule (orchestrator, run 71).* Because Basalt's mode-4 reader multiplies on the FP16 tensor cores, the
+  owner's "native integer 4-bit read" (int8 tensor cores, integer sums) would be a kernel the fork writes, not a port.
+  Order: the ported mode-4 reader first; the int8 tensor-core 4-bit kernel only if the KV table on the card shows mode 4
+  slower than the int8 cache.
 - *Glue still to write (its check needs the card).* The launch from `FLASH_ATTN_EXT` for q4_0 K and V at prompt
   widths: `QsaAttnPools` over the fork's KV cells (the `k_q4`/`v_q4` rows and the page table of cells), the selection
   (`ids`, `steps`: every cell in causal order while the fork's sparse path is off), q rotated and the output rotated
@@ -1309,8 +1313,13 @@ drafts until calibrated. Outputs stay exact (only what is proposed changes).
   each followed by a host sample and the stop check: n graph evaluations, n host syncs, n launches of the draft graph
   per chain.
 - *Fork, `LLAMA_MTP_CHAIN=1`.* All steps in one `llama_decode` (`llama_set_mtp_chain`): each step's argmax feeds the
-  next on the device, the tokens are read back once. Off by default: measured 0.2 to 0.8 % slower because the chain
-  graph is rebuilt on every draft, and it is refused with `p_min > 0`, since it has no stop: it always runs n steps.
+  next on the device, the tokens are read back once. Only on `qwen35` (dense Qwen3.5) heads: `mtp_chain_support`
+  refuses `qwen35moe` and `qwen4exp`, so **the pack's head (`qwen4exp`) cannot take the chain today**
+  (`flash-next-runtime-2612.md` gives the reasons: the indexer pool, the hyper-connection state and the routed experts
+  per step). Off by default: measured 0.2 to 0.8 % slower on a B580 (2026-10-10) when the chain graph was rebuilt on
+  every draft. That measurement predates the per-shape graph cache the port added with the chain
+  (`mtp_chain_cache`, one scheduler and graph per batch shape), which keeps the graph across drafts; it was not
+  measured again since. Before this round it was refused with `p_min > 0` (it has no stop: it always runs n steps).
 - *Tokens accepted per step today.* No existing log in the port's records has the pack's MTP on the conv fixture; the
   D3 run measures it.
 
@@ -1322,6 +1331,38 @@ hook. ggml graphs have no conditionals, so the chain's steps are marked in the g
 and the CUDA backend captures each step as an IF body behind the marker; other backends run every step and the host
 rule trims the result, which keeps the output identical. Needs CUDA 12.4 or newer (conditional nodes), as in Basalt.
 Order: (1) first, since it alone removes the per-draft launches; (2) once (1) is measured.
+
+**Status of (1) (2026-12-13, CPU only).** What the code shows, checked by a new CPU test:
+
+- *The graph is kept across drafts already.* The chain keeps one scheduler and graph per batch shape
+  (`mtp_chain_cache`, keyed by the step count and the rows: catch-up rows plus steps), and a chain decode whose shape
+  and per-step KV lengths (padded to 256) match an earlier one reuses it. `tests/test-mtp-chain.cpp` counts it: 13
+  rounds of 4 drafts in 6 batch shapes reuse the graph 7 times, once for every round whose shape came before.
+- *The chain was broken, and is fixed.* Since the upstream merge that moved the MTP head's hidden rows into the
+  batch's state embedding, `build_chain` asserted the batch's input embeddings, which a token batch no longer has: every
+  chain decode aborted (`LLAMA_MTP_CHAIN=1` on any `qwen35` head). It now takes the rows as the single-step graph does
+  (`build_inp_embd_state`). The test also found two ops the chain had dropped against the single-step graph: the Q/K/V
+  biases and the cache's K/V scales (`build_attn` divides K and V by them and passes them to the attention); real
+  Qwen3.5 heads have neither, the test's random head has both. Both are in. Three cases the chain cannot mirror per
+  step are refused in `mtp_chain_support`: a fused `wqkv` (`build_qkv`'s views span the whole ubatch), a `d2t`
+  vocabulary map (the chain maps its argmax only through a draft head's ids) and an exact KV tail.
+- *p_min and the cumulative rule with the chain (the interim before the device-side stop).* With
+  `--spec-draft-p-min` above 0 or `--spec-draft-cum`, the chain graph also outputs each step's 10 highest logits
+  (`llama_set_mtp_chain_top_k`, one more read in the same wait as the ids). The draft driver computes from them the
+  probability the loop's sampler gives its top candidate (`common/speculative-mtp-rule.h`: top-k, then the dist
+  sampler's softmax, summed in descending order in double) and cuts the drafts where the loop would have stopped, with
+  the loop's own stop rule (`draft_stops`, now shared by both). The chain still runs all its steps, and its K/V past the
+  cut is removed with the rest of the draft cells right after drafting, as the server does for every draft. Without
+  p_min and the cumulative rule the chain graph is the same as before (no top-k output).
+- *Checked on the CPU* (`tests/test-mtp-chain.cpp`, a random Qwen3.5 dense model with one MTP block from
+  `test-llama-archs --mtp`): over 13 rounds (prompt, catch-up rows of 0 to 5 accepted drafts, the draft cells removed
+  after each round), the chain's drafts equal one decode per draft in every round, with and without the top-k output,
+  and the probability from the chain's 10 logits equals the one from the loop's full logits bit for bit.
+- *For the pack.* None of this reaches the pack until a `qwen4exp` chain graph exists. Whether it is worth writing
+  (several hundred lines: per-step slices of the indexer pool and its selection, the hyper-connection carry, the routed
+  experts) is decided by the D3 run below: on the pack's head, the loop's draft time per draft and its host syncs
+  against the verify step. If the per-draft host cost is a small part of the cycle, the next step is (2), the
+  device-side stop, on the `qwen35` chain first.
 
 ### Round K: P12 to P14, the prompt's host-side costs
 
@@ -1384,7 +1425,8 @@ excluded):
 | The scheduler step's launch (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD identical | design a, step 2 | 25 |
 | One load with `GGML_CUDA_REGISTER_HOST=1`: the pinned MiB on the pack | the page-locking note | 3 |
 | `--spec-draft-cum` on the conv fixture with the pack's MTP head, beside the default (`--spec-draft-p-min`) and `--spec-draft-auto`, one column each: tokens accepted per step, drafts per step, decode tok/s, outputs identical at temperature 0 | design e, the rule (D2) | 10 |
-| What a draft costs on the pack's MTP head, conv fixture, no `--spec-draft-cum`: tokens accepted per step, drafts per step, draft time per draft and per chain, launches and host syncs per chain (one nsys trace of 64 decode steps), default loop against `LLAMA_MTP_CHAIN=1` (with `--spec-draft-p-min 0`) | design e, the chain cost (D3) | 10 |
+| What a draft costs on the pack's MTP head, conv fixture, no `--spec-draft-cum`: tokens accepted per step, drafts per step, draft time per draft, host syncs and launches per draft (one nsys trace of 64 decode steps), the verify step's time beside it. The loop only: the pack's head (`qwen4exp`) has no chain graph, `LLAMA_MTP_CHAIN=1` is refused there (corrected 2026-12-13) | design e, the chain cost (D3); decides whether a `qwen4exp` chain graph is worth writing | 10 |
+| `test-mtp-chain <dir> --gpu` (the CPU test's random Qwen3.5 model with every layer on CUDA0): the chain against one decode per draft on the card, with and without the top-k output, drafts and the top probability identical, the graph reused per shape | design e, (1): the chain on the card (it has run only on the CPU since its fix) | 2 |
 | The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
 | `test-backend-ops -b CUDA0 -o MOE_BLOB` without and with `GGML_CUDA_BASALT_ON=mmqprompt` (the 8-bit prompt cases, the GGUF layout among them), then on the pack with `GGML_CUDA_BASALT_LOG=1`: expert ms per ubatch (default MMQ, `mmqprompt`, `a4prompt`), 16k and 64k prefill, KLD at 4,096 tokens (must stay at the floor), one column each | design c (P1) | 20 |
 | `LLAMA_MOE_CACHE_LOAN_REFILL=1` against unset on the best prefill row (`--moe-stream`, `--moe-host-op`): a 16k prompt then 64 decode tokens, twice; the exit log's loan line, decode tok/s of the first 16 tokens after the prompt and of the next 48, the hosted MoE's hit rate after the prompt, the prompt's wall (the trades' cost), outputs identical at temperature 0 | design d, the cache side (P8) | 10 |
@@ -1404,7 +1446,10 @@ the owed KV table's run in the table above; its glue waits for that run. Design 
 phase (design a, `LLAMA_HOST_TIMING=1`, with its run above) and the order after step 1 (P14 and the stream
 synchronizations next; the side-branch launch only if the stream-plan log shows regions that pay for the events).
 Design e's chain cost (D3) is written ("What a draft costs" in design e) with its
-run in the table above; its code (the chain graph kept across drafts, then the device-side stop) waits for that run.
+run in the table above. Its step (1) on the CPU: the `qwen35` chain keeps its graph per shape already, aborted on every
+decode since a merge and now runs again, takes p_min and the cumulative rule by a host-side cut, and is checked against
+one decode per draft (`test-mtp-chain`, with a `--gpu` run in the table above); the pack's `qwen4exp` head has no chain
+graph, and the D3 run decides whether one is written.
 Next, all on the card: the deferred runs above in one batch, then from their results the design d steps 2 and 3
 (the chunk's buffers in the lent slots), design b's glue (q4_0 first), design a's step 2 (P14 and the stream
 synchronizations) and the change for P9's largest part, and design e's chain graph.

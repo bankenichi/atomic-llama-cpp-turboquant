@@ -26,6 +26,9 @@ struct llama_cparams {
 
     // ARC-LAB: > 0: the next DECODER_MTP graph drafts this many tokens in one graph (llama_set_mtp_chain)
     uint32_t mtp_chain_n = 0;
+    // fork (Basalt port design e): > 0: the chain graph also outputs each step's k highest logits
+    // (llama_set_mtp_chain_top_k), so the host can apply p_min or the cumulative rule after it returns
+    uint32_t mtp_chain_top_k = 0;
 
     float rope_freq_base;
     float rope_freq_scale;

@@ -25,6 +25,7 @@
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/basalt/include/basalt/core/draft_cum.hpp" // Basalt's cumulative draft rule (--spec-draft-cum)
+#include "speculative-mtp-rule.h" // the loop sampler's top probability from logits (chained drafts, design e)
 
 #include <algorithm>
 #include <cerrno>
@@ -3368,6 +3369,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // next step on the device, and the n draft tokens are read back once, instead of n decodes with a host sample in
     // between. Same greedy drafts and the same draft K/V as the loop below. Set in the ctor.
     bool chain_mode = false;
+    // fork (Basalt port design e): with p_min > 0 or --spec-draft-cum the chain also returns each step's top logits and
+    // is cut on the host where the loop would have stopped (draft_stops); the chain still runs all its steps (the
+    // device-side stop is the next step)
+    bool chain_cut = false;
+
+    // the draft sampler's top_k (also the number of logits a chain step returns for the cut)
+    static constexpr int32_t k_draft_top_k = 10;
+
+    // the loop's stop rule for a draft of probability p, also the chain's cut: p_min, or with --spec-draft-cum Basalt's
+    // cumulative rule over the window's probabilities so far (draft j stays while the product over i <= j holds)
+    bool draft_stops(llama_seq_id seq_id, float p) {
+        bool stop_draft = p < params.p_min;
+        if (params.draft_cum) {
+            auto & probs = cum_probs[seq_id];
+            probs.push_back(p);
+            stop_draft = !cum_adapt[seq_id].keep(probs.data(), (int) probs.size() - 1);
+            if (stop_draft) {
+                probs.pop_back();
+            }
+        }
+        return stop_draft;
+    }
+
+    // a new draft window for --spec-draft-cum (the loop and the chain)
+    void cum_window_begin() {
+        if (!params.draft_cum) {
+            return;
+        }
+        if (cum_adapt.size() != (size_t) n_seq) {
+            cum_adapt.assign(n_seq, basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp));
+            cum_probs.assign(n_seq, {});
+        }
+        for (auto & v : cum_probs) {
+            v.clear();
+        }
+    }
 
     bool can_defer() const {
         return !is_mem_shared && !chain_heads && !std::getenv("LLAMA_MTP_EAGER_CATCHUP");
@@ -3453,7 +3490,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         for (auto & s : smpls) {
             common_params_sampling sparams;
             sparams.no_perf  = false;
-            sparams.top_k    = 10;
+            sparams.top_k    = k_draft_top_k;
             sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
@@ -3463,7 +3500,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(k_draft_top_k));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -3501,8 +3538,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         deferred.assign(n_seq, {});
 
-        // chained drafts: default OFF for now (B580, 2026-10-10: identical drafts but -0.2..-0.8%, the chain graph is rebuilt
-        // on every draft; revisit with graph reuse). LLAMA_MTP_CHAIN=1 turns it on. Greedy single-sequence drafting only.
+        // chained drafts: default OFF for now (B580, 2026-10-10, before the port added the per-shape graph cache
+        // (mtp_chain_cache): identical drafts but -0.2..-0.8%, the chain graph rebuilt on every draft; not measured
+        // since). LLAMA_MTP_CHAIN=1 turns it on. Greedy single-sequence drafting only. p_min > 0 and --spec-draft-cum
+        // cut the chain on the host (chain_cut; Basalt port design e).
         {
             const char *  env  = getenv("LLAMA_MTP_CHAIN");
             const int32_t sup  = llama_mtp_chain_support(ctx_dft);
@@ -3516,12 +3555,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 why = "shared-memory or multi-head MTP";
             } else if (n_seq != 1) {
                 why = "more than one sequence";
-            } else if (this->params.p_min > 0.0f) {
-                why = "p_min > 0";
             }
             chain_mode = why == nullptr;
+            chain_cut  = chain_mode && (this->params.p_min > 0.0f || this->params.draft_cum);
+            if (chain_cut) {
+                llama_set_mtp_chain_top_k(ctx_dft, k_draft_top_k);
+            }
             if (chain_mode) {
-                SPC_INF("MTP chained drafts on (%s)\n", (sup & 2) ? "draft head" : "full head, host token lookups");
+                SPC_INF("MTP chained drafts on (%s%s)\n", (sup & 2) ? "draft head" : "full head, host token lookups",
+                        !chain_cut ? "" : this->params.draft_cum ? "; cut on the host by the cumulative rule"
+                                                                 : "; cut on the host by p_min");
             } else {
                 SPC_INF("MTP chained drafts off: %s\n", why);
             }
@@ -3553,6 +3596,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         g_mtp_dt.lap(g_mtp_dt.pre);
         common_sampler_reset(smpls[0].get());
+        cum_window_begin();
         batch.clear();
 
         // catch-up rows and the anchor exactly as the loop's first decode, then one placeholder row per later step
@@ -3592,18 +3636,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
+        // fork (Basalt port design e): with p_min or --spec-draft-cum, each step's top logits give the probability the
+        // loop's sampler would have computed, and the drafts are cut where the loop would have stopped
+        int32_t       k_top = 0;
+        const float * top   = chain_cut ? llama_get_mtp_chain_top(ctx_dft, &k_top) : nullptr;
+        if (chain_cut && top == nullptr) {
+            SPC_ERR("%s", "chained draft returned no top logits for the cut - no drafts this step\n");
+            return true;
+        }
+
         auto *        smpl    = smpls[0].get();
         auto &        result  = *dp.result;
         const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
         for (int32_t j = 0; j < n_draft; ++j) {
-            const llama_token id = ids[j];
+            const llama_token id   = ids[j];
+            const float       p    = top ? common_mtp_top_p(top + (size_t) j * k_top, k_top, k_draft_top_k) : -1.0f;
+            const bool        stop = top && p < params.p_min;
             if (FILE * lf = common_mtp_draft_log()) {
-                // the chain reads back token ids only: no candidate list or probabilities (p logged as -1)
-                fprintf(lf, "{\"pos\": %d, \"d\": %d, \"c\": [[%d, -1.0]], \"stop\": 0, \"chain\": 1}\n",
-                        (int) (dp.pos0 + j + 1), j, (int) id);
+                // the chain reads back token ids, and with the cut the top probability: no candidate list (without the
+                // cut, p is logged as -1)
+                fprintf(lf, "{\"pos\": %d, \"d\": %d, \"c\": [[%d, %.4f]], \"stop\": %d, \"chain\": 1}\n",
+                        (int) (dp.pos0 + j + 1), j, (int) id, p, stop ? 1 : 0);
             }
             if (id < 0 || id >= n_vocab) {
                 SPC_ERR("chained draft id %d out of vocab (step %d) - dropping the rest\n", (int) id, j);
+                break;
+            }
+            if (top && draft_stops(0, p)) {
                 break;
             }
             common_sampler_accept(smpl, id, true);
@@ -4023,15 +4082,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
         std::vector<char> catchup_in_batch(n_seq, 0);
-        if (params.draft_cum) {
-            if (cum_adapt.size() != (size_t) n_seq) {
-                cum_adapt.assign(n_seq, basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp));
-                cum_probs.assign(n_seq, {});
-            }
-            for (auto & v : cum_probs) {
-                v.clear();
-            }
-        }
+        cum_window_begin();
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -4165,17 +4216,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens; with --spec-draft-cum, Basalt's cumulative rule
                 // decides instead: draft j stays while the product of the bins' acceptance rates of drafts 0..j
-                // stays at or above the request's threshold
-                bool stop_draft = cur_p->data[0].p < params.p_min;
-                if (params.draft_cum) {
-                    auto & probs = cum_probs[seq_id];
-                    probs.push_back(cur_p->data[0].p);
-                    stop_draft = !cum_adapt[seq_id].keep(probs.data(), (int) probs.size() - 1);
-                    if (stop_draft) {
-                        probs.pop_back();
-                    }
-                }
-                if (stop_draft) {
+                // stays at or above the request's threshold (draft_stops, the chain's cut too)
+                if (draft_stops(seq_id, cur_p->data[0].p)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 

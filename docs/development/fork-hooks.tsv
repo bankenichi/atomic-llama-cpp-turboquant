@@ -480,3 +480,15 @@ host-timing	src/llama-context.cpp	(file)	LLAMA_HOST_TIMING	1	required	the switch
 host-timing	src/llama-context.cpp	llama_context::process_ubatch	host_t\.	1	required	the phases of a ubatch of more than one token
 host-timing	src/llama-context.cpp	(file)	host_t\.prep_ms	1	required	the batch's preparation in decode
 host-timing	src/llama-context.h	(file)	struct host_timing	1	required	
+mtp-nextn	src/models/qwen35.cpp	(file)	build_inp_embd_state\(inp\.get\(\), hparams\.n_embd\)	2	required	the single-step graph and the chain take the hidden rows as the state embedding (the chain aborted on every decode while it asserted the input embeddings; fixed 2026-12-13)
+mtp-nextn	src/models/qwen35.cpp	llama_model_qwen35::graph_mtp::build_chain	mtp_chain_top	1	required	each chain step's top logits for the host-side cut (Basalt port design e)
+mtp-nextn	src/models/qwen35.cpp	llama_model_qwen35::graph_mtp::build_chain	ggml_div\(ctx0, Kcur, k_scale\)	1	required	the chain applies the cache's K/V scales as build_attn does
+mtp-nextn	src/llama-context.cpp	llama_context::mtp_chain_support	kv->has_tail\(\)	1	required	the chain is refused with an exact tail, a fused wqkv or a d2t map
+mtp-nextn	src/llama-context.cpp	(file)	\bget_mtp_chain_top\b	1	required	the per-step top logits, read back with the ids
+mtp-nextn	src/llama-cparams.h	(file)	\bmtp_chain_top_k\b	1	required	
+mtp-nextn	src/llama-graph.h	(file)	\bmtp_chain_top_k\b	1	required	the top-k output is part of the chain graph's topology (allow_reuse)
+mtp-nextn	src/llama-ext.h	(file)	\bllama_set_mtp_chain_top_k\b	1	required	
+mtp-nextn	common/speculative.cpp	common_speculative_impl_draft_mtp	\bchain_cut\b	1	required	p_min and --spec-draft-cum cut the chain on the host (Basalt port design e)
+mtp-nextn	common/speculative.cpp	common_speculative_impl_draft_mtp	\bdraft_stops\(	3	required	one stop rule for the loop and the chain (definition and two calls)
+mtp-nextn	tests/CMakeLists.txt	(file)	test-mtp-chain	1	required	the chain against one decode per draft, on the CPU
+mtp-nextn	tests/test-llama-archs.cpp	(file)	arch == LLM_ARCH_QWEN35 \|\|	1	required	--mtp gives qwen35 an MTP block (the chain test's model)

@@ -994,7 +994,10 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
 
     const int64_t n_steps = cparams.mtp_chain_n;
     GGML_ASSERT(n_steps >= 1 && n_tokens >= n_steps);
-    GGML_ASSERT(ubatch.token && ubatch.embd && "MTP chain needs tokens and hidden rows");
+    // the hidden rows come as the batch's state embedding (llama_batch_ext_set_embd_state) or as rows of the target's
+    // device buffer, as in the single-step graph (fork fix 2026-12-13: the chain still asserted the batch's input
+    // embeddings, which the state embedding replaced, so every chain decode aborted)
+    GGML_ASSERT(ubatch.token && "MTP chain needs tokens");
     const int64_t n_lead = n_tokens - n_steps + 1;  // step 0: catch-up rows + the anchor
 
     // inputs as the single-step graph creates them
@@ -1003,9 +1006,7 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
     ggml_set_input(inp->tokens);
     inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
     ggml_set_input(inp->embd);
-    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
-    ggml_set_input(inp->h);
-    ggml_set_name(inp->h, "mtp_h_input");
+    inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
     ggml_tensor * tokens_all = inp->tokens;
     ggml_tensor * h_all      = inp->h;
     res->add_input(std::move(inp));
@@ -1094,6 +1095,9 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+
+    const int64_t top_k = cparams.mtp_chain_top_k; // fork: per-step top logits (0: none)
+    std::vector<ggml_tensor *> tops;
 
     ggml_tensor * tok_rows = ggml_get_rows(ctx0, tok_embd_w, ggml_view_1d(ctx0, tokens_all, n_lead, 0));
     ggml_tensor * h_embd   = ggml_view_2d(ctx0, h_all, h_all->ne[0], n_lead, h_all->nb[1], 0);
@@ -1200,7 +1204,12 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "mtp_attn_norm", il);
 
+        // build_qkv's separate Q/K/V path with reshape off, as the single-step graph runs it (a fused wqkv is refused
+        // by llama_context::mtp_chain_support: build_qkv's fused views span the whole ubatch, not a step's rows)
         ggml_tensor * Qcur_full = build_lora_mm(layer.wq, cur);
+        if (layer.wq_b) {
+            Qcur_full = ggml_add(ctx0, Qcur_full, layer.wq_b);
+        }
         cb(Qcur_full, "mtp_Qcur_full", il);
 
         ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full,
@@ -1220,11 +1229,17 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         cb(gate, "mtp_gate", il);
 
         ggml_tensor * Kcur = build_lora_mm(layer.wk, cur);
+        if (layer.wk_b) {
+            Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+        }
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, nr);
         Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
         cb(Kcur, "mtp_Kcur_normed", il);
 
         ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
+        if (layer.wv_b) {
+            Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+        }
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, nr);
         cb(Vcur, "mtp_Vcur", il);
 
@@ -1239,6 +1254,15 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         if (inp_attn->self_v_rot[il]) {
             Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
         }
+        // the cache's per-layer K/V scales, as build_attn applies them (build_attn_scale_kv_inputs)
+        ggml_tensor * k_scale = kvc->get_k_scale(il);
+        ggml_tensor * v_scale = kvc->get_v_scale(il);
+        if (k_scale) {
+            Kcur = ggml_div(ctx0, Kcur, k_scale);
+        }
+        if (v_scale) {
+            Vcur = ggml_div(ctx0, Vcur, v_scale);
+        }
         ggml_build_forward_expand(gf, Qcur);
         ggml_build_forward_expand(gf, Vcur);
         ggml_build_forward_expand(gf, Kcur);
@@ -1247,7 +1271,7 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         ggml_build_forward_expand(gf, kvc->cpy_v(ctx0, Vcur, v_idxs, il));
 
         cur = build_attn_mha(Qcur, kvc->get_k_n(ctx0, il, n_kv_s), kvc->get_v_n(ctx0, il, n_kv_s), kq_mask,
-                nullptr /* kv_rows */, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+                nullptr /* kv_rows */, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il, k_scale, v_scale);
         cb(cur, "kqv_out", il);
         if (inp_attn->self_v_rot[il]) {
             cur = llama_mul_mat_hadamard(ctx0, cur, inp_attn->self_v_rot[il]);
@@ -1299,6 +1323,15 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         ggml_build_forward_expand(gf, best);
         res->t_mtp_chain.push_back(best);
 
+        if (top_k > 0) {
+            // fork (Basalt port design e): the step's top_k logits (the draft sampler's candidates), so the host can
+            // apply p_min or the cumulative rule to the chain's result; added to the graph after the last step
+            const int     k   = (int) std::min<int64_t>(top_k, logits->ne[0]);
+            ggml_tensor * idx = ggml_top_k(ctx0, logits, k);
+            ggml_tensor * val = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, logits, 1, logits->ne[0]), idx);
+            tops.push_back(ggml_reshape_1d(ctx0, val, k));
+        }
+
         if (s + 1 == n_steps) {
             break;
         }
@@ -1328,5 +1361,16 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         ggml_set_output(ids);
         ggml_build_forward_expand(gf, ids);
         res->t_mtp_chain_ids = ids;
+    }
+
+    if (!tops.empty()) {
+        ggml_tensor * top = tops[0];
+        for (size_t s = 1; s < tops.size(); ++s) {
+            top = ggml_concat(ctx0, top, tops[s], 0);
+        }
+        ggml_set_name(top, "mtp_chain_top");
+        ggml_set_output(top);
+        ggml_build_forward_expand(gf, top);
+        res->t_mtp_chain_top = top;
     }
 }

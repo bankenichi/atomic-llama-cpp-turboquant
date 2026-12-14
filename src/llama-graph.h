@@ -1065,6 +1065,10 @@ struct llm_graph_params {
         if (cparams.mtp_chain_n != other.cparams.mtp_chain_n) {
             return false;
         }
+        // fork (Basalt port design e): the per-step top-k output changes the chain graph
+        if (cparams.mtp_chain_top_k != other.cparams.mtp_chain_top_k) {
+            return false;
+        }
 
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
@@ -1191,6 +1195,7 @@ public:
     // index into the draft head's vocabulary when it has one, else a token id
     std::vector<ggml_tensor *> t_mtp_chain;
     ggml_tensor *              t_mtp_chain_ids = nullptr; // I32 [n_steps]: the same ids in one tensor (one readback), or null
+    ggml_tensor *              t_mtp_chain_top = nullptr; // fork: F32 [top_k * n_steps], each step's top_k logits (unordered), or null
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;

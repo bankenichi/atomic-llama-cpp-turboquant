@@ -134,6 +134,11 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 LLAMA_API int32_t             llama_mtp_chain_support(const struct llama_context * ctx);
 LLAMA_API void                llama_set_mtp_chain    (struct llama_context * ctx, int32_t n_steps);
 LLAMA_API const llama_token * llama_get_mtp_chain_ids(struct llama_context * ctx);
+// fork (Basalt port design e): llama_set_mtp_chain_top_k(ctx, k): later chain decodes also output each step's k
+// highest logits (0 = off, the default). llama_get_mtp_chain_top: after a chain decode, n_steps groups of *k logits
+// (each group in no particular order; synchronizes), or nullptr with *k = 0.
+LLAMA_API void                llama_set_mtp_chain_top_k(struct llama_context * ctx, int32_t k);
+LLAMA_API const float *       llama_get_mtp_chain_top  (struct llama_context * ctx, int32_t * k);
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // span id of an entry, 0 (default) = no span
 // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch

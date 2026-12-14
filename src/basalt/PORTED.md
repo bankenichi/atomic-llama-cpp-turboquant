@@ -386,7 +386,7 @@ the function that holds the hook and an identifier that is present only while th
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
 `basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan` and
-`draft-cum`
+`draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
 | File | Function or place | Identifier | What it does |
@@ -420,6 +420,9 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the draft loop, `begin`, `accept` | `cum_adapt`, `DraftCumAdapt` | with `--spec-draft-cum`, an MTP draft stops by Basalt's cumulative rule instead of `p_min`, and each verified window moves the request's threshold (design e) |
 | `common/common.h`, `common/arg.cpp` | `common_params_speculative_draft`, flags | `draft_cum`, `--spec-draft-cum` | the switch, off by default |
 | `tests/CMakeLists.txt` | file | `test-draft-cum` | the rule's CPU test |
+| `src/models/qwen35.cpp`, `src/llama-context.cpp`, `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-ext.h` | `graph_mtp::build_chain`, the chain's readback, `allow_reuse`, the API | `mtp_chain_top`, `mtp_chain_top_k`, `llama_set_mtp_chain_top_k` | the chained draft also outputs each step's top 10 logits when the driver asks for them (design e, (1): the host-side cut) |
+| `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the constructor, `draft_chain`, the draft loop | `chain_cut`, `draft_stops` | with p_min or `--spec-draft-cum`, the chain is cut on the host by the loop's own stop rule, now shared by both |
+| `tests/CMakeLists.txt`, `tests/test-llama-archs.cpp` | file, `mtp_arch` | `test-mtp-chain`, `LLM_ARCH_QWEN35` | the chain against one decode per draft on a random Qwen3.5 MTP model, on the CPU |
 | `tests/CMakeLists.txt` | file | `test-basalt-mmq-prompt` | the MMQ prompt walk's CPU test (decision, plan, scales) |
 | `tests/CMakeLists.txt` | file | `test-moe-cache-loan` | the loan rules' CPU test on the MoE cache's residency table (trades, refill, the loan's size; design d) |
 | `src/llama-context.cpp`, `src/llama-context.h` | `llama_context::llama_context`, `~llama_context`, `process_ubatch`, `decode`; `struct host_timing` | `LLAMA_HOST_TIMING`, `host_t` | the main thread's time per ubatch by phase, logged when the context is freed (fork addition, off unless `LLAMA_HOST_TIMING=1`; ledger row P9, design a) |

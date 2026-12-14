@@ -31,7 +31,7 @@ static bool g_with_mtp = false;
 static uint32_t g_n_layer_min = 0; // --n-layer: the saved models' minimum layer count
 
 static bool mtp_arch(llm_arch arch) {
-    return arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
+    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP; // qwen35: the MTP chain test
 }
 
 static bool arch_matches(const std::string & filter, llm_arch arch) {
@@ -195,7 +195,7 @@ static void usage(char ** argv) {
     LOG("  -s, --seed <seed>        Set the random seed for tensor initialization and token generation\n");
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
-    LOG("  --mtp                    With -o: qwen35moe and qwen4exp with one MTP block, saved as <arch>-<kind>-mtp.gguf\n");
+    LOG("  --mtp                    With -o: qwen35, qwen35moe and qwen4exp with one MTP block, saved as <arch>-<kind>-mtp.gguf\n");
     LOG("  --n-layer <N>            With -o: at least N layers per model (default: each architecture's minimum)\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");

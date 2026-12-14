@@ -365,6 +365,15 @@ set_tests_properties(test-factored-model PROPERTIES FIXTURES_REQUIRED factored-m
 # the MTP heads' next-step state under masked extraction (the draft-mtp context's): the output rows, not the first rows
 llama_build_and_test(test-mtp-nextn-rows.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")
 set_tests_properties(test-mtp-nextn-rows PROPERTIES FIXTURES_REQUIRED factored-models)
+# the chained MTP draft (LLAMA_MTP_CHAIN) against one decode per draft on a random Qwen3.5 dense MTP model: same drafts,
+# the same top probability from the chain's per-step top logits (the host-side cut), the chain graph reused per shape
+set(MTP_CHAIN_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-mtp-chain")
+file(MAKE_DIRECTORY "${MTP_CHAIN_MODEL_DIR}")
+llama_test(test-llama-archs NAME test-generate-mtp-chain-models LABEL "main behavior"
+    ARGS -a "^qwen35$" --mtp -s 1 -o "${MTP_CHAIN_MODEL_DIR}")
+set_tests_properties(test-generate-mtp-chain-models PROPERTIES FIXTURES_SETUP mtp-chain-models)
+llama_build_and_test(test-mtp-chain.cpp LABEL "main behavior" ARGS "${MTP_CHAIN_MODEL_DIR}")
+set_tests_properties(test-mtp-chain PROPERTIES FIXTURES_REQUIRED mtp-chain-models)
 # qwen4exp's n-gram table streamed from the file (--lazy-mode stream) against the mapped table: logits and n-gram
 # embeddings bit for bit, on a copy with the table at the end of the file and one with it quantized in its own shard
 llama_build_and_test(test-lazy-stream.cpp LABEL behavior ARGS "${FACTORED_MODEL_DIR}")

@@ -167,6 +167,8 @@ struct llama_context {
     int32_t         mtp_chain_support() const;
     void            set_mtp_chain(uint32_t n_steps);
     const int32_t * get_mtp_chain_ids();
+    void            set_mtp_chain_top_k(uint32_t k);       // fork (Basalt port design e)
+    const float *   get_mtp_chain_top(int32_t * k_out);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -536,9 +538,13 @@ private:
         std::array<llm_graph_result_ptr, 2> res;
         llm_graph_result * active = nullptr;
     };
-    std::map<uint32_t, mtp_chain_entry> mtp_chain_cache;
+    std::map<uint64_t, mtp_chain_entry> mtp_chain_cache;
     mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens);
     uint32_t                mtp_chain_n_out = 0;
+    // fork (Basalt port design e): the last chain decode's top logits per step (llama_set_mtp_chain_top_k), read back
+    // asynchronously with the ids; mtp_chain_top_k_out values per step, 0 when the chain produced none
+    std::vector<float>      mtp_chain_top_out;
+    uint32_t                mtp_chain_top_k_out = 0;
 
     // ARC-LAB: LLAMA_MTP_DRAFT_TIMING=1: per chain decode, whether its cached graph was reused (else why not) and the
     // host time of process_ubatch's parts; printed to stderr every 64 chain decodes
