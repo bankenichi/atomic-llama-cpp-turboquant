@@ -4611,6 +4611,31 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     }
 }
 
+// fork: page-locks a host range in place for the device's copies whatever GGML_CUDA_REGISTER_HOST says. The hosted
+// MoE pins its host experts with it, as Basalt pins its RAM expert tier; the caller unpins them before the memory goes.
+static bool ggml_backend_cuda_pin_host_range(void * buffer, size_t size) {
+#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
+    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_DEBUG("%s: failed to pin %.2f MiB of host memory: %s\n", __func__, size / 1024.0 / 1024.0,
+                       cudaGetErrorString(err));
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(buffer);
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
+static void ggml_backend_cuda_unpin_host_range(void * buffer) {
+    if (cudaHostUnregister(buffer) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+}
+
 
 // backend device
 
@@ -5562,6 +5587,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
+    }
+    // fork: the hosted MoE's host experts pinned in place (llama-moe-cache.cpp lock_host_experts)
+    if (strcmp(name, "ggml_backend_pin_host_range") == 0) {
+        return (void *)ggml_backend_cuda_pin_host_range;
+    }
+    if (strcmp(name, "ggml_backend_unpin_host_range") == 0) {
+        return (void *)ggml_backend_cuda_unpin_host_range;
     }
     // fork: the scheduler's small host inputs of a split in one launch (host-upload.cuh)
     if (strcmp(name, "ggml_backend_host_upload_batch") == 0) {

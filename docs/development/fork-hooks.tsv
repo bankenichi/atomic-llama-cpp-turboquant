@@ -616,3 +616,9 @@ step-timing	tools/server/server-context.cpp	(file)	st_step\.add\(step_timing::CK
 step-timing	tools/server/server-context.cpp	(file)	st_step\.add\(step_timing::WAIT	1	required	the target's decode call and its wait in decode
 step-timing	tools/server/server-context.cpp	(file)	yield_timed\(step_timing::SPEC	1	required	the draft context's process of the batch in decode
 step-timing	tools/server/server-context.cpp	(file)	st_step\.add\(step_timing::SAMPLE	1	required	the verify's sampling in post_decode
+moe-host-pin	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	"ggml_backend_pin_host_range"	1	required	the entry point that pins the hosted MoE's host experts in place, whatever GGML_CUDA_REGISTER_HOST says (Basalt port D3, 2026-12-14)
+moe-host-pin	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	"ggml_backend_unpin_host_range"	1	required	and the one that unpins them
+moe-host-pin	src/llama-moe-cache.cpp	(file)	"ggml_backend_pin_host_range"	1	required	lock_host_experts pins the host expert ranges (LLAMA_MOE_HOST_PIN=0: locked resident only)
+moe-host-pin	src/llama-moe-cache.cpp	(file)	\bhost_unpin\(p\)	1	required	hosted_end unpins them after the admitter and the host are gone
+moe-host-pin	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_ADMIT_PIECE_KIB	1	required	the admitter's swap copies in 1 MiB pieces from pinned experts (Basalt's ExpertTier::issue)
+moe-host-pin	src/llama-moe-cache.cpp	probe_h2d_gbps	\bhost_pinned\b	1	required	the link probe reads from the pinned experts, the swaps' own source

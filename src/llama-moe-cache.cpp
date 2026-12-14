@@ -565,6 +565,21 @@ struct moe_cache_admitter {
     std::array<ggml_backend_event_t, n_events> ev_graph{};
     ggml_backend_event_t ev_done = nullptr;
 
+    // Basalt's swap copies in pieces (https://github.com/jesdga95/basalt, v0.7.2, commit
+    // c696074aa19b348df8efcdf2ce5da31f3a61293e, MIT, (c) 2026 Jesús Gulfo; licence in licenses/LICENSE-basalt;
+    // src/core/expert_tier.cpp ExpertTier::issue and its drain, include/basalt/core/tier_policy.hpp kPieceBytes):
+    // "A copy engine takes copies in the order they were queued, whatever their stream: a copy queued later (a layer's
+    // bus fetch, a window's rows, the drafter's result) would wait for every piece queued before it. A small operation
+    // between two pieces lets it go first, after one piece at most." Basalt issues its pieces in the window's gaps; here
+    // the worker keeps at most two pieces of `piece` bytes queued (a piece is issued once the one two back has landed),
+    // so the graphs' and the drafts' own copies wait for two pieces at most. 0: a batch's copies queued at once (from
+    // pageable memory the driver stages them in chunks of its own). 1 MiB (Basalt's) when the host experts are pinned,
+    // 0 otherwise; LLAMA_MOE_ADMIT_PIECE_KIB sets it.
+    // Written by an AI agent (Claude Opus 5.5) for the fork's owner.
+    size_t piece = 0;
+    std::array<ggml_backend_event_t, 2> ev_piece{};
+    std::atomic<uint64_t> n_pieces{0}; // statistics
+
     std::thread worker;
     std::mutex mutex;
     std::condition_variable cv_work;
@@ -579,8 +594,8 @@ struct moe_cache_admitter {
     std::atomic<uint64_t> us_busy{0}; // time the worker spent issuing and waiting for its batches
     uint64_t n_drains = 0;            // calls that waited for the worker (a graph outside the hosted MoE read the slots)
 
-    // nullptr if the device has no events or no second backend
-    static std::unique_ptr<moe_cache_admitter> create(ggml_backend_t compute) {
+    // nullptr if the device has no events or no second backend; src_pinned: every host expert is pinned
+    static std::unique_ptr<moe_cache_admitter> create(ggml_backend_t compute, bool src_pinned) {
         ggml_backend_dev_t dev = ggml_backend_get_device(compute);
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev, &props);
@@ -605,6 +620,16 @@ struct moe_cache_admitter {
         if (a->ev_done == nullptr) {
             return nullptr;
         }
+        // pieces from pinned experts by default (measured on the card: the whole batches from pinned memory held the
+        // drafts' copies back); from pageable memory the driver's staging already splits a copy
+        const char * e_piece = getenv("LLAMA_MOE_ADMIT_PIECE_KIB");
+        const size_t piece_kib = e_piece != nullptr ? (size_t) std::max(0, atoi(e_piece)) : src_pinned ? (size_t) 1024 : 0;
+        if (piece_kib > 0) {
+            for (auto & ev : a->ev_piece) {
+                ev = ggml_backend_event_new(dev);
+            }
+            a->piece = a->ev_piece[0] != nullptr && a->ev_piece[1] != nullptr ? piece_kib*1024 : 0;
+        }
         a->worker = std::thread([p = a.get()] { p->work(); });
         return a;
     }
@@ -622,6 +647,11 @@ struct moe_cache_admitter {
             ggml_backend_synchronize(copy.get());
         }
         for (auto ev : ev_graph) {
+            if (ev) {
+                ggml_backend_event_free(ev);
+            }
+        }
+        for (auto ev : ev_piece) {
             if (ev) {
                 ggml_backend_event_free(ev);
             }
@@ -670,10 +700,24 @@ struct moe_cache_admitter {
             const int64_t t0 = ggml_time_us();
             ggml_backend_event_wait(copy.get(), ev_graph[k % n_events]);
             size_t n = 0;
+            uint64_t i_piece = 0; // pieces of this batch issued
             for (const job & j : jobs) {
-                ggml_backend_tensor_set_async(copy.get(), j.dst, j.src, j.offs, j.size);
+                if (piece == 0) {
+                    ggml_backend_tensor_set_async(copy.get(), j.dst, j.src, j.offs, j.size);
+                } else {
+                    for (size_t o = 0; o < j.size; o += piece) {
+                        if (i_piece >= 2) {
+                            ggml_backend_event_synchronize(ev_piece[i_piece % 2]); // the piece two back has landed
+                        }
+                        ggml_backend_tensor_set_async(copy.get(), j.dst, (const uint8_t *) j.src + o, j.offs + o,
+                            std::min(piece, j.size - o));
+                        ggml_backend_event_record(ev_piece[i_piece % 2], copy.get());
+                        i_piece++;
+                    }
+                }
                 n += j.size;
             }
+            n_pieces += i_piece;
             ggml_backend_event_record(ev_done, copy.get());
             ggml_backend_event_synchronize(ev_done);
             bytes   += n;
@@ -1104,6 +1148,8 @@ struct llama_moe_cache::impl {
     size_t n_hosted_graphs = 0; // graphs started with hosted layers (stats)
     size_t n_admit_skipped = 0; // hosted graphs whose misses were not admitted, the admitter's queue being full (stats)
     std::vector<std::pair<void *, size_t>> host_locked; // host expert ranges locked resident for the hosted MoE
+    std::vector<std::pair<void *, size_t>> host_pinned; // host expert ranges pinned for the card's copies
+    void (*host_unpin)(void *) = nullptr;
 
     // Basalt's adaptive tier for the hosted MoE (src/models/qwen4exp/serve/tiers.cpp and batch.cpp, a server on one
     // card), on by default since its run on the card (LLAMA_MOE_CACHE_ADAPT=0 keeps the LRU's admission of every miss):
@@ -1680,8 +1726,9 @@ struct llama_moe_cache::impl {
         host_device = id;
         host_res.assign(layers.size()*(size_t) n_expert_model, -1);
         res_held.assign(layers.size(), 0);
+        lock_host_experts(hl);
         // the direct I/O reader stages its reads for the compute stream, so with it the admissions stay there
-        admit = reader ? nullptr : moe_cache_admitter::create(devices[id].backend);
+        admit = reader ? nullptr : moe_cache_admitter::create(devices[id].backend, !host_pinned.empty() && host_locked.empty());
         if (admit) {
             for (group & g : groups) {
                 if (g.id == id) {
@@ -1692,7 +1739,6 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: hosted MoE: the admissions upload on the compute stream (%s)\n", __func__,
                 reader ? "direct I/O reads the experts" : "no events or second stream on the device");
         }
-        lock_host_experts(hl);
     }
 
     // Basalt's adaptive tier, for one cache on the hosted MoE's device (LLAMA_MOE_CACHE_ADAPT=0: off)
@@ -1721,27 +1767,42 @@ struct llama_moe_cache::impl {
         tier_res.assign(tier_usage.size(), -1);
         tier_gbps = probe_h2d_gbps(groups[ig]);
         tier_base = (size_t) basalt::models::qwen4exp::generate::adapt_swaps_for_gbps(tier_gbps, kTierSwaps, kTierSwapsFloor);
-        fprintf(stderr, "llama_moe_cache: adaptive tier: at most %zu swaps a round (%.1f GB/s link)\n", tier_base, tier_gbps);
+        fprintf(stderr, "llama_moe_cache: adaptive tier: at most %zu swaps a round (%.1f GB/s link, probed from %s)\n", tier_base,
+            tier_gbps, host_pinned.empty() ? "a host buffer" : "the pinned host experts");
         fflush(stderr);
     }
 
     // Basalt's PCIe probe (core/card_link.cpp, probe_h2d_gbps): 1 GiB as four bursts of 256 MiB from page-locked host
-    // memory, the fastest burst is the link's figure (a disturbance only slows a copy); -1 if it cannot run. Here with
-    // the device's host buffer type, into the group's slots before the warm start fills them, timed on the host.
+    // memory, the fastest burst is the link's figure (a disturbance only slows a copy); -1 if it cannot run. Here into
+    // the group's slots before the warm start fills them, timed on the host, from the largest range of pinned host
+    // experts (the swaps' own source) or else from a buffer of the device's host buffer type (pageable when the driver
+    // cannot pin one: then the figure is the pageable copies' own)
     double probe_h2d_gbps(const group & g) const {
         ggml_backend_t backend = devices[g.id].backend;
-        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         ggml_tensor * dst = g.blob.on ? g.blob_bank : g.banks[0];
-        const size_t n = std::min<size_t>((size_t) 256 << 20, ggml_nbytes(dst));
-        if (hbt == nullptr || n < ((size_t) 16 << 20)) {
+        size_t n = std::min<size_t>((size_t) 256 << 20, ggml_nbytes(dst));
+        ggml_backend_buffer_ptr hb;
+        const void * h = nullptr;
+        if (!host_pinned.empty()) {
+            const auto & big = *std::max_element(host_pinned.begin(), host_pinned.end(),
+                [](const auto & a, const auto & b) { return a.second < b.second; });
+            n = std::min(n, big.second);
+            h = big.first;
+        } else {
+            ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            if (hbt == nullptr || n < ((size_t) 16 << 20)) {
+                return -1.0;
+            }
+            hb.reset(ggml_backend_buft_alloc_buffer(hbt, n));
+            if (!hb) {
+                return -1.0;
+            }
+            h = ggml_backend_buffer_get_base(hb.get());
+            memset(ggml_backend_buffer_get_base(hb.get()), 0, n); // fault the pages in before timing
+        }
+        if (n < ((size_t) 16 << 20)) {
             return -1.0;
         }
-        ggml_backend_buffer_ptr hb(ggml_backend_buft_alloc_buffer(hbt, n));
-        if (!hb) {
-            return -1.0;
-        }
-        void * h = ggml_backend_buffer_get_base(hb.get());
-        memset(h, 0, n); // fault the pages in before timing
         ggml_backend_tensor_set_async(backend, dst, h, 0, n); // warm-up: the copy engine primed
         ggml_backend_synchronize(backend);
         double best = -1.0;
@@ -1759,8 +1820,12 @@ struct llama_moe_cache::impl {
 
     // the host experts of the hosted layers stay resident while the hosted MoE runs, as Basalt keeps its expert arena
     // (platform::lock_resident): otherwise the first touch of each page by the CPU pool costs a fault in the middle of a
-    // token, and the OS may trim the pages again under memory pressure
+    // token, and the OS may trim the pages again under memory pressure. They are pinned for the card's copies in place
+    // when the device can (Basalt pins its RAM expert tier, so the swaps copy by DMA from page-locked memory, and a pinned
+    // page is resident as a locked one is); a range the driver refuses is locked resident instead.
+    // LLAMA_MOE_HOST_PIN=0: locked resident only, the copies from pageable memory.
     void lock_host_experts(const std::vector<llama_moe_host_layer> & hl) {
+        constexpr uintptr_t page = 4096; // whole pages, so that two ranges never share one
         std::vector<std::pair<uint8_t *, uint8_t *>> r;
         for (size_t il = 0; il < hl.size(); ++il) {
             if (!host->layer_ok((int32_t) il)) {
@@ -1768,8 +1833,9 @@ struct llama_moe_cache::impl {
             }
             for (const ggml_tensor * t : { hl[il].gate, hl[il].up, hl[il].down }) {
                 if (t != nullptr && t->data != nullptr) {
-                    uint8_t * p = (uint8_t *) t->data;
-                    r.push_back({ p, p + ggml_nbytes(t) }); // a strided view spans its experts' blobs
+                    const uintptr_t p = (uintptr_t) t->data;
+                    const uintptr_t q = p + ggml_nbytes(t); // a strided view spans its experts' blobs
+                    r.push_back({ (uint8_t *) (p & ~(page - 1)), (uint8_t *) ((q + page - 1) & ~(page - 1)) });
                 }
             }
         }
@@ -1793,11 +1859,33 @@ struct llama_moe_cache::impl {
                 "memory available\n", __func__, total/1024.0/1024.0/1024.0, avail/1024.0/1024.0/1024.0);
             return;
         }
+        static const bool pin_on = [] {
+            const char * e = getenv("LLAMA_MOE_HOST_PIN");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        bool (*pin)(void *, size_t) = nullptr;
+        if (pin_on) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[host_device].backend));
+            pin        = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pin_host_range");
+            host_unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unpin_host_range");
+            if (host_unpin == nullptr) {
+                pin = nullptr;
+            }
+        }
         const int64_t t0 = ggml_time_us();
+        size_t pinned = 0;
         size_t locked = 0;
         std::string note;
         for (const auto & x : merged) {
             const size_t n = (size_t) (x.second - x.first);
+            if (pin != nullptr) {
+                if (pin(x.first, n)) {
+                    host_pinned.push_back({ x.first, n });
+                    pinned += n;
+                    continue;
+                }
+                pin = nullptr; // the driver refused one: the rest locked resident
+            }
             const basalt::platform::LockResult lr = basalt::platform::lock_resident(x.first, n);
             if (lr.locked_bytes > 0) {
                 host_locked.push_back({ x.first, lr.locked_bytes });
@@ -1808,9 +1896,16 @@ struct llama_moe_cache::impl {
                 break; // the rest stays pageable
             }
         }
-        LLAMA_LOG_INFO("%s: hosted MoE: %.2f of %.2f GiB of host experts locked resident in %.1f s (%zu ranges; last: %s)\n",
-            __func__, locked/1024.0/1024.0/1024.0, total/1024.0/1024.0/1024.0, (ggml_time_us() - t0)/1e6,
-            merged.size(), note.c_str());
+        if (pinned > 0) {
+            // a warning so that it shows at the default verbosity, as the loader's: Windows' Task Manager counts pinned
+            // host memory as the process's "Shared GPU memory", which looks like a spill
+            LLAMA_LOG_WARN("%s: hosted MoE: %.2f of %.2f GiB of host experts pinned for the device's copies (host "
+                "memory; Windows counts it as shared GPU memory, it is not a spill of device memory)\n", __func__,
+                pinned/1024.0/1024.0/1024.0, total/1024.0/1024.0/1024.0);
+        }
+        LLAMA_LOG_INFO("%s: hosted MoE: %.2f GiB pinned and %.2f GiB locked resident of %.2f GiB of host experts in "
+            "%.1f s (%zu ranges; last lock: %s)\n", __func__, pinned/1024.0/1024.0/1024.0, locked/1024.0/1024.0/1024.0,
+            total/1024.0/1024.0/1024.0, (ggml_time_us() - t0)/1e6, merged.size(), note.empty() ? "none" : note.c_str());
     }
 
     // --moe-cache-profile (llama-moe-profile.h): a missing file starts cold (the first session of a learned profile),
@@ -2126,6 +2221,10 @@ struct llama_moe_cache::impl {
             basalt::platform::unlock_resident(p, n);
         }
         host_locked.clear();
+        for (const auto & [p, n] : host_pinned) {
+            host_unpin(p); // the copies from them are done: the admitter is gone and the host's reset synchronized
+        }
+        host_pinned.clear();
     }
 
     ~impl() {
@@ -3119,6 +3218,12 @@ struct llama_moe_cache::impl {
                 n_tier_fills, tier_bytes/1048576.0, n_hosted_graphs ? tier_bytes/1048576.0/n_hosted_graphs : 0.0,
                 tier_base, tier_gbps, n_tier_hit_rows, n_tier_rows, n_tier_rows ? 100.0*n_tier_hit_rows/n_tier_rows : 0.0,
                 n_tier_ahead);
+        }
+        if (admit) {
+            const uint64_t nb = admit->n_done.load(std::memory_order_acquire);
+            fprintf(stderr, "moe-cache-stats: admitter: %llu batches done, %.3f ms busy a batch, %llu pieces of %zu KiB\n",
+                (unsigned long long) nb, nb ? admit->us_busy.load()/1e3/nb : 0.0,
+                (unsigned long long) admit->n_pieces.load(), admit->piece/1024);
         }
         fflush(stderr);
     }
