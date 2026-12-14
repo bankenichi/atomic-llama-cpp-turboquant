@@ -127,6 +127,11 @@ public:
     const llama_ubatch & get_ubatch() const override;
     const llama_ubatch * get_ubatch_next() const override;
 
+    // fork (layer-major prompt): both caches replay
+    uint32_t n_ubatches() const override { return (uint32_t) ubatches.size(); }
+    bool replay_save() override;
+    bool replay_seek(uint32_t i) override;
+
     // TurboQuant: delegate to the KV cache context
     ggml_tensor * get_turbo_rot_forward() const override;
     ggml_tensor * get_turbo_rot_inverse() const override;

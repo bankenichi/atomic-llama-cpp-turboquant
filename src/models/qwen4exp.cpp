@@ -583,6 +583,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
 
+    // fork (layer-major prompt order): this graph's layers [il0, il1); a range after the first reads the residual from
+    // its piece of the boundary, one before the last writes it there and ends without the head
+    const int  il0     = il_begin;
+    const int  il1     = il_end < 0 ? n_layer : std::min<int>(il_end, n_layer);
+    const bool lm_head = il1 == n_layer;
+    GGML_ASSERT((il0 == 0 && lm_head) || lm_boundary != nullptr);
+    GGML_ASSERT(il0 < il1);
+
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
 
     auto * inp = build_inp_mem_hybrid();
@@ -599,6 +607,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0) {
+        GGML_ASSERT(il0 == 0 && lm_head && "the per-layer embeddings are built for the whole layer stack");
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split
         if (ple_emb != nullptr) {
@@ -606,9 +615,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
     }
 
-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
-    cb(inpL, "model.input_embed", -1);
-    ggml_build_forward_expand(gf, inpL);
+    ggml_tensor * inpL = nullptr;
+    if (il0 == 0) {
+        inpL = build_inp_embd(model.tok_embd);
+        cb(inpL, "model.input_embed", -1);
+        ggml_build_forward_expand(gf, inpL);
+    }
 
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
@@ -618,10 +630,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = lm_head ? build_inp_out_ids() : nullptr;
 
-    // the wide residual starts as hc identical copies of the embedding
-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+    // layer-major: the piece's rows of the boundary, [n_embd, hc, n_tokens]
+    ggml_tensor * lm_rows = lm_boundary == nullptr ? nullptr :
+        ggml_view_3d(ctx0, lm_boundary, n_embd, hc, n_tokens, n_embd*ggml_element_size(lm_boundary), lm_boundary->nb[1],
+            (size_t) lm_piece*lm_boundary->nb[2]);
+    GGML_ASSERT(lm_rows == nullptr || n_embd*hc == lm_boundary->ne[0]);
+
+    // the wide residual starts as hc identical copies of the embedding (layer-major: the residual the groups before left)
+    ggml_tensor * res_hc = il0 > 0 ? lm_rows : ggml_repeat_4d(ctx0,
             ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
             n_embd, hc, n_tokens, 1);
     cb(res_hc, "hc_init", -1);
@@ -631,7 +649,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // the fused read folds a half's write into the next read; the write is pending in between
     hc_pending pend;
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = il0; il < il1; ++il) {
         const auto & layer = model.layers[il];
 
         const bool tap_layer = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
@@ -726,7 +744,19 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
     }
 
-    hc_flush(res_hc, pend, n_layer - 1);
+    hc_flush(res_hc, pend, il1 - 1);
+
+    if (!lm_head) {
+        // layer-major: the residual goes to the piece's rows of the boundary for the next group; no head, no outputs
+        ggml_tensor * out = ggml_cpy(ctx0, res_hc, lm_rows);
+        cb(out, "lm_boundary_out", il1 - 1);
+        ggml_build_forward_expand(gf, out);
+        lm_expand_inputs();
+        return;
+    }
+    if (il0 > 0) {
+        lm_expand_inputs();
+    }
 
     // the MTP head reads the hc-wide residual, before the final mixer
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);

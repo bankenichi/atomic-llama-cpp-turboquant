@@ -178,21 +178,35 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
+    // fork (layer-major prompt order, Basalt port prefill row 4b): this graph's layers [il0, il1); a range after the
+    // first reads the residual from its piece of the boundary, one before the last writes it there and has no head
+    const int  il0     = il_begin;
+    const int  il1     = il_end < 0 ? n_layer : std::min<int>(il_end, n_layer);
+    const bool lm_head = il1 == n_layer;
+    GGML_ASSERT((il0 == 0 && lm_head) || lm_boundary != nullptr);
+    GGML_ASSERT(il0 < il1);
+    ggml_tensor * lm_rows = lm_boundary == nullptr ? nullptr :
+        ggml_view_2d(ctx0, lm_boundary, n_embd, n_tokens, lm_boundary->nb[1], (size_t) lm_piece*lm_boundary->nb[2]);
+    GGML_ASSERT(lm_rows == nullptr || n_embd == lm_boundary->ne[0]);
 
-    cb(inpL, "model.input_embed", -1);
+    if (il0 == 0) {
+        inpL = build_inp_embd(model.tok_embd);
+        cb(inpL, "model.input_embed", -1);
+    } else {
+        inpL = lm_rows;
+    }
 
     auto * inp = build_inp_mem_hybrid();
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = lm_head ? build_inp_out_ids() : nullptr;
 
     // Only unmasked nextn extraction needs a hidden row for every token; otherwise the
     // last layer runs on the output rows alone.
     const bool narrow_last = crop_before_nextn(inp_out_ids);
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = il0; il < il1; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -241,6 +255,19 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         // Input for next layer
         inpL = cur;
     }
+
+    if (!lm_head) {
+        // layer-major: the residual goes to the piece's rows of the boundary for the next group; no head, no outputs
+        ggml_tensor * out = ggml_cpy(ctx0, inpL, lm_rows);
+        cb(out, "lm_boundary_out", il1 - 1);
+        ggml_build_forward_expand(gf, out);
+        lm_expand_inputs();
+        return;
+    }
+    if (il0 > 0) {
+        lm_expand_inputs();
+    }
+
     cur = inpL;
 
     // post-norm hidden state feeds both the LM head and the MTP seed below

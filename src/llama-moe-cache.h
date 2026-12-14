@@ -84,6 +84,22 @@ public:
     // frees its backends
     void hosted_end();
 
+    // layer-major prompt order (Basalt port prefill row 4b, LLAMA_PROMPT_LAYER_MAJOR): the ubatch size from which the
+    // prefill streams (0: no prefill streaming)
+    int64_t lm_stream_min() const;
+
+    // before the first graph of a layer-major batch: lends the boundary (F32 [width, rows, n_pieces]) from the streamed
+    // group's slots below its ring, with the ring; nullptr if the cache has no room for it (the batch runs piece by
+    // piece). Until lm_end, every ubatch streams its layers (also below the stream-all size)
+    ggml_tensor * lm_begin(int64_t width, int64_t rows, int64_t n_pieces);
+
+    // before each graph of a layer-major batch: its group of layers and piece. The groups take the two halves of the
+    // ring in turn; the pieces after the first of a group read the ring entries the first one filled (no copies)
+    void lm_piece(int32_t group, uint32_t piece);
+
+    // after the batch: back to the piece by piece order (the slots come back at the next graph without streamed layers)
+    void lm_end();
+
     // prefill streaming: the ring view that the matmul of w reads, for the layer being built, nullptr if not streamed
     ggml_tensor * get_stream_weight(const ggml_tensor * w) const;
 

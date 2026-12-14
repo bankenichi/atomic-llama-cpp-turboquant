@@ -4488,6 +4488,26 @@ bool llama_kv_cache_context::apply() {
     return true;
 }
 
+bool llama_kv_cache_context::replay_save() {
+    // the exact tail moves rows between slots on each apply, which a replay would not undo
+    if (ubatches.empty() || kv->has_tail()) {
+        return false;
+    }
+    replay_n.resize(ubatches.size(), { -1, 0 });
+    replay_n[i_cur] = { n_kv, n_kv_rows };
+    return true;
+}
+
+bool llama_kv_cache_context::replay_seek(uint32_t i) {
+    if (i >= replay_n.size() || replay_n[i].first < 0) {
+        return false;
+    }
+    i_cur     = i;
+    n_kv      = replay_n[i].first;
+    n_kv_rows = replay_n[i].second;
+    return true;
+}
+
 llama_memory_status llama_kv_cache_context::get_status() const {
     return status;
 }

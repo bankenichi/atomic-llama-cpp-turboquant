@@ -586,6 +586,24 @@ private:
     };
     host_timing host_t;
 
+    // fork (layer-major prompt order, Basalt port prefill row 4b): with LLAMA_PROMPT_LAYER_MAJOR=g (layers a group), a
+    // prompt batch of several ubatches (pieces) of a model that builds layer ranges (llama_model::supports_layer_range)
+    // runs group by group: each piece through layers [il_begin, il_end), the residual between groups kept in a boundary
+    // the MoE cache lends from its slots, so that a streamed expert goes up once a batch instead of once a piece. The
+    // memory applies each piece once (group 0) and replays it in the later groups (llama_memory_context_i::replay_seek)
+    struct layer_major {
+        int32_t       il_begin = 0;
+        int32_t       il_end   = -1;
+        uint32_t      piece    = 0;
+        ggml_tensor * boundary = nullptr;
+        bool          replay   = false; // process_ubatch: the memory context was sought to `piece`, not applied
+    };
+    layer_major lm_cur;
+    int32_t     lm_group = 0; // layers a group, 0: off
+    uint64_t    lm_batches = 0, lm_graphs = 0;
+    // runs the groups before the last of a prompt batch; false: the batch runs piece by piece (nothing was computed)
+    int lm_prefix(llama_memory_context_i * mctx, bool & used);
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 

@@ -302,6 +302,13 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Engagement: log `llama_moe_cache: prefill streaming: N graphs, … ring lends, … GiB uploaded`.
 - Doc: `docs/development/spec-auto-and-stream-prefetch.md`, `docs/moe-cache.md`.
 
+### prompt-layer-major — the layer-major prompt order (Basalt port prefill row 4b)
+- Hook table rows: 14 required (`LLAMA_PROMPT_LAYER_MAJOR`, `lm_prefix(` in `llama_context::decode`, `lm_cur.replay` in `process_ubatch`, `lm_cur.boundary` in `graph_params`; `lm_boundary` in `src/llama-graph.h` and both builders; `lm_expand_inputs(` in `src/llama-graph.cpp`; `replay_seek(` in `src/llama-memory.h` and the four memory contexts; `lm_begin(` in `src/llama-moe-cache.cpp`).
+- Opt-in `LLAMA_PROMPT_LAYER_MAJOR=g` with `--moe-stream` (qwen4exp without PLE, qwen35moe): a batch of P pieces runs the layers in groups of g, each group over every piece, so a layer's streamed experts are uploaded once a batch; the residual rows cross groups in a boundary tensor lent from the cache slots below the ring; the memory contexts save each piece's placement and return to it (`replay_save`, `replay_seek`). Falls back to the piece order when a check fails (PLE, taps, embeddings, MTP chain, non-causal, several sequences, a KV host tail, a small first piece).
+- Engagement: stderr `llama_context: layer-major prompt order: N pieces ...` with `LLAMA_HOST_TIMING=1`; the MoE cache's exit line counts the layer-major batches and the reused ring tickets.
+- Backends: CUDA (needs the streamed MoE cache). Tests: none on the CPU (the order needs the device stream); the KLD against the piece order is the check.
+- Doc: `docs/development/basalt-port.md` (Round K3, prefill row 4b).
+
 ### moe-profile — expert profiles (record and replay)
 - Hook table rows: 6 required.
 - Surface: `--moe-cache-profile`, `--moe-cache-profile-save`.

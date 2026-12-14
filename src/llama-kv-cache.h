@@ -591,6 +591,11 @@ public:
     const llama_ubatch & get_ubatch() const override;
     const llama_ubatch * get_ubatch_next() const override;
 
+    // fork (layer-major prompt): the KV length each ubatch's apply() derived
+    uint32_t n_ubatches() const override { return (uint32_t) ubatches.size(); }
+    bool replay_save() override;
+    bool replay_seek(uint32_t i) override;
+
     //
     // llama_kv_cache_context specific API
     //
@@ -702,4 +707,7 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // fork (layer-major prompt): n_kv and n_kv_rows of each applied ubatch
+    std::vector<std::pair<int32_t, uint32_t>> replay_n;
 };

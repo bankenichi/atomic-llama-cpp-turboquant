@@ -95,6 +95,8 @@ public:
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+    // fork (layer-major prompt): a layout saved after an earlier ubatch's apply(), put back for its replay
+    void kpool_layout_set(const kpool_layout & lay);
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -182,6 +184,10 @@ public:
     bool next()  override;
     bool apply() override;
 
+    // fork (layer-major prompt): the caches, the k-pool state and the k-pool layout of each ubatch
+    bool replay_save() override;
+    bool replay_seek(uint32_t i) override;
+
     //
     // llama_memory_hybrid_idx_context specific API
     //
@@ -236,4 +242,8 @@ private:
 
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+
+    // fork (layer-major prompt): kpool_st and the memory's layout after each ubatch's apply()
+    std::vector<std::unique_ptr<kpool_state>> replay_st;
+    std::vector<std::unique_ptr<llama_memory_hybrid_idx::kpool_layout>> replay_lay;
 };

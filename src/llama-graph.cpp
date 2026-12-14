@@ -1967,6 +1967,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    il_begin         (params.il_begin),
+    il_end           (params.il_end),
+    lm_piece         (params.lm_piece),
+    lm_boundary      (params.lm_boundary),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -1974,6 +1978,18 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     gf               (res->get_gf()) {
         res->set_params(params);
     }
+
+void llm_graph_context::lm_expand_inputs() const {
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx0); t != nullptr; t = ggml_get_next_tensor(ctx0, t)) {
+        if (!(t->flags & GGML_TENSOR_FLAG_INPUT) || t->op != GGML_OP_NONE || t->view_src != nullptr) {
+            continue;
+        }
+        if (strstr(t->name, "kq_mask") != nullptr || strstr(t->name, "kv_rows") != nullptr) {
+            continue;
+        }
+        ggml_build_forward_expand(gf, t);
+    }
+}
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (cb_func) {

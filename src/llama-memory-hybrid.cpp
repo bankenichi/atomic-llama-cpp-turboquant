@@ -270,6 +270,18 @@ bool llama_memory_hybrid_context::apply() {
     return res;
 }
 
+bool llama_memory_hybrid_context::replay_save() {
+    return ctx_attn->replay_save() && ctx_recr->replay_save();
+}
+
+bool llama_memory_hybrid_context::replay_seek(uint32_t i) {
+    if (!ctx_attn->replay_seek(i) || !ctx_recr->replay_seek(i)) {
+        return false;
+    }
+    i_next = i;
+    return true;
+}
+
 llama_memory_status llama_memory_hybrid_context::get_status() const {
     return status;
 }

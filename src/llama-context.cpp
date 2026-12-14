@@ -432,6 +432,17 @@ llama_context::llama_context(
         mtp_shape_graphs = atoi(e) != 0;  // fork (round K3, D3): see mtp_shape_graphs
     }
 
+    // fork (layer-major prompt order, Basalt port prefill row 4b): see lm_prefix; qwen4exp (without per-layer
+    // embeddings) and qwen35moe build layer ranges; the target context only
+    if (const char * e = getenv("LLAMA_PROMPT_LAYER_MAJOR"); e != nullptr && atoi(e) > 0) {
+        const bool range = (model.arch == LLM_ARCH_QWEN4EXP && hparams.ple_n_heads == 0) || model.arch == LLM_ARCH_QWEN35MOE;
+        if (range && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            lm_group = atoi(e);
+            LLAMA_LOG_INFO("%s: layer-major prompt order: groups of %d layers for the prompt batches of several ubatches "
+                "(LLAMA_PROMPT_LAYER_MAJOR)\n", __func__, lm_group);
+        }
+    }
+
     if (const char * e = getenv("LLAMA_HOST_TIMING"); e != nullptr && atoi(e) != 0) {
         host_t.on = true;
         host_t.every = atoi(e) > 1 ? atoi(e) : 0; // N > 1: the running totals every N decodes too (a decode loop)
@@ -798,6 +809,10 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     if (host_t.on && (host_t.n_ubatch > 0 || host_t.n_ubatch1 > 0)) {
         host_t.report();
+    }
+    if (lm_group > 0) {
+        LLAMA_LOG_INFO("%s: layer-major prompt order: %llu batches, %llu graphs before their last group\n", __func__,
+            (unsigned long long) lm_batches, (unsigned long long) lm_graphs);
     }
     for (auto & ev : nextn_ev) {
         if (ev) {
@@ -2594,7 +2609,8 @@ void llama_context::set_adapter_cvec_seq(llama_seq_id seq_id, bool enabled) {
 
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
-    if (mctx && !mctx->apply()) {
+    // layer-major prompt order: a replayed piece's memory state was put back by replay_seek
+    if (mctx && !lm_cur.replay && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
@@ -3024,6 +3040,120 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// fork (layer-major prompt order, Basalt port prefill row 4b): the groups of layers before the last one, for a prompt
+// batch of several pieces (ubatches). Group 0 applies each piece to the memory, keeps the state its apply derived
+// (replay_save) and writes the residual after its layers to the piece's rows of the boundary; each later group puts a
+// piece's state back (replay_seek) and runs its layers on those rows. The last group runs in decode's loop, which reads
+// the outputs. Returns 0 if the batch goes on: used, the prefix ran (the loop replays the pieces); else the batch runs
+// piece by piece, with lm_cur.replay set if its first piece is applied already (a memory that cannot replay). Any other
+// value: decode's error code.
+int llama_context::lm_prefix(llama_memory_context_i * mctx, bool & used) {
+    used   = false;
+    lm_cur = {};
+    if (lm_group <= 0 || !moe_cache || mctx == nullptr) {
+        return 0;
+    }
+    const int32_t  n_layer    = (int32_t) model.hparams.n_layer();
+    const uint32_t n_pieces   = mctx->n_ubatches();
+    const int64_t  stream_min = moe_cache->lm_stream_min();
+    bool taps = cparams.embeddings_layer_inp_dev || cparams.n_capture_layers > 0;
+    for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+        taps = taps || cparams.embeddings_layer_inp[il];
+    }
+    if (n_pieces < 2 || stream_min <= 0 || lm_group >= n_layer || cparams.embeddings || !cparams.causal_attn ||
+            cparams.mtp_chain_n > 0 || taps) {
+        return 0;
+    }
+    const llama_ubatch & u0 = mctx->get_ubatch();
+    if ((int64_t) u0.n_tokens < stream_min || u0.n_seqs_unq != 1) {
+        return 0;
+    }
+    const llama_seq_id seq0 = u0.seq_id[0][0];
+    const llama_pos    pos0 = u0.pos[0];
+
+    // the first piece's state decides whether this memory replays
+    if (!mctx->apply()) {
+        LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+        return -3;
+    }
+    if (!mctx->replay_save()) {
+        lm_cur.replay = true; // the loop takes the first piece as applied
+        return 0;
+    }
+
+    // the residual between layers: qwen4exp's hc streams, else one row
+    const int64_t width = (int64_t) model.hparams.n_embd*std::max<uint32_t>(1, model.hparams.dsv4_hc_mult);
+    ggml_tensor * boundary = moe_cache->lm_begin(width, cparams.n_ubatch, n_pieces);
+    if (boundary == nullptr) {
+        lm_cur.replay = true;
+        return 0;
+    }
+
+    const auto fail = [&](ggml_status status) -> int {
+        LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, seq0, pos0);
+        memory->seq_rm(seq0, pos0, -1);
+        lm_cur = {};
+        switch (status) {
+            case GGML_STATUS_ABORTED:      return  2;
+            case GGML_STATUS_ALLOC_FAILED: return -2;
+            default:                       return -3;
+        }
+    };
+
+    used = true;
+    lm_batches++;
+    const int64_t t_lm0 = host_t.on ? ggml_time_us() : 0;
+    const int32_t n_groups = (n_layer + lm_group - 1)/lm_group;
+    const llm_graph_type gtype = ctx_type_to_graph_type(cparams.ctx_type);
+    for (int32_t gi = 0; gi + 1 < n_groups; ++gi) {
+        for (uint32_t k = 0; k < n_pieces; ++k) {
+            if (gi == 0 && k > 0) {
+                // the next piece, applied by process_ubatch below and saved after
+                if (!mctx->next()) {
+                    return fail(GGML_STATUS_FAILED);
+                }
+            } else if (gi > 0 && !mctx->replay_seek(k)) {
+                LLAMA_LOG_ERROR("%s: the memory did not replay piece %u\n", __func__, k);
+                return fail(GGML_STATUS_FAILED);
+            }
+            const llama_ubatch & ubatch = mctx->get_ubatch();
+
+            lm_cur.il_begin = gi*lm_group;
+            lm_cur.il_end   = (gi + 1)*lm_group;
+            lm_cur.piece    = k;
+            lm_cur.boundary = boundary;
+            lm_cur.replay   = gi > 0 || k == 0; // piece 0 of group 0 was applied above
+            moe_cache->lm_piece(gi, k);
+            n_outputs = 0; // the graphs before the last group have no outputs
+
+            ggml_status status;
+            const auto * res = process_ubatch(ubatch, gtype, mctx, status);
+            if (!res) {
+                return fail(status);
+            }
+            if (gi == 0 && k > 0 && !mctx->replay_save()) {
+                LLAMA_LOG_ERROR("%s: the memory did not keep the state of piece %u\n", __func__, k);
+                return fail(GGML_STATUS_FAILED);
+            }
+            lm_graphs++;
+        }
+    }
+
+    if (host_t.on) {
+        fprintf(stderr, "llama_context: layer-major prompt order: %u pieces of up to %u tokens, %d groups of %d layers; "
+            "the groups before the last took %.1f ms to queue\n", n_pieces, cparams.n_ubatch, n_groups, lm_group,
+            (ggml_time_us() - t_lm0)/1000.0);
+    }
+
+    // the last group's layers, for the loop
+    lm_cur.il_begin = (n_groups - 1)*lm_group;
+    lm_cur.il_end   = -1;
+    lm_cur.piece    = 0;
+    lm_cur.boundary = boundary;
+    lm_cur.replay   = true;
+    return 0;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -3297,7 +3427,35 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         (host_one ? host_t.prep1_ms : host_t.prep_ms) += (ggml_time_us() - t_d0) / 1000.0;
     }
 
+    // fork (layer-major prompt order, Basalt port prefill row 4b): the groups before the last; the loop below runs the
+    // last group of each piece, its memory state put back (lm_prefix)
+    struct lm_reset {
+        llama_context & ctx;
+        ~lm_reset() {
+            ctx.lm_cur = {};
+            if (ctx.moe_cache) {
+                ctx.moe_cache->lm_end();
+            }
+        }
+    } lm_r { *this };
+    bool     lm_used  = false;
+    uint32_t lm_piece = 0;
+    if (const int ret = lm_prefix(mctx.get(), lm_used); ret != 0) {
+        return ret;
+    }
+    const int32_t lm_last_group = lm_used ? lm_cur.il_begin/lm_group : 0;
+
     do {
+        if (lm_used) {
+            if (!mctx->replay_seek(lm_piece)) {
+                LLAMA_LOG_ERROR("%s: the memory did not replay piece %u\n", __func__, lm_piece);
+                return -3;
+            }
+            lm_cur.piece = lm_piece;
+            moe_cache->lm_piece(lm_last_group, lm_piece);
+            lm_piece++;
+        }
+
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -3347,6 +3505,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         const int64_t t_po = host_on ? ggml_time_us() : 0; // LLAMA_HOST_TIMING: the outputs start
+        if (!lm_used) {
+            lm_cur.replay = false; // a first piece lm_prefix applied (a memory that cannot replay) is the only one
+        }
 
         if (chain_e) {
             // the per-step argmax rows, mapped to tokens in get_mtp_chain_ids()
@@ -4186,6 +4347,10 @@ llm_graph_params llama_context::graph_params(
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
+        /*.il_begin    =*/ lm_cur.il_begin,
+        /*.il_end      =*/ lm_cur.il_end,
+        /*.lm_piece    =*/ lm_cur.piece,
+        /*.lm_boundary =*/ lm_cur.boundary,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };

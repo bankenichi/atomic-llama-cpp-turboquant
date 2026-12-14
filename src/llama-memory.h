@@ -98,6 +98,14 @@ struct llama_memory_context_i {
     // does not say. Read only, to prepare its inputs early (a streamed table's rows, llama_model::prefetch_streamed)
     virtual const llama_ubatch * get_ubatch_next() const { return nullptr; }
 
+    // fork (layer-major prompt order, Basalt port prefill row 4b): a batch's ubatches run again after all of them were
+    // applied, each with the state its apply() derived. replay_save() keeps that state for the current ubatch, after
+    // apply(); replay_seek(i) makes ubatch i current again with it (the cells of the later ubatches stay placed, and the
+    // inputs read only cells of positions up to the ubatch's own). false: this memory cannot replay the batch.
+    virtual uint32_t n_ubatches() const { return 0; }
+    virtual bool replay_save() { return false; }
+    virtual bool replay_seek(uint32_t i) { (void) i; return false; }
+
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
 

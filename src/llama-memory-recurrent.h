@@ -200,6 +200,11 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    // fork (layer-major prompt): the cells and the slot each ubatch's find_slot() left
+    uint32_t n_ubatches() const override { return (uint32_t) ubatches.size(); }
+    bool replay_save() override;
+    bool replay_seek(uint32_t i) override;
+
     //
     // llama_memory_recurrent_context specific API
     //
@@ -238,4 +243,14 @@ private:
     //
 
     const bool is_full = false;
+
+    // fork (layer-major prompt): the memory's slot state after each ubatch's apply()
+    struct replay_state {
+        bool     set  = false;
+        uint32_t head = 0, used = 0, n = 0;
+        int32_t  rs_z = -1;
+        std::vector<llama_memory_recurrent::mem_cell> cells;
+        std::vector<uint32_t> rs_idx;
+    };
+    std::vector<replay_state> replay;
 };

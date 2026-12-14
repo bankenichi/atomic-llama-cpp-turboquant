@@ -1172,6 +1172,12 @@ its uploads, which the change does not touch. Decision: in place by default for 
 `LLAMA_MOE_STREAM_INPLACE=0`. What is left of the expert movement is the uploads (307 ms): every piece uploads its
 layers' uncached experts again; row 4b is the layer-major order with one upload an expert a prompt.
 
+### Round K3, prefill row 4b: the layer-major prompt order
+
+Basalt runs every piece of a prompt chunk through one layer before the next (`stream_all`), so each layer's experts cross the link once a chunk. The fork ran each 4,096-token piece through all 40 layers and uploaded a layer's uncached experts again for every piece (307 ms a 16k prompt after row 4a). With `LLAMA_PROMPT_LAYER_MAJOR=g` a batch of P pieces runs the layers in groups of g over every piece: group 0 applies each piece's memory slot and saves the placement, the later groups return to it, the residual rows cross groups in a boundary tensor of [width, n_ubatch, P] F32 lent from the cache slots below the ring (32 KiB a token on the pack, 4 x 2,048 F32), and the last group runs in `decode`'s loop with the outputs. The ring holds 2g entries; a group's experts are uploaded once and the later pieces reuse its tickets. The server's checkpoint cuts split a 16k prompt into calls of 12,313 + 4,096 + 4 tokens, so the row uses `-b 16384` (the first call in 4 pieces).
+
+Status: coded, opt-in, built; its run on the card is owed (the card is in use, 2026-12-14). The job measures the KLD against the piece order (expected 0) and 16k first, 16k warm and 64k for g = 2 and 4 against the piece order, twice each.
+
 ### Round K: the avenues ledger
 
 Targets (owner): prefill at 85 % of Basalt, decode at 90 %, and as close to Basalt as the avenues allow, with every

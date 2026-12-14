@@ -580,6 +580,48 @@ bool llama_memory_hybrid_idx_context::kpool_track() const {
     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();
 }
 
+void llama_memory_hybrid_idx::kpool_layout_set(const kpool_layout & lay) {
+    if (!kpool_lay) {
+        kpool_lay = std::make_unique<kpool_layout>();
+    }
+    *kpool_lay = lay;
+}
+
+// fork (layer-major prompt, Basalt port prefill row 4b): a ubatch's replay sees the k-pool layout and state its apply()
+// built, not the layout the later ubatches extended (their pools would be scored, and overflow the graph's pool count)
+bool llama_memory_hybrid_idx_context::replay_save() {
+    if (!llama_memory_hybrid_context::replay_save() || (ctx_idx && !ctx_idx->replay_save())) {
+        return false;
+    }
+    if (kpool_track()) {
+        if (!kpool_st || i_kpool != i_cur) {
+            return false;
+        }
+        const size_t n = std::max<size_t>(ns_ubatch.size(), i_cur + 1);
+        replay_st.resize(n);
+        replay_lay.resize(n);
+        replay_st[i_cur]  = std::make_unique<kpool_state>(*kpool_st);
+        replay_lay[i_cur] = std::make_unique<llama_memory_hybrid_idx::kpool_layout>(mem->kpool_layout_get());
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx_context::replay_seek(uint32_t i) {
+    if (!llama_memory_hybrid_context::replay_seek(i) || (ctx_idx && !ctx_idx->replay_seek(i))) {
+        return false;
+    }
+    i_cur = i;
+    if (kpool_track()) {
+        if (i >= replay_st.size() || !replay_st[i] || !replay_lay[i]) {
+            return false;
+        }
+        *kpool_st = *replay_st[i];
+        mem->kpool_layout_set(*replay_lay[i]);
+        i_kpool = i;
+    }
+    return true;
+}
+
 const llama_kv_cache_context * llama_memory_hybrid_idx_context::get_idx() const {
     return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
 }

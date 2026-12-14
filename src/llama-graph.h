@@ -1014,6 +1014,15 @@ struct llm_graph_params {
 
     uint32_t n_outputs;
 
+    // fork (layer-major prompt order, Basalt port prefill row 4b): the graph runs layers [il_begin, il_end) of the
+    // ubatch (il_end < 0: all). A range that starts after layer 0 reads the residual from lm_boundary, one that ends
+    // before the last layer writes it there and has no outputs; lm_boundary is [width, n_ubatch, n_pieces] on the
+    // device (llama_model::layer_boundary_width), lm_piece the ubatch's slice of it
+    int32_t       il_begin    = 0;
+    int32_t       il_end      = -1;
+    uint32_t      lm_piece    = 0;
+    ggml_tensor * lm_boundary = nullptr;
+
     llm_graph_cb cb;
 
     llm_graph_result * res;
@@ -1062,6 +1071,12 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        // fork (layer-major prompt): a range of layers, its piece of the boundary
+        if (il_begin != other.il_begin || il_end != other.il_end || lm_piece != other.lm_piece ||
+            lm_boundary != other.lm_boundary) {
             return false;
         }
 
@@ -1318,6 +1333,12 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
 
+    // fork (layer-major prompt order): see llm_graph_params::il_begin
+    const int32_t  il_begin;
+    const int32_t  il_end;
+    const uint32_t lm_piece;
+    ggml_tensor *  lm_boundary;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
@@ -1337,6 +1358,12 @@ struct llm_graph_context {
     // from the post-RoPE K). Use the result in place of cur, so the view has a consumer: a view that is a graph output
     // keeps its source allocated to the end of the graph. Without an eval callback: cur itself, the graph unchanged.
     ggml_tensor * cb_tag(ggml_tensor * cur, const char * name, int il) const;
+
+    // fork (layer-major prompt order, Basalt port prefill row 4b): a graph of a layer range may not read every input
+    // the memory and the builder made (the attention inputs in a range of recurrent layers); their set_input writes
+    // them unconditionally, so they join the graph as leaves and get allocated. The masks stay out: their set_input
+    // skips them unallocated, and filling them is most of the inputs' cost
+    void lm_expand_inputs() const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {

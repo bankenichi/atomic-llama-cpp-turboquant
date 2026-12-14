@@ -671,3 +671,17 @@ gdn-basalt-window	src/models/qwen4exp.cpp	(file)	cparams\.gdn_basalt	1	required
 gdn-basalt-window	tests/test-backend-ops.cpp	(file)	\bnew test_gdn_window\(	9	required	the window and commit against the CPU reference
 graph-mem-report	src/llama-context.cpp	sched_reserve	LLAMA_GRAPH_MEM_REPORT	1	required	diagnostic: the prompt graph's compute buffer peak and what is live at it (off unless set)
 graph-mem-report	src/llama-context.cpp	(file)	\bllama_graph_mem_report\(	2	required	
+prompt-layer-major	src/llama-context.cpp	(file)	\bLLAMA_PROMPT_LAYER_MAJOR\b	1	required	prefill row 4b: Basalt's layer-major prompt order (opt-in)
+prompt-layer-major	src/llama-context.cpp	decode	\blm_prefix\(	1	required	the groups before the last run before decode's loop
+prompt-layer-major	src/llama-context.cpp	process_ubatch	lm_cur\.replay	1	required	a replayed piece does not apply its slot again
+prompt-layer-major	src/llama-context.cpp	graph_params	lm_cur\.boundary	1	required	
+prompt-layer-major	src/llama-graph.h	(file)	\blm_boundary\b	2	required	
+prompt-layer-major	src/llama-graph.cpp	(file)	\blm_expand_inputs\(	1	required	
+prompt-layer-major	src/llama-memory.h	(file)	\breplay_seek\(	1	required	
+prompt-layer-major	src/llama-kv-cache.cpp	(file)	\breplay_seek\(	1	required	
+prompt-layer-major	src/llama-memory-recurrent.cpp	(file)	\breplay_seek\(	1	required	
+prompt-layer-major	src/llama-memory-hybrid.cpp	(file)	\breplay_seek\(	1	required	
+prompt-layer-major	src/llama-memory-hybrid-idx.cpp	(file)	\breplay_seek\(	1	required	
+prompt-layer-major	src/models/qwen4exp.cpp	(file)	\blm_boundary\b	2	required	the builder runs a layer range
+prompt-layer-major	src/models/qwen35moe.cpp	(file)	\blm_boundary\b	2	required	
+prompt-layer-major	src/llama-moe-cache.cpp	(file)	\blm_begin\(	1	required	the boundary rows lent from the cache slots below the ring
