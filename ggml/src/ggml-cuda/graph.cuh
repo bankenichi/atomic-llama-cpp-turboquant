@@ -52,6 +52,9 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    // fork (round K3, D3): calls in a row that captured the graph again because its properties changed (0 after a call
+    // without a change); below 3, a change is captured at once (ggml_backend_cuda_graph_compute)
+    int n_changed = 0;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {

@@ -504,6 +504,10 @@ mtp-shape-graphs	src/llama-context.cpp	llama_context::llama_context	LLAMA_MTP_SH
 mtp-shape-graphs	src/llama-context.cpp	llama_context::memory_update	for \(auto & \[key, e\] : mtp_chain_cache\)	1	required	a memory update drops the per-shape graphs' reuse too
 mtp-shape-graphs	src/llama-context.h	(file)	bool\s+mtp_shape_graphs	1	required	the switch's member
 mtp-shape-graphs	tests/test-mtp-chain.cpp	(file)	per-shape draft graphs	1	required	the loop's decodes against a context without them, bit for bit, and one build per row count
+cuda-graph-recapture	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_graph_compute	graph->n_changed < 3	1	required	a captured graph whose properties change is captured again at once (Basalt port D3, 2026-12-14)
+cuda-graph-recapture	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_graph_compute	GGML_CUDA_GRAPH_RECAPTURE	1	required	the switch, on by default
+cuda-graph-recapture	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_graph_compute	graph->n_changed\+\+	1	required	the changes in a row, counted
+cuda-graph-recapture	ggml/src/ggml-cuda/graph.cuh	(file)	int n_changed	1	required	the count's member
 moe-host-op	src/llama-moe-host.cpp	(file)	LLAMA_MOE_HOST_FULL_SPEED	1	required	Basalt's keep_full_speed for the hosted MoE's process, opt-in (no gain on the card; Basalt port D3, 2026-12-14)
 moe-host-op	common/common.h	(file)	\bmoe_host_op\b	1	required	
 host-register	src/llama-model-loader.cpp	llama_model_loader::load_all_data	pinned %\.2f MiB of mapped model memory	1	required	a warning, so that the pinned size shows by default; Task Manager counts it as shared GPU memory

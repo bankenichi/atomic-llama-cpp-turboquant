@@ -4179,11 +4179,26 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     }
                     use_cuda_graph = true;
                     cuda_graph_update_required = true;
+                    graph->n_changed = 0;
                 }
                 // else: properties changed or first call - execute directly (use_cuda_graph stays false)
             } else {
                 // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
+                // fork (round K3, D3): a captured graph whose properties change is captured again at once and its
+                // instances updated in place, as Basalt keeps its verify graph across steps: a verify whose KV view
+                // grew by a pad step (its K pool sometimes on the next verify) ran eagerly for one or two steps
+                // (17-31 ms more each on the tier64k conv) before two calls agreed. A graph that changed on 3 calls in
+                // a row without a stable launch between them falls back to the warmup (it changes from call to call).
+                // GGML_CUDA_GRAPH_RECAPTURE=0 keeps the warmup after every change
+                static const bool recapture = [] {
+                    const char * e = getenv("GGML_CUDA_GRAPH_RECAPTURE");
+                    return e == nullptr || atoi(e) != 0;
+                }();
+                if (properties_changed && recapture && graph->n_changed < 3 && !graph->instances.empty()) {
+                    use_cuda_graph = true;
+                    cuda_graph_update_required = true;
+                    graph->n_changed++;
+                } else if (properties_changed) {
                     // Properties changed - reset warmup, execute directly until stable again
                     graph->warmup_complete = false;
                     if (ggml_cuda_graph_debug_enabled()) {
@@ -4192,6 +4207,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 } else {
                     use_cuda_graph = true;
                     cuda_graph_update_required = graph->instances.empty();
+                    graph->n_changed = 0;
                 }
             }
         }

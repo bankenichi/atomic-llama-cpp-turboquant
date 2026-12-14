@@ -493,6 +493,15 @@ context's plain decodes of up to 16 rows now run on the per-shape entries the ch
 own), the entry swapped in until the ubatch's outputs are read (glue, on by default, `LLAMA_MTP_SHAPE_GRAPHS=0` keeps
 one graph; ledger row D3).
 
+Round K3, D3, the verify's CUDA graphs as the context grows: Basalt captures its verify graph once per window and keeps
+it, its attention reading the context's length from device memory (paged KV, `step_t`). The fork's verify graph holds
+the KV view's length, padded to 256 cells, so every 256 tokens the graph is rebuilt and ggml-cuda saw changed
+properties: it reset the graph's warmup and ran the verify eagerly until two calls agreed, one or two steps of 17-31 ms
+more each (graph-level trace, tier64k conv), then captured the 13 graphs. A captured graph whose properties change is
+now captured again at once and its instances updated in place; a graph that changed on 3 calls in a row falls back to
+the warmup (glue, on by default, `GGML_CUDA_GRAPH_RECAPTURE=0` keeps the warmup; ledger row D3). The capture step itself
+still costs 10-35 ms a growth (the graph's rebuild, 13 captures, about 10 instantiations where the update fails).
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -500,7 +509,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `host-timing`, `step-timing` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -553,6 +562,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `ggml/src/ggml-cuda/argmax.cu`, `tests/test-backend-ops.cpp` | `ggml_cuda_argmax`; `make_test_cases_eval` | `argmax_cluster_launch(src0_d`, `GGML_CUDA_ARGMAX_CLUSTER`; the 248,320 x 4 argmax case | Basalt's cluster argmax on rows of 32,768 values or more, and its test cases (port; ledger row D3) |
 | `src/llama-graph.cpp` / `.h`, `src/llama-context.cpp`, `src/llama-sampler.cpp`, `tests/test-backend-sampler.cpp` | `llm_graph_context::build_sampling`, `llm_graph_result::t_sampled_rows`, `llama_context::decode`, `llama_sampler_backend_greedy_lean`; `test_multi_output_greedy_token_only` | `llama_sampler_backend_greedy_lean(s->second)`, `LLAMA_SAMPLER_GREEDY_BATCH`, `t_sampled_rows`, `test_multi_output_greedy_token_only` | the lean greedy rows in one argmax and one copy, and their CPU test against a context without samplers (glue; ledger row D3) |
 | `src/llama-context.cpp` / `.h`, `tests/test-mtp-chain.cpp` | `llama_context::decode`, `llama_context::mtp_chain_entry_for`, `llama_context::llama_context`, `llama_context::memory_update`, `llama_context::mtp_shape_graphs`; the loop context against one without them | `mtp_chain_entry_for(ubatch.n_tokens, true)`, `ggml_backend_sched_set_deferred_host_uploads(e.sched.get(), true)`, `LLAMA_MTP_SHAPE_GRAPHS`, `for (auto & [key, e] : mtp_chain_cache)`, `mtp_shape_graphs`, `per-shape draft graphs` | an MTP draft context's plain decodes on one graph per row count, and their CPU test (glue; ledger row D3) |
+| `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/graph.cuh` | `ggml_backend_cuda_graph_compute`, `ggml_cuda_graph::n_changed` | `graph->n_changed < 3`, `GGML_CUDA_GRAPH_RECAPTURE`, `graph->n_changed++`, `int n_changed` | a captured graph whose properties change is captured again at once instead of running eagerly through a new warmup (glue; ledger row D3) |
 | `src/llama-moe-host.cpp` | the host thread's constructor | `LLAMA_MOE_HOST_FULL_SPEED` | Basalt's `keep_full_speed` (`src/platform/system.cpp`, called by its CLI startup, `program/cli/startup.cpp`): the process opts out of Windows' power throttling when the CPU expert pool starts (glue, opt-in: no gain on the card, and Basalt's serve mode returns before the call; ledger row D3) |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `gguf_layout` | `test_moe_blob` over a GGUF model's three expert tensors |
 | `ggml/src/ggml-cuda/batch-copy.cu` | `ggml_cuda_copy_tensor_n` | `ggml_cuda_staged_copy_n` | batched copies through the page-locked staging buffer (`pinned-staging.cu`, glue, off unless `GGML_CUDA_STAGED_COPY_MIB` is set; ledger row P13) |
