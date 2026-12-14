@@ -3415,6 +3415,11 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
+        // fork: the bytes between type and buffer are padding. ggml_new_tensor_impl assigns a compound literal, which MSVC
+        // builds on the stack, so they hold whatever the stack held: a rebuilt but identical graph then compares as
+        // changed and its CUDA graph is captured again (measured: the MTP draft graph, every other step)
+        static_assert(offsetof(ggml_tensor, buffer) >= sizeof(enum ggml_type), "ggml_tensor layout");
+        memset((char *) &prop.node + sizeof(enum ggml_type), 0, offsetof(ggml_tensor, buffer) - sizeof(enum ggml_type));
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {

@@ -421,7 +421,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `host-timing`, `step-timing` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `host-timing`, `step-timing` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -447,6 +447,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/models/qwen4exp.cpp` | MTP tensors | `LLM_TENSOR_NEXTN_DRAFT_HEAD_IDS` | the draft vocabulary |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `test_mul_mat_i8_rows`, `test_moe_blob`, `test_factor_experts` | the kernels against the CPU |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | includes | `#include "ggml-cuda/basalt-gdn.cuh"` | the GDN prompt chain glue |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_update_required` | `offsetof(ggml_tensor, buffer) - sizeof(enum ggml_type)` | the padding after `type` is zeroed in the copied node before the property compare, so a rebuilt but identical graph keeps its CUDA graph (fork fix; ledger row D3) |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_evaluate_and_capture` | `ggml_cuda_basalt_gdn_reset` | clears a pending chain before each graph |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_graph_evaluate_and_capture` | `ggml_cuda_basalt_gdn_take`, `ggml_cuda_basalt_gdn_begin` | records a chain at its CONCAT, runs it at its last node, skips its other nodes |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_graph_optimize` | `ggml_cuda_basalt_gdn_add_alloc_deps` | keeps the chain's inputs allocated until its last node |
