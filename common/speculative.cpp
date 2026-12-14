@@ -5574,6 +5574,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
     }
 
+    // --spec-draft-cum is read only by the MTP drafter: say so instead of ignoring it silently
+    if (params.draft.draft_cum) {
+        for (const common_speculative_config & config : configs) {
+            if (config.type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                LOG_WRN("%s: --spec-draft-cum applies only to draft-mtp; '%s' ignores it\n", __func__,
+                        common_speculative_type_to_str(config.type).c_str());
+            }
+        }
+    }
+
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
 
     for (const common_speculative_config & config : configs) {

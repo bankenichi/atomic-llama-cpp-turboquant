@@ -469,18 +469,24 @@ draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\]\.accept\(n_accepted, is_other\)	1	required	each verified window moves the request's threshold, unless it was another drafter's (review of round K, S3)
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum_discard\((0|seq_id)\);	2	required	a window dropped before verification (fewer than n_min drafts, loop and chain) is not observed (review of round K, S3)
 draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\] = cum_fresh\(\);	1	required	begin(): a new request starts from the base threshold (review of round K, M4)
+draft-cum	common/speculative.cpp	common_speculative_init	--spec-draft-cum applies only to draft-mtp	1	required	a drafter other than draft-mtp says it ignores the switch (review of round K, M5)
 draft-cum	common/common.h	common_params_speculative_draft	\bdraft_cum\b	1	required	the switch, off by default
 draft-cum	common/arg.cpp	(file)	--spec-draft-cum	1	required	the flag
 draft-cum	tests/CMakeLists.txt	(file)	test-draft-cum	1	required	the rule's CPU test
 basalt-experts	tests/CMakeLists.txt	(file)	test-basalt-mmq-prompt	1	required	the CPU test of the MMQ prompt walk's decision, plan and scales (GGML_CUDA_BASALT_ON=mmqprompt; Basalt port design c, 2026-12-13)
 basalt-experts	tests/test-backend-ops.cpp	make_test_cases_eval	\bgguf_layout\b	1	required	test_moe_blob over a GGUF model's three expert tensors (the MMQ prompt walk's third layout)
+basalt-experts	ggml/src/ggml-cuda/basalt-experts.cu	(file)	\bbasalt_experts_mmq\(ctx, q\);	1	required	the opt-in dispatch of a prompt chunk to Basalt's MMQ walk (design c; review of round K, M4: the file is the fork's own, the row keeps the call)
 moe-stream	tests/CMakeLists.txt	(file)	test-moe-cache-loan	1	required	the CPU test of the ring's loan rules: the trades before a lend, the refill after it, the loan's size (Basalt port design d, 2026-12-13)
 moe-stream	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_LOAN_REFILL	1	required	the opt-in trade-and-refill around the ring's lend (design d)
+moe-stream	src/llama-moe-cache.cpp	(file)	\btrade_loan\(g, stream_ring0\(g\)\)	1	required	stream_begin trades the lent slots' residents before the lend (review of round K, M4: the switch alone passed the row)
+moe-stream	src/llama-moe-cache.cpp	(file)	\brefill_loan\(g\);	1	required	the refill of the lent slots after the prompt (review of round K, M4)
 moe-stream	src/basalt/CMakeLists.txt	(file)	serve/loan_moves\.cpp	1	required	Basalt's loan rules compiled into llama-basalt-port
 basalt-build	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml-basalt-prompt-attn	1	required	design b: Basalt's QSA prompt attention compiled, not linked (the link check takes it)
 host-timing	src/llama-context.cpp	(file)	LLAMA_HOST_TIMING	1	required	the switch of P9's host-time split (Basalt port design a, 2026-12-13)
 host-timing	src/llama-context.cpp	llama_context::process_ubatch	host_t\.	1	required	the phases of a ubatch of more than one token
 host-timing	src/llama-context.cpp	(file)	host_t\.prep_ms	1	required	the batch's preparation in decode
+host-timing	src/llama-context.cpp	llama_context::~llama_context	host_t\.report\(\);	1	required	the split is logged when the context is freed (review of round K, M4)
+host-timing	src/llama-context.cpp	(file)	batch_inp\.tokens\.size\(\) >= 64\) \{	1	required	the running totals after each prompt-sized batch (the server is ended by TerminateProcess, so the destructor's line never prints)
 host-timing	src/llama-context.h	(file)	struct host_timing	1	required	
 mtp-nextn	src/models/qwen35.cpp	(file)	build_inp_embd_state\(inp\.get\(\), hparams\.n_embd\)	2	required	the single-step graph and the chain take the hidden rows as the state embedding (the chain aborted on every decode while it asserted the input embeddings; fixed 2026-12-13)
 mtp-nextn	src/models/qwen35.cpp	llama_model_qwen35::graph_mtp::build_chain	mtp_chain_top	1	required	each chain step's top logits for the host-side cut (Basalt port design e)

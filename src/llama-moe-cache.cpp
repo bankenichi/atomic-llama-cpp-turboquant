@@ -46,6 +46,10 @@
 #include <io.h>
 #endif
 
+// the residency table and Basalt's loan rules (llama-moe-cache-lru.h), used by name in this file only
+using llama_moe::moe_cache_lru;
+namespace llama_moe_loan = llama_moe::loan;
+
 namespace {
 
 using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;

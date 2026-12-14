@@ -11,6 +11,9 @@
 #include <cstdio>
 #include <vector>
 
+using llama_moe::moe_cache_lru;
+namespace llama_moe_loan = llama_moe::loan;
+
 static int g_failures = 0;
 
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); g_failures++; } } while (0)

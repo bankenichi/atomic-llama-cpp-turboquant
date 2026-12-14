@@ -2125,8 +2125,11 @@ llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_t
 void llama_context::host_timing::report() const {
     const double nu = n_ubatch > 0 ? n_ubatch : 1;
     const double nd = n_decode > 0 ? n_decode : 1;
+    // the buckets as process_ubatch takes them: "graph reset and build" is the result's and the scheduler's reset and
+    // the graph build (nothing when the graph is reused); "reuse check or allocation" is can_reuse for a reused graph,
+    // else the scheduler's allocation
     LLAMA_LOG_INFO("llama_context: host timing (LLAMA_HOST_TIMING): %d ubatches of more than one token in %d decodes; "
-        "per decode: batch preparation %.2f ms; per ubatch: graph build %.2f ms (%d reused), scheduler reset and "
+        "per decode: batch preparation %.2f ms; per ubatch: graph reset and build %.2f ms (%d reused), reuse check or "
         "allocation %.2f ms, inputs %.2f ms, compute call %.2f ms, outputs %.2f ms\n",
         n_ubatch, n_decode, prep_ms/nd, build_ms/nu, n_reused, alloc_ms/nu, set_ms/nu, compute_ms/nu, out_ms/nu);
 }
@@ -2411,8 +2414,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool chain_stats = chain_stats_on && cparams.mtp_chain_n > 0;
     const int64_t t_cs0 = chain_stats ? ggml_time_us() : 0;
 
-    // LLAMA_HOST_TIMING (fork): the phases of a ubatch of more than one token
-    const bool host_on = host_t.on && ubatch.n_tokens > 1;
+    // LLAMA_HOST_TIMING (fork): the phases of a decode's ubatch of more than one token (the encoder's are not counted:
+    // the per-decode parts would not match the per-ubatch ones)
+    const bool host_on = host_t.on && ubatch.n_tokens > 1 && gtype != LLM_GRAPH_TYPE_ENCODER;
     const int64_t t_h0 = host_on ? ggml_time_us() : 0;
     int64_t t_hb = t_h0; // after the graph build
 
@@ -3322,6 +3326,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    // LLAMA_HOST_TIMING: the running totals after each prompt-sized batch too (64 tokens or more, so drafting's verify
+    // batches do not print): a server ended with TerminateProcess never runs the destructor, and the tools' logs stop
+    // at exit before it
+    if (host_on && batch_inp.tokens.size() >= 64) {
+        host_t.report();
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);

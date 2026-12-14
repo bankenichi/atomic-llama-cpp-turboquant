@@ -13,7 +13,10 @@
 #include <cstdint>
 #include <vector>
 
-namespace llama_moe_loan = basalt::models::qwen4exp::serve;
+// in a namespace of its own (review of round K, M10): the includers say which names they use
+namespace llama_moe {
+
+namespace loan = basalt::models::qwen4exp::serve;
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
@@ -44,7 +47,7 @@ struct moe_cache_lru {
     int32_t n_lent   = 0;
 
     // the entries (key, slot) the last lend() took out of the cache, for refill()
-    std::vector<llama_moe_loan::LentEntry> lent;
+    std::vector<loan::LentEntry> lent;
 
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
@@ -191,7 +194,7 @@ struct moe_cache_lru {
     // decayed CRF as the recent routing; every expert has its copy in host memory, and no loan is out). The table takes
     // the trades at once: the caller copies each hot expert's bytes from slot `from` to slot `to` before the lend. The
     // cold expert needs no copy, its new slot is lent and refill() brings it back after the prompt.
-    void trade_before_lend(int32_t first, std::vector<llama_moe_loan::RoutedTrade> & out) {
+    void trade_before_lend(int32_t first, std::vector<loan::RoutedTrade> & out) {
         GGML_ASSERT(n_lent == 0 && 0 <= first && first <= n_slots);
         out.clear();
         std::vector<float>   use(n_expert);
@@ -213,9 +216,9 @@ struct moe_cache_lru {
                 continue;
             }
             const size_t n0 = out.size();
-            llama_moe_loan::plan_routed_trades(use.data(), slot.data(), in_ram.data(), nullptr, n_expert, first, out);
+            loan::plan_routed_trades(use.data(), slot.data(), in_ram.data(), nullptr, n_expert, first, out);
             for (size_t i = n0; i < out.size(); ++i) {
-                const llama_moe_loan::RoutedTrade & t = out[i];
+                const loan::RoutedTrade & t = out[i];
                 const int32_t kh = make_key(il, t.hot);
                 const int32_t kc = make_key(il, t.cold);
                 key_of[t.to]   = kh;
@@ -232,11 +235,11 @@ struct moe_cache_lru {
     // loan's return (order_loan_return; the fork has no routing histogram, and the rank by decayed CRF stands in for
     // Basalt's profile rank, so the most used experts come back first). An entry whose expert entered another slot
     // during the loan, or whose slot holds an expert again, is skipped. Returns the entries put back, in that order,
-    // for the caller's uploads: in batches of llama_moe_loan::kLoanReturnBatch, each slot readable once its batch has
+    // for the caller's uploads: in batches of loan::kLoanReturnBatch, each slot readable once its batch has
     // landed, as Basalt publishes a loan's return.
-    std::vector<llama_moe_loan::LentEntry> refill() {
+    std::vector<loan::LentEntry> refill() {
         GGML_ASSERT(n_lent == 0);
-        std::vector<llama_moe_loan::LentEntry> entries;
+        std::vector<loan::LentEntry> entries;
         entries.swap(lent);
         if (entries.empty()) {
             return entries;
@@ -253,7 +256,7 @@ struct moe_cache_lru {
         for (size_t i = 0; i < by_use.size(); ++i) {
             rank[by_use[i].second] = (int32_t) i;
         }
-        llama_moe_loan::order_loan_return(entries, {}, rank);
+        loan::order_loan_return(entries, {}, rank);
 
         size_t kept = 0;
         for (const auto & x : entries) {
@@ -484,3 +487,5 @@ struct moe_cache_lru {
         return true;
     }
 };
+
+} // namespace llama_moe

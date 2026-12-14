@@ -354,6 +354,11 @@ lent slots are refilled after the prompt. Basalt keeps these rules in plain func
 the fork's MoE cache calls them on its own residency table (`src/llama-moe-cache-lru.h`). `shared_names.hpp` comes
 along because `loan_moves.hpp` includes it.
 
+The size of a loan is glue, not a copy: `moe_cache_lru::loan_first` in `src/llama-moe-cache-lru.h` follows
+`QfnEngine::loan_plan` (`src/models/qwen4exp/serve/memory.cpp`) without its auto mode, and differs in one place: when
+not even 256 tokens' slots fit beside the live slots kept, it returns -1 and chunk 0 (no loan), where Basalt lends what
+it can and leaves the refusal to its caller.
+
 | Fork file | Basalt file | Changes |
 |---|---|---|
 | `include/basalt/models/qwen4exp/shared_names.hpp` | `include/basalt/models/qwen4exp/shared_names.hpp` | none |
@@ -417,7 +422,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `ggml/src/ggml-cuda/common.cuh` | `struct ggml_backend_cuda_context` | `basalt_gdn` | the chain recorded for the graph being evaluated |
 | `tests/test-backend-ops.cpp` | `struct test_gdn_prompt`, `make_test_cases_eval` | `GDN_PROMPT` | the chain against the CPU |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_graph_compute` | `ggml_cuda_stream_plan_log` | the multi-stream plan of each distinct graph, built and checked against the allocator's placement before launch (`stream-plan.hpp` / `.cu`, glue, off unless `GGML_CUDA_STREAM_PLAN=1`; logs only in this step; design a) |
-| `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the draft loop, the chain's cut, `begin`, `accept` | `cum`, `cum_discard`, `common_mtp_cum_seq` (`common/speculative-mtp-rule.h`), `DraftCumAdapt` | with `--spec-draft-cum`, an MTP draft stops by Basalt's cumulative rule instead of `p_min`, and each verified window moves the request's threshold; a window verified for another drafter (`is_other`) or dropped before verification is not observed (design e; review of round K, S3) |
+| `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the draft loop, the chain's cut, `begin`, `accept`; `common_speculative_init` | `cum`, `cum_discard`, `common_mtp_cum_seq` (`common/speculative-mtp-rule.h`), `DraftCumAdapt` | with `--spec-draft-cum`, an MTP draft stops by Basalt's cumulative rule instead of `p_min`, and each verified window moves the request's threshold; a window verified for another drafter (`is_other`) or dropped before verification is not observed (design e; review of round K, S3); a drafter other than draft-mtp logs that it ignores the switch (review M5) |
 | `common/common.h`, `common/arg.cpp` | `common_params_speculative_draft`, flags | `draft_cum`, `--spec-draft-cum` | the switch, off by default |
 | `tests/CMakeLists.txt` | file | `test-draft-cum` | the rule's CPU test |
 | `src/models/qwen35.cpp`, `src/llama-context.cpp`, `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-ext.h` | `graph_mtp::build_chain`, the chain's readback, `allow_reuse`, the API | `mtp_chain_top`, `mtp_chain_top_k`, `llama_set_mtp_chain_top_k` | the chained draft also outputs each step's top 10 logits when the driver asks for them (design e, (1): the host-side cut) |
@@ -425,7 +430,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `tests/CMakeLists.txt`, `tests/test-llama-archs.cpp` | file, `mtp_arch` | `test-mtp-chain`, `LLM_ARCH_QWEN35` | the chain against one decode per draft on a random Qwen3.5 MTP model, on the CPU |
 | `tests/CMakeLists.txt` | file | `test-basalt-mmq-prompt` | the MMQ prompt walk's CPU test (decision, plan, scales) |
 | `tests/CMakeLists.txt` | file | `test-moe-cache-loan` | the loan rules' CPU test on the MoE cache's residency table (trades, refill, the loan's size; design d) |
-| `src/llama-context.cpp`, `src/llama-context.h` | `llama_context::llama_context`, `~llama_context`, `process_ubatch`, `decode`; `struct host_timing` | `LLAMA_HOST_TIMING`, `host_t` | the main thread's time per ubatch by phase, logged when the context is freed (fork addition, off unless `LLAMA_HOST_TIMING=1`; ledger row P9, design a) |
+| `src/llama-context.cpp`, `src/llama-context.h` | `llama_context::llama_context`, `~llama_context`, `process_ubatch`, `decode`; `struct host_timing` | `LLAMA_HOST_TIMING`, `host_t` | the main thread's time per ubatch by phase, logged after each batch of 64 tokens or more and when the context is freed (fork addition, off unless `LLAMA_HOST_TIMING=1`; ledger row P9, design a) |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `gguf_layout` | `test_moe_blob` over a GGUF model's three expert tensors |
 | `ggml/src/ggml-cuda/batch-copy.cu` | `ggml_cuda_copy_tensor_n` | `ggml_cuda_staged_copy_n` | batched copies through the page-locked staging buffer (`pinned-staging.cu`, glue, off unless `GGML_CUDA_STAGED_COPY_MIB` is set; ledger row P13) |
 

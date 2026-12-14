@@ -82,8 +82,8 @@ fixture did not show this. Making it the default belongs with the bus budget in 
 Windows' Task Manager shows the locked mapping as the process's "Shared GPU memory" (about 28 GB during the page-locked
 speed runs, with the card peak at 14.3-14.5 GB and normal speed). It is host memory the driver can read directly, not
 device memory spilled to the host. The loader reports the pinned size as a warning, so that it shows at the default
-verbosity, and the bench harness records it per row beside the card peak; the exact figure on the pack is in the list
-of deferred GPU runs below.
+verbosity, and the bench harness records it per row beside the card peak. On the pack (2026-12-13, build ecad17894):
+28,785.89 MiB of the retained mapping page-locked.
 
 ## Measurements
 
@@ -1048,14 +1048,36 @@ on the compute stream without the blocking wait (point 3), and the synchronizati
 that its edges can replace. The side-branch launch (point 1 on several streams) is written only if the stream-plan log
 on the card shows regions whose size pays for the events (its run is in the deferred table).
 
+*The plan's log on the card (2026-12-13, build ecad17894, `-lv 4`).* The prompt graph at 4,096 tokens (5,872 to 5,936
+nodes, one CUDA split): 41 or 42 regions, 42 or 43 nodes on side streams, 125 to 204 edges, 3 conflicts found and
+edged by the safety rule. A decode step with the hosted MoE op runs as per-layer CUDA splits of 116 to 174 nodes: 2
+regions and 5 side nodes each, no conflicts; the MTP step's whole graph (7,288 nodes) is like the prompt's, 41 regions
+and 43 side nodes. About one small branch a layer, under 1 % of the nodes, can leave the main stream: too little to
+pay for two events a region, so the side-branch launch stays unwritten and step 2 (P14 and the synchronizations) is
+the scheduler's next step, as ruled.
+
+*`GGML_CUDA_GRAPH_OPT=1` on the card (2026-12-13, build ff7d0d9fb, alternating, two launches each).* Upstream's
+reordering acts only inside a captured CUDA graph. The prompt graphs are not captured (the P13 trace shows no graph
+launch in the 16k prompt), so on the prefill row it cannot act: 16k at 4,580 / 4,615 tok/s against 4,678 / 4,651
+unset, inside the two launches' spread. The decode steps are captured (12 graph launches a token in the same trace);
+on the decode row (MTP, `--spec-draft-auto`, 256 tokens) it gives 91.8 / 96.9 tok/s against 90.1 / 97.2 unset, steps
+of 24.1 / 25.2 ms against 24.9 / 24.4. No effect on either; it stays off. (The decode texts at temperature 0 differ
+between two launches of the same row, so a text comparison cannot judge a switch on this row.)
+
 **P9's host work, split by phase.** The 113 ms of host work outside CUDA calls per 16k prompt is measured by function
 before anything is changed for it: `LLAMA_HOST_TIMING=1` (fork addition in `llama-context.cpp`, opt-in, not measured)
-logs, when the context is freed, the main thread's time per ubatch of more than one token in six parts: the batch's
-preparation in `decode` (up to its first ubatch, with the scheduler's reserve), graph build, the scheduler's reset and
-allocation, the inputs (with the streamed table's prefetch), the compute call, and the outputs after it. Graph build,
-allocation and preparation make no CUDA calls, so their times are host work as they stand; for the compute call and
-the inputs the trace's CUDA-call time inside them is taken off. The streamer thread's own issue time is in its exit
-log line ("ms per layer issuing"). The change goes to the largest part once the run gives it.
+logs, after each batch of 64 tokens or more and when the context is freed, the running totals of the main thread's time
+per decode ubatch of more than one token in six parts (the per-batch line was added after the first run on the card
+printed nothing: the bench ends llama-server with `TerminateProcess`, so the destructor never runs, and
+`llama-perplexity`'s log stops before its context is freed): the
+batch's preparation in `decode` (up to its first ubatch, with the scheduler's reserve), the graph's reset and build
+(the result's and the scheduler's reset, then the build; nothing when the graph is reused), the reuse check or the
+scheduler's allocation (`can_reuse` for a reused graph, else the allocation), the inputs (with the streamed table's
+prefetch), the compute call, and the outputs after it (corrected after the review of round K, M1; encoder ubatches are
+not counted, M2). Any of the six parts can make CUDA calls (the preparation waits on events and initialises the
+memory's batch, an allocation for a changed graph can allocate device memory), so the trace's CUDA-call time inside
+each part is taken off all six (review M3). The streamer thread's own issue time is in its exit log line ("ms per
+layer issuing"). The change goes to the largest part once the run gives it.
 
 **Measurements** (deferred rows): `GGML_CUDA_GRAPH_OPT=1` alone on the pack; the plan on and off: wall, kernel sum,
 launches per ubatch, the idle breakdown of P9, prefill at 16k and 64k, KLD identical. CPU test: plan construction and
@@ -1195,6 +1217,32 @@ in the tree and compiled since round K0 (target `ggml-basalt-mmq`); what is new 
   turns capture off for MUL_MAT_ID only where its own path synchronizes), and ggml-cuda captures in relaxed mode, which
   allows both; the run on the card checks for capture errors.
 
+**Results on the card (2026-12-13, build ff7d0d9fb, after the review's S1 and S2).** `test-backend-ops -o MOE_BLOB`:
+130/130 by default, 130/130 with `mmqprompt` (the walk runs the MXFP4 17-token case; the 1,023-token NVFP4 case asks 4
+bits and stays on ggml-cuda, as it should), 130/130 with a 1 MiB pool cap (`mmqprompt-skip pool` on the 1,024-token
+case). KLD on the pack, 2 chunks of 4,096 tokens, against the default (ggml-cuda's MMQ, 8-bit activations):
+
+| Prompt experts | Mean KLD | 99.9 % KLD | Same top | Mean ln(PPL ratio) |
+|---|---:|---:|---:|---:|
+| ggml-cuda's MMQ again (yardstick) | 0 | 0 | 100 % | 0 |
+| The pack's floor (ggml-cuda alone at ubatch 2,048 / 1,024, K2) | 0.0193 / 0.0191 | 0.451 / 0.521 | 94.90 / 94.24 % | |
+| `mmqprompt` (one piece of 4,096) | 0.0171 | 0.602 | 94.31 % | 0.0035 ± 0.0038 |
+| `mmqprompt` under a 160 MiB pool cap (two pieces of 2,048) | 0.0171 | 0.602 | 94.31 % | 0.0035 ± 0.0038 |
+| `a4prompt` (Basalt's FP4 activations, for comparison) | 0.0588 | 1.998 | 90.03 % | 0.0088 ± 0.0066 |
+
+The walk sits on the floor, and the pieces do not change a digit (S1's claim). Prefill on the best row (ub 4,096,
+`--moe-stream`, `--moe-host-op`, page-locked, cache 8,000 MiB), alternating, two launches each, no build running:
+
+| Prompt experts | 16k tok/s | 64k tok/s | Card peak MiB |
+|---|---:|---:|---:|
+| ggml-cuda's MMQ (default) | 4,501 / 4,693 | 4,447 / 4,437 | 14,304 / 14,397 |
+| `mmqprompt` | 4,348 / 4,388 | 4,152 / 4,219 | 14,554 / 14,397 |
+
+`mmqprompt` is 5 % slower at 16k and 6 % at 64k. At 4,096 tokens an expert gets 128 rows on average (8 of 256 experts
+a token), and Basalt's walk is laid out for its 16k chunk (512 rows an expert), so the width may be what it lacks:
+**it stays opt-in**, and the measurement that decides it again is at a 16k ubatch, with design d (the expert ms per
+ubatch were not split out in this run: `GGML_CUDA_BASALT_LOG=1` prints the dispatch, not times).
+
 #### d. Chunking with slot lending
 
 **Basalt.** A prompt runs in chunks of `chunk_len(at)` tokens (`run.hpp`: the chunk size, except a shorter first chunk
@@ -1294,10 +1342,38 @@ index, the threshold's movement, the CPU-bytes scale and the cost-aware rule aga
 yet: the calibration of a GGUF head's table, the device-side stop (round C), the cost-aware rule's caller.
 
 **Risks.** The MTP table was tuned for Basalt's drafter on the pack; on another head it proposes too few or too many
-drafts until calibrated. Outputs stay exact (only what is proposed changes).
+drafts until calibrated. Tokens are target-verified; texts are not guaranteed bit-identical across window sizes (the
+verify batch's width changes the products' numerics, so a near-tie can flip, as with `--spec-draft-auto`; review of
+round K, M7, and the run below: at temperature 0 each policy gave its own text). The bin tables were measured with
+greedy drafting: under a sampled draft (temperature above 0 in the draft sampler) the rule still reads the top
+candidate's probability, as `p_min` does, though the sampled draft may be another token, so the bins say less there
+(review M9).
 
 **Measurements.** Tokens accepted per step and decode tok/s on the conv fixture: rule on and off, beside
 `--spec-draft-auto`, one column each (D2, D3).
+
+**Results on the card (2026-12-13, build ecad17894).** The pack's MTP head (`draft-mtp`, `--spec-draft-n-max 3`) on the
+doc's best decode row (ub 512, `--moe-host-op`, experts on the host, cache 8,000 MiB, q8_0 KV), Basalt's conv fixture
+at temperature 0, one greedy request of up to 1,200 tokens per server, `LLAMA_MTP_DRAFT_TIMING=1`:
+
+| Policy | Tokens | tok/s | Steps | Tokens per step | Drafts per step | Accepted | Step ms | Draft ms per step | Draft decodes per step | ms per draft decode |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3 drafts, no stop (`p_min` 0) | 1,200 | 129.6 | 459 | 2.61 | 2.99 | 54 % | 20.2 | 5.49 | 3.00 | 1.83 |
+| `--spec-draft-auto` (today's daily-driver row) | 1,132 | 128.3 | 424 | 2.67 | 2.70 | 62 % | 20.8 | 5.52 | 2.93 | 1.89 |
+| `--spec-draft-cum` | 1,200 | 113.2 | 484 | 2.48 | 2.07 | 72 % | 21.9 | 4.43 | 2.62 | 1.69 |
+| `--spec-draft-cum` with `--spec-draft-auto` | 1,117 | 121.7 | 640 | 1.75 | 0.92 | 81 % | 14.3 | 1.96 | 1.08 | 1.81 |
+
+Each policy produced its own text (the four agree only up to a near-tie; see Risks), so the steps' expert traffic
+differs and single runs resolve only large gaps. Read: (D2) Basalt's MTP table cuts the drafts by a third at higher
+acceptance, but tokens per step fall and decode is 13 % slower than three fixed drafts; with the auto tuner the two
+rules settle on one draft a step (the tuner's histogram: 620 of 639 windows at length 1), 6 % slower. The table is
+calibrated for Basalt's drafter and kernels, not the fork's; `--spec-draft-cum` stays opt-in, and a table measured on
+the fork's head (the calibration tool, not written) is what it would need. (D3) A draft costs about 1.8 ms, nearly
+all of it inside `llama_decode` (1.5 to 1.6 ms of the draft call's "decode" phase against 0.1 ms of wait and readback
+per draft): the draft graph's compute itself, with its routed experts on the hosted op, not host syncs between
+drafts. Three drafts are 27 % of a step. A `qwen4exp` chain graph would save the 0.1 ms of wait per draft and the
+launches, not the 1.5 ms; the draft's own compute is the part to cut, so the chain graph for `qwen4exp` is not
+written on this evidence.
 
 **What a draft costs (D3).** The rule decides which drafts are kept; what each one costs is a separate gap.
 
@@ -1382,6 +1458,15 @@ Risk: the extra host copy (63 MiB at host memory speed, 3 to 6 ms) may eat most 
 decides. If it does, the other way is a page-locked allocator for the server's checkpoint vectors (upstream-owned server
 code, registered once per checkpoint slot), which saves both the registration and the host copy.
 
+*Measured (2026-12-13, build ff7d0d9fb, nsys, best prefill row, one 16k prompt):* without staging the prompt makes 3
+`cudaHostRegister` calls, 21.1 ms, all of it GPU idle; with `GGML_CUDA_STAGED_COPY_MIB=128` none, but the GPU's idle
+time is the same (263.1 against 262.7 ms): the host work outside CUDA calls grew by 31 ms (138.4 against 107.8), the
+staging's host copies and their waits. Wall 3,046 against 3,049 ms. The risk came true: **staging stays opt-in**, and
+the 21 ms (0.7 % of the prompt) go to the page-locked allocator for the checkpoint vectors if they are ever worth it.
+The whole checkpoint cost is below the bench's noise too: `--ctx-checkpoints 0` against the default, alternating, two
+launches each, 16k 4,793 / 4,513 against 4,501 / 4,693 tok/s, 64k 4,421 / 4,473 against 4,447 / 4,437 (P12 and P13
+together are under the 4 % spread of two launches of one row).
+
 **P12, change plan: routed-only staging below the stream-all size (Basalt).** Basalt never cuts the 29- and 4-token
 pieces: it has no checkpoints, and its chunks follow `chunk_len`. A chunk below `stream_all_min()` (2,048 tokens on one
 card, `prefill.hpp` `kStreamAllMinDefault`) does not stream every expert. It stages only the routed, non-resident experts
@@ -1413,25 +1498,31 @@ checked when the plan is built). It belongs to the scheduler step and is written
 
 ### Round K: GPU runs deferred while the card is in use
 
-The owner is using the card. These runs wait and go as one batch when it is free (expected minutes, queue time
+The owner's dinner window (2026-12-13, about 45 minutes) ran these, each result in its section above:
+
+| Run | Result | Where |
+|---|---|---|
+| The GPU gate on the merge-loss fix branch | the first run failed 125 plain TQ4_1S MUL_MAT cases at n <= 8 and two MUL_MAT_ID cases: the dp4a kernel's centroid lookup passed byte-packed selectors to `__byte_perm` (dead code until the restore); fixed on that branch, then 6130/6130 and the TQ cases 174/174 with f32 and with bf16 accumulation | that branch's commit |
+| `--spec-draft-cum` (D2) and a draft's cost (D3) | the rule 13 % slower than three fixed drafts; a draft is 1.8 ms, 1.5 of it the draft graph's compute | design e |
+| One load with `GGML_CUDA_REGISTER_HOST=1` | 28,785.89 MiB page-locked | the page-locking note |
+| `GGML_CUDA_STREAM_PLAN=1` | about one small side branch a layer: the side-branch launch stays unwritten | design a |
+| `MOE_BLOB` and the pack with `mmqprompt` | on the KLD floor, 5-6 % slower at 4,096: stays opt-in | design c |
+| `--ctx-checkpoints 0` beside the default | under the bench's spread | P13 |
+| `GGML_CUDA_STAGED_COPY_MIB=128` (trace) | the 21 ms of registrations move into host copies: stays opt-in | P13 |
+| `GGML_CUDA_GRAPH_OPT=1` | prompt graphs not captured; no effect on decode: stays off | design a |
+| `LLAMA_HOST_TIMING=1` | printed nothing (the server is terminated, perplexity's log stops before the context is freed); the report now also prints after each prompt-sized batch | design a, P9 |
+
+Still waiting, cheapest first among those that unblock a default or a decision (expected minutes, queue time
 excluded):
 
 | Run | Why | Minutes |
 |---|---|---:|
-| The GPU gate on the merge-loss fix branch, its first run: `test-backend-ops -b CUDA0 -o MUL_MAT,MUL_MAT_ID,GET_ROWS,SET_ROWS,TURBO_WHT,GATED_DELTA_NET_REPLAY --required-support docs/development/fork-gpu-support.tsv` (includes every TQ3_1S / TQ4_1S case: MUL_MAT at 1 to 129 columns, the Gemma-4 grid, broadcast, permuted, a view of the rows, F32 and BF16 accumulation requests; MUL_MAT_ID; GET_ROWS), then the TQ MUL_MAT cases again with `GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32` and `=bf16`, and a regression subset (MUL_MAT, MUL_MAT_ID, GET_ROWS for every type) | the fix branch's dispatch has only compiled; the gate is named in `AGENTS.md` | 10 |
-| `GGML_CUDA_STAGED_COPY_MIB=128` against unset, best prefill row: the checkpoint copy times in a trace (3 per prompt), 16k and 64k prefill, and a checkpoint restore (a second request reusing the prompt gives the same tokens with and without) | P13 | 10 |
-| `GGML_CUDA_GRAPH_OPT=1` on the pack's prompt and decode graphs: does it fire, launches, wall, KLD at 4,096 tokens | scheduler step (b) | 15 |
-| `GGML_CUDA_STREAM_PLAN=1` on the pack's prompt and decode graphs (one short run): the plan's log lines (regions, side nodes, edges, conflicts the rule fixed) | design a, step 1 | 3 |
-| The scheduler step's launch (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD identical | design a, step 2 | 25 |
-| One load with `GGML_CUDA_REGISTER_HOST=1`: the pinned MiB on the pack | the page-locking note | 3 |
-| `--spec-draft-cum` on the conv fixture with the pack's MTP head, beside the default (`--spec-draft-p-min`) and `--spec-draft-auto`, one column each: tokens accepted per step, drafts per step, decode tok/s, outputs identical at temperature 0 | design e, the rule (D2) | 10 |
-| What a draft costs on the pack's MTP head, conv fixture, no `--spec-draft-cum`: tokens accepted per step, drafts per step, draft time per draft, host syncs and launches per draft (one nsys trace of 64 decode steps), the verify step's time beside it. The loop only: the pack's head (`qwen4exp`) has no chain graph, `LLAMA_MTP_CHAIN=1` is refused there (corrected 2026-12-13) | design e, the chain cost (D3); decides whether a `qwen4exp` chain graph is worth writing | 10 |
 | `test-mtp-chain <dir> --gpu` (the CPU test's random Qwen3.5 model with every layer on CUDA0): the chain against one decode per draft on the card, with and without the top-k output, drafts and the top probability identical, the graph reused per shape | design e, (1): the chain on the card (it has run only on the CPU since its fix) | 2 |
-| The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
-| `test-backend-ops -b CUDA0 -o MOE_BLOB` without and with `GGML_CUDA_BASALT_ON=mmqprompt` (the 8-bit prompt cases, the GGUF layout among them), then on the pack with `GGML_CUDA_BASALT_LOG=1`: expert ms per ubatch (default MMQ, `mmqprompt`, `a4prompt`), 16k and 64k prefill, KLD at 4,096 tokens (must stay at the floor), one column each | design c (P1) | 20 |
-| `LLAMA_MOE_CACHE_LOAN_REFILL=1` against unset on the best prefill row (`--moe-stream`, `--moe-host-op`): a 16k prompt then 64 decode tokens, twice; the exit log's loan line, decode tok/s of the first 16 tokens after the prompt and of the next 48, the hosted MoE's hit rate after the prompt, the prompt's wall (the trades' cost), outputs identical at temperature 0 | design d, the cache side (P8) | 10 |
+| `LLAMA_HOST_TIMING=1` again, on the build with the per-batch report: best prefill row, one 16k prompt (the server, `-lv 4`), the six parts per ubatch; the nsys trace's CUDA-call time per part from the P13 trace of the same row | design a, P9's split: picks the part the scheduler step goes to | 5 |
+| `LLAMA_MOE_CACHE_LOAN_REFILL=1` against unset on the best prefill row (`--moe-stream`, `--moe-host-op`): a 16k prompt then 64 decode tokens streamed, twice; the loan line (now also in the per-batch log if it moves there), decode tok/s of the first 16 tokens after the prompt and of the next 48, the prompt's wall (the trades' cost) | design d, the cache side (P8): the refill's cost decides whether it can be on by default | 10 |
+| Kernel width alone: the best prefill row at `-ub 16384 -b 16384` with a smaller cache so that the 16k compute buffer fits without a loan, default MMQ and `mmqprompt`, 16k and 64k prefill, against `-ub 4096` with the same cache | design d against d2: the width's gain, which decides whether d goes on top of d2 | 10 |
 | The owed KV table on the pack at 16k, one row per cache: F16, q8_0, q4_0 without and with `--kv-tail 1024 --kv-head 128`, turbo4, `-ctk q8_0 -ctv q5_1`: KLD against F16, KV MiB, prefill and decode tok/s; Basalt's `--kv int8` and `--kv q4_0` on its own engine for the same columns | design b, step 1 (P5; decides the q4_0 reader and the turbo4 variant) | 25 |
-| `LLAMA_HOST_TIMING=1` on the best prefill row, a 16k prompt, with the nsys trace of the same run: the exit log's six parts per ubatch, the CUDA-call time inside the compute call and the inputs from the trace, the streamer's issue time from its log line | design a, P9's split | 5 |
+| The scheduler step's launch (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD identical | design a, step 2 | 25 |
 
 ### Round K: where the work without the card stands (hand-off, 2026-12-13)
 
@@ -1483,3 +1574,33 @@ synchronizations) and the change for P9's largest part, and design e's chain gra
     `is_other` closes the window without observing it, and the loop and the chain discard a window whose drafts fell
     below `n_min`. CPU test `test_window` in `test-draft-cum` (a real `DraftCumAdapt`: the other drafter's verdict and
     a dropped window leave the threshold where it was; the window's own verdict moves it as before).
+  - M1 (the "alloc" bucket's label): fixed. The report names the buckets as `process_ubatch` takes them: "graph reset
+    and build" and "reuse check or allocation" (`can_reuse` for a reused graph, the scheduler's allocation otherwise).
+  - M2 (encoder ubatches counted): fixed. The split counts only a decode's ubatches of more than one token.
+  - M3 (the split's "no CUDA calls" claim): right, the claim is gone. The P9 paragraph now says any of the six parts
+    can make CUDA calls (allocation, inputs, the reuse check), so nsys's CUDA-call time is subtracted from all six.
+  - M4 (hook rows): taken. Rows for `trade_loan(g, stream_ring0(g))` and `refill_loan(g);` (the loan's switch alone
+    passed before), the destructor's `host_t.report();`, the `begin()` reset of the draft-cum window (with S3), and the
+    `mmqprompt` dispatch `basalt_experts_mmq(ctx, q);` (a fork-owned file, so merges do not touch it; the row costs
+    nothing). The new rows pass on the branch and fail at `4f96610ea`.
+  - M5 (`--spec-draft-cum` ignored silently): both halves done. The chain half went with item 1 of this run (the chain
+    runs with the rule, cut on the host after it returns); a drafter other than draft-mtp now logs that it ignores the
+    switch when the speculative state is built.
+  - M6 (the shared pattern runs the private/fuse check first): no change. The result is the same and the check is
+    a few comparisons per MoE chain per graph; the order of the `GGML_CUDA_BASALT_LOG` skip lines is diagnostic only.
+  - M7 ("outputs stay exact"): right; the doc now says the tokens are target-verified and the texts are not
+    bit-identical across window sizes (batch-size numerics at near-ties). The card's D2/D3 run shows it: the texts of
+    `auto`, `cum` and `cum_auto` differ from `fixed3`'s at temperature 0.
+  - M8 (test coverage): stated, partly closed. The `speculative.cpp` window glue is now in a header with its own CPU
+    test (S3's `test_window`); the chain's host cut has `test-mtp-chain`. The `basalt_mmqp_req` construction in the
+    `.cu` is covered on the card by `MOE_BLOB` with `mmqprompt` on (130/130, and 130/130 with a 1 MiB cap, where the
+    pool refusal shows), not on the CPU. No golden test pins `plan()`/`victim()` across the cache refactor: the
+    review's own diff shows the struct moved unchanged; a golden test is left for the next change to that code.
+  - M9 (top-1 probability under sampling): stated in design e's risks: the bins are calibrated on greedy drafting, and
+    under sampling the rule reads the top candidate's probability, as `p_min` does.
+  - M10 (global alias, external linkage): fixed. The residency table and the loan alias are in `namespace llama_moe`;
+    `llama-moe-cache.cpp` and the CPU test name what they use at file scope.
+  - M11 (`loan_first` not in PORTED.md): fixed, one paragraph in the round K design d section of `PORTED.md`.
+  - Notes 1-6: no change in this round. Note 2 (switches documented only here) goes with the defaults: a switch gets
+    its line in the performance-features page when it becomes a default. Note 4 (`ggml_cuda_should_use_mmq` not asked):
+    Basalt's walk needs Blackwell, where ggml's own path is MMQ unless `GGML_CUDA_FORCE_CUBLAS` is set; left as is.
