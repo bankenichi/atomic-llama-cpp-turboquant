@@ -1,7 +1,8 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
 // file src/kernels/cuda/gdn_window.cu. Copyright (c) 2026 Jesús Gulfo. MIT License; see licenses/LICENSE-basalt.
 // Basalt credits ggml and llama.cpp (https://github.com/ggml-org/ggml, MIT) for kernels adapted in src/kernels/cuda/; see licenses/THIRD_PARTY_LICENSES-basalt.
-// Changes in this port: none.
+// Changes in this port: dec_gdn_rec takes the numerics probe's forms (DecRecArgs::l2_post, out_scale), off unless
+// set.
 // src/kernels/cuda/gdn_window.cu - see include/basalt/kernels/gdn_window.hpp: the recurrence stage.
 //
 // Built with the flags of verify_kernels.cu, whose kernels it fuses: gdn_conv_l2_multi (conv1d + SiLU + q/k L2
@@ -329,8 +330,13 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         if (t >= T) break;
         const float ssq = sm.part[0][t][0] + sm.part[0][t][1] + sm.part[0][t][2] + sm.part[0][t][3];
         const float ssk = sm.part[1][t][0] + sm.part[1][t][1] + sm.part[1][t][2] + sm.part[1][t][3];
-        yq[t] *= rsqrtf(ssq + a.eps);
-        yk[t] *= rsqrtf(ssk + a.eps);
+        if (a.l2_post > 0.0f) {   // fork: ggml's rms_norm with eps l2_eps, then its scale
+            yq[t] = yq[t] * rsqrtf(ssq / (float) S + a.l2_eps) * a.l2_post;
+            yk[t] = yk[t] * rsqrtf(ssk / (float) S + a.l2_eps) * a.l2_post;
+        } else {
+            yq[t] *= rsqrtf(ssq + a.eps);
+            yk[t] *= rsqrtf(ssk + a.eps);
+        }
         sm.qn[t][tid] = yq[t];
         sm.kn[t][tid] = yk[t];
         if (write_qk) {
@@ -390,7 +396,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 const float dt_val = (sm.v[t][lane] - exp_g * kv_col) * sm.b[t];
                 sm.v[t][lane] = dt_val;
                 o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, exp_g * o_col);
-                const float oc = o_col * rsqrtf((float) S);
+                const float oc = o_col * (a.out_scale > 0.0f ? a.out_scale : rsqrtf((float) S));
                 if constexpr (SPLIT) {
                     a.o[(size_t) t * value_dim + head * S + col] = oc;
                 } else {
@@ -422,7 +428,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         rec_sync<SUB>();
         if (rg == 0) {
             const float oc = (sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane]) *
-                             rsqrtf((float) S);
+                             (a.out_scale > 0.0f ? a.out_scale : rsqrtf((float) S));
             if constexpr (SPLIT) {
                 a.o[(size_t) t * value_dim + head * S + col] = oc;
             } else {

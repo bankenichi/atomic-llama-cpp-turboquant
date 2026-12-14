@@ -643,6 +643,7 @@ shexp-stream	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_graph_instantiat
 shexp-stream	ggml/src/ggml-cuda/common.cuh	(file)	cudaStreamCreateWithPriority	1	required	the second stream at the device's highest priority
 shexp-stream	ggml/src/ggml-cuda/common.cuh	(file)	\bggml_cuda_shexp_stream_priority\(	2	required	its declaration and the call in ggml_backend_cuda_context::stream
 cuda-graph-recapture	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_update_required	GGML_CUDA_GRAPH_WHY	1	required	diagnostic: the first changed node of a recapture on the log (decode row V2, 2026-12-14)
+gdn-basalt-window	ggml/src/ggml-cuda/basalt-gdn-window.cu	(file)	GGML_CUDA_GDN_WINDOW_GGML_FORMS	1	required	numerics probe of row V1: the window with ggml's L2 and output-scale forms (off unless set)
 gdn-basalt-window	ggml/include/ggml.h	(file)	\bGGML_OP_GDN_WINDOW\b	1	required	Basalt's GDN window and commit as two ops (decode row V1, 2026-12-14)
 gdn-basalt-window	ggml/include/ggml.h	(file)	\bggml_gdn_commit\(	1	required	
 gdn-basalt-window	ggml/include/ggml.h	(file)	\bggml_gdn_window\(	1	required	

@@ -193,7 +193,7 @@ files; the fork reads its models its own way.
 | `include/basalt/kernels/fp8_tma/fp8_gemm.cuh` | `include/basalt/kernels/fp8_tma/fp8_gemm.cuh` | none |
 | `include/basalt/kernels/gdn_commit.cuh` | `include/basalt/kernels/gdn_commit.cuh` | none |
 | `include/basalt/kernels/gdn_prompt.hpp` | `include/basalt/kernels/gdn_prompt.hpp` | none |
-| `include/basalt/kernels/gdn_window.hpp` | `include/basalt/kernels/gdn_window.hpp` | none |
+| `include/basalt/kernels/gdn_window.hpp` | `include/basalt/kernels/gdn_window.hpp` | `DecRecArgs::l2_eps`, `l2_post`, `out_scale`: a numerics probe (ggml's forms of the q/k L2 norm and of the output scale), off unless set |
 | `include/basalt/kernels/gqa_attn.hpp` | `include/basalt/kernels/gqa_attn.hpp` | none |
 | `include/basalt/kernels/head_proxy.cuh` | `include/basalt/kernels/head_proxy.cuh` | none |
 | `include/basalt/kernels/head_topk.hpp` | `include/basalt/kernels/head_topk.hpp` | none |
@@ -245,7 +245,7 @@ files; the fork reads its models its own way.
 | `src/kernels/cuda/fp8_gemm.cu` | `src/kernels/cuda/fp8_gemm.cu` | none |
 | `src/kernels/cuda/gdn_commit.cu` | `src/kernels/cuda/gdn_commit.cu` | none |
 | `src/kernels/cuda/gdn_prompt.cu` | `src/kernels/cuda/gdn_prompt.cu` | none |
-| `src/kernels/cuda/gdn_window.cu` | `src/kernels/cuda/gdn_window.cu` | none |
+| `src/kernels/cuda/gdn_window.cu` | `src/kernels/cuda/gdn_window.cu` | `dec_gdn_rec` takes the probe's forms when `l2_post` / `out_scale` are set (`GGML_CUDA_GDN_WINDOW_GGML_FORMS=1` in the glue; ledger row V1's numerics question) |
 | `src/kernels/cuda/gqa_attn.cu` | `src/kernels/cuda/gqa_attn.cu` | none |
 | `src/kernels/cuda/gu2.cuh` | `src/kernels/cuda/gu2.cuh` | none |
 | `src/kernels/cuda/head_topk.cu` | `src/kernels/cuda/head_topk.cu` | none |

@@ -1,6 +1,7 @@
 // Ported from Basalt v0.7.2 (https://github.com/jesdga95/basalt), commit c696074aa19b348df8efcdf2ce5da31f3a61293e,
 // file include/basalt/kernels/gdn_window.hpp. Copyright (c) 2026 Jesús Gulfo. MIT License; see licenses/LICENSE-basalt.
-// Changes in this port: none.
+// Changes in this port: DecRecArgs::l2_eps, l2_post and out_scale (a numerics probe: ggml's forms of the q/k L2
+// norm and of the output scale, off unless set).
 // include/basalt/kernels/gdn_window.hpp - the gated delta-net (GDN) block of a decode window, and its commit.
 //
 //   dec_gdn_rec      conv1d + SiLU + q/k L2 norm, the alpha/beta gates, the delta-rule recurrence over the
@@ -46,6 +47,10 @@ struct DecRecArgs {
     void* yq = nullptr;              // q8_1 of the output, token t at block t * h_v * S / 32
     int C = 0, n_embd = 0, h_k = 0, h_v = 0;
     float eps = 0.0f;
+    // fork (numerics probe, 0: Basalt's forms): l2_post > 0 normalizes q and k as ggml's rms_norm with eps l2_eps
+    // followed by a scale of l2_post (the fork's L2 norm); out_scale > 0 scales the output by it in place of
+    // rsqrtf(S) (ggml's constant, computed on the host)
+    float l2_eps = 0.0f, l2_post = 0.0f, out_scale = 0.0f;
     // Head map (gdn_head_split.hpp): with nk > 0 the launch runs only key heads [k0, k0 + nk) and their value heads,
     // in place in the layer's full state, conv weights, gates and h (strides C, h_v).  qkv and z are then the card's
     // packed rows (qkv stride (2 nk + nv) S, z stride nv S), and y, o and yq are written packed (stride nv S).

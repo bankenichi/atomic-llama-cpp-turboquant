@@ -174,6 +174,19 @@ void ggml_cuda_basalt_gdn_window(ggml_backend_cuda_context & ctx, ggml_tensor * 
     a.h_v      = (int) g.h_v;
     a.eps      = eps;
     a.gate_act = silu ? bk::GdnGate::Silu : bk::GdnGate::Sigmoid;
+    // GGML_CUDA_GDN_WINDOW_GGML_FORMS=1 (numerics probe of ledger row V1): the window normalizes q and k as the
+    // fork's graph does (rms_norm with eps / S, then 1 / sqrt(S)) and scales its output by ggml's constant, so
+    // that only the order of its sums differs from ggml-cuda's GDN
+    static const bool ggml_forms = [] {
+        const char * e = getenv("GGML_CUDA_GDN_WINDOW_GGML_FORMS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (ggml_forms) {
+        const float S_k = (float) g.S;
+        a.l2_eps    = eps / S_k;
+        a.l2_post   = 1.0f / sqrtf(S_k);
+        a.out_scale = 1.0f / sqrtf(S_k);
+    }
 
     if (T <= bk::kDecMaxT) {
         // the window: conv, norms, gates, recurrence and gated norm in one launch from the committed state, which it
