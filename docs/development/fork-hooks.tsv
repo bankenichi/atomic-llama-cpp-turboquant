@@ -461,7 +461,15 @@ moe-stream	include/llama.h	(file)	\bmoe_stream\b	1	required
 moe-host-op	src/llama-moe-cache.cpp	(file)	\bbasalt::platform::lock_resident\b	1	required	the pool's pages kept resident
 moe-host-op	include/llama.h	(file)	\bmoe_host_op\b	1	required	
 moe-host-op	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_ADAPT	1	required	Basalt's adaptive tier in place of the LRU's admissions for the hosted MoE, on by default (Basalt port D1a, 2026-12-13)
-moe-host-op	src/llama-moe-cache.cpp	hosted_begin	tier_window\(backend	1	required	the tier's decode window: usage counts, empty slots, a round
+moe-host-op	src/llama-moe-cache.cpp	hosted_begin	tier_window\(backend	1	required	the tier's decode window: empty slots, a round (take_served counts the usage)
+moe-host-op	src/llama-moe-cache.cpp	take_served	tier_count\(\)	1	required	the last hosted graph's routed entries counted once, after a draft's launch or at the next hosted graph (Basalt port D3, 2026-12-14)
+moe-host-op	src/llama-context.cpp	llama_context::process_ubatch	moe_cache->hosted_reuse\(\)	1	required	a reused graph keeps its hosted layers from its last start, no node scan (Basalt port D3, 2026-12-14)
+moe-host-op	src/llama-context.cpp	llama_context::synchronize	moe_cache->hosted_wait\(\)	1	required	the tier ranks its next round while the device finishes a hosted graph (Basalt's rank_ahead) (Basalt port D3, 2026-12-14)
+moe-host-op	src/llama-moe-cache.cpp	hosted_wait	tier_rank\(ahead_cap	1	required	the ranking made ahead (Basalt's rank_ahead, tiers.cpp) (Basalt port D3, 2026-12-14)
+moe-host-op	src/llama-moe-cache.cpp	tier_window	ahead_gen == g\.lru\.gen	1	required	the round takes the ranking made ahead only if the slot maps it read are unchanged (Basalt's xq_round) (Basalt port D3, 2026-12-14)
+moe-host-op	src/llama-moe-cache.cpp	hosted_begin	g\.lru\.layer_dirty\[il\]	1	required	the residency of the layers whose slot map changed, or whose held slots landed, only (Basalt port D3, 2026-12-14)
+moe-host-op	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_HOSTED_FAST	1	required	the graph start's skips by bit, all on; 0 is the old start (Basalt port D3, 2026-12-14)
+moe-host-op	src/llama-moe-cache-lru.h	(file)	\btouch\(	7	required	every slot map write marks its layer (Basalt port D3, 2026-12-14)
 moe-host-op	src/llama-moe-host.cpp	(file)	LLAMA_MOE_HOST_FULL_SPEED	1	required	Basalt's keep_full_speed for the hosted MoE's process, opt-in (no gain on the card; Basalt port D3, 2026-12-14)
 moe-host-op	common/common.h	(file)	\bmoe_host_op\b	1	required	
 host-register	src/llama-model-loader.cpp	llama_model_loader::load_all_data	pinned %\.2f MiB of mapped model memory	1	required	a warning, so that the pinned size shows by default; Task Manager counts it as shared GPU memory

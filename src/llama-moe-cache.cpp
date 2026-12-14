@@ -1076,8 +1076,27 @@ struct llama_moe_cache::impl {
     // hosted MoE (llama-moe-host.h), nullptr if off
     std::unique_ptr<llama_moe_host> host;
     int32_t host_device = -1;
-    std::vector<int32_t> host_list;           // the publishes of the graph being started, in order
+    // the publishes of the last graphs started (a draft's and the target's alternate), in order, by graph: a graph the
+    // context reuses unchanged (hosted_reuse) is not scanned again; its nodes are those of its last start
+    struct host_scan {
+        const ggml_cgraph *  gf = nullptr;
+        std::vector<int32_t> list;
+        uint64_t             used = 0;
+    };
+    std::array<host_scan, 4> host_scans;
+    uint64_t host_scan_clock = 0;
+    bool host_reused = false;      // the next graph started is the context's reused one
+    bool host_taken  = false;      // host_served holds the last hosted graph's layers, counted (take_served)
+    bool host_last   = false;      // the last graph started had hosted layers
+    // LLAMA_MOE_HOSTED_FAST (round K3, D3): the parts of a hosted graph's start that skip work, by bit (all on): 1 the
+    // reused graph's scan, 2 the residency of the changed layers only, 4 the tier's ranking made while the host waits on the device
+    const int hosted_fast = [] {
+        const char * e = getenv("LLAMA_MOE_HOSTED_FAST");
+        return e != nullptr ? atoi(e) : 7;
+    }();
     std::vector<int32_t> host_res;            // [n_layer][n_expert] residency for the device table
+    std::vector<int32_t> res_held;            // [n_layer] cached experts of the layer not yet readable at its last residency
+    uint64_t res_done = UINT64_MAX;           // the admitter's batches done at the last residency
     std::vector<llama_moe_host_served> host_served;
     std::unique_ptr<moe_cache_admitter> admit; // nullptr: the admissions upload on the compute stream before the graph
     std::vector<moe_cache_admitter::job> admit_jobs;
@@ -1111,6 +1130,13 @@ struct llama_moe_cache::impl {
     size_t tier_base      = kTierSwaps;
     double tier_gbps      = 0.0;
     size_t n_tier_rounds = 0, n_tier_sat = 0, n_tier_swaps = 0, n_tier_fills = 0, tier_bytes = 0;
+    // Basalt's rank_ahead (tiers.cpp): the next round's ranking, made while the host waits on the device after a hosted
+    // graph (hosted_wait); the round takes it if the slot maps it read are unchanged by then
+    bool   ahead_ready = false, ahead_sat = false;
+    size_t ahead_cap   = 0;
+    uint64_t ahead_gen = 0;
+    std::vector<llama_moe_tier_swap> ahead_swaps;
+    size_t n_tier_ahead = 0;  // rounds that took the ranking made ahead
     size_t n_tier_rows = 0, n_tier_hit_rows = 0; // routed entries of the hosted graphs, and those resident when read
 
     // prefill streaming (--moe-stream), nullptr if off: each group of the device lends its last n_buf*n_expert slots
@@ -1653,6 +1679,7 @@ struct llama_moe_cache::impl {
         }
         host_device = id;
         host_res.assign(layers.size()*(size_t) n_expert_model, -1);
+        res_held.assign(layers.size(), 0);
         // the direct I/O reader stages its reads for the compute stream, so with it the admissions stay there
         admit = reader ? nullptr : moe_cache_admitter::create(devices[id].backend);
         if (admit) {
@@ -2282,20 +2309,82 @@ struct llama_moe_cache::impl {
         return bytes;
     }
 
+    // the context starts the graph it started last time again, unchanged (llama_context::process_ubatch's reuse)
+    void hosted_reuse() {
+        host_reused = true;
+    }
+
+    // the hosted layers of gf, in order, from its publishes; those of its last start when the context reuses it
+    const std::vector<int32_t> & hosted_scan(ggml_cgraph * gf, bool reused) {
+        host_scan * hit = nullptr;
+        host_scan * old = &host_scans[0];
+        for (host_scan & s : host_scans) {
+            if (s.gf == gf) {
+                hit = &s;
+            }
+            if (s.used < old->used) {
+                old = &s;
+            }
+        }
+        if (hit == nullptr || !reused || !(hosted_fast & 1)) {
+            hit = hit != nullptr ? hit : old;
+            hit->gf = gf;
+            hit->list.clear();
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+                // op params: mode (0 = publish), layer
+                if (node->op == GGML_OP_MOE_HOST && ((const int32_t *) node->op_params)[0] == 0) {
+                    hit->list.push_back(((const int32_t *) node->op_params)[1]);
+                }
+            }
+        }
+        hit->used = ++host_scan_clock;
+        return hit->list;
+    }
+
+    // the layers the last hosted graph served, taken once (after a draft's launch, or by the next hosted graph): the
+    // adaptive tier counts their routed entries
+    void take_served() {
+        if (host_taken) {
+            return;
+        }
+        host_taken = true;
+        if (!host->wait_idle(host_served)) {
+            LLAMA_LOG_WARN("%s: hosted MoE: the last graph failed, its experts are not admitted\n", __func__);
+        }
+        if (tier) {
+            tier_count();
+        }
+    }
+
+    // the host waits on the device (llama_context::synchronize) after a hosted graph: once the host thread has served
+    // its layers, their routed entries are counted and the tier's next round is ranked while the device finishes the
+    // graph (its last layers and the output). Basalt ranks it while the host waits on the drafts (rank_ahead, run from
+    // the drafts' launch hook in qfn_solo.cpp); the fork's drafts run in another context, without the cache
+    void hosted_wait() {
+        if (!host || !tier || !host_last || host_taken || !(hosted_fast & 4)) {
+            return;
+        }
+        take_served();
+        const group & g = groups[tier_group];
+        if (ahead_ready || tier_stage != 0 || g.lru.n_lent > 0 || g.lru.n_filled < g.n_slots) {
+            return; // made already, no round in the next window, or that window fills empty slots before its round
+        }
+        ahead_cap   = tier_saturated ? tier_base*kTierSatBoost : tier_base;
+        ahead_sat   = tier_rank(ahead_cap, ahead_swaps);
+        ahead_gen   = g.lru.gen;
+        ahead_ready = true;
+    }
+
     // before a graph: the hosted layers of gf, in order, from its publishes
     void hosted_begin(ggml_cgraph * gf) {
+        const bool reused = std::exchange(host_reused, false);
         if (!host) {
             return;
         }
-        host_list.clear();
-        const int n_nodes = ggml_graph_n_nodes(gf);
-        for (int i = 0; i < n_nodes; ++i) {
-            const ggml_tensor * node = ggml_graph_node(gf, i);
-            // op params: mode (0 = publish), layer
-            if (node->op == GGML_OP_MOE_HOST && ((const int32_t *) node->op_params)[0] == 0) {
-                host_list.push_back(((const int32_t *) node->op_params)[1]);
-            }
-        }
+        const std::vector<int32_t> & host_list = hosted_scan(gf, reused);
+        host_last = !host_list.empty();
         if (host_list.empty()) {
             return;
         }
@@ -2303,9 +2392,7 @@ struct llama_moe_cache::impl {
         // the last hosted graph is served: admit the experts it missed, as the copy callback does for a graph without
         // the hosted MoE (the selected experts are those of the last graph, a token late)
         ggml_backend_t backend = devices[host_device].backend;
-        if (!host->wait_idle(host_served)) {
-            LLAMA_LOG_WARN("%s: hosted MoE: the last graph failed, its experts are not admitted\n", __func__);
-        }
+        take_served();
         n_hosted_graphs++;
         // LLAMA_MOE_CACHE_STATS=N: the running totals on stderr every N hosted graphs (the server's log keeps stderr;
         // the library's info lines it drops below -lv 4, and a killed server prints no exit statistics)
@@ -2366,26 +2453,44 @@ struct llama_moe_cache::impl {
             admit_jobs.clear();
         }
 
-        // the residency of every hosted layer: the admissions above can evict the experts of any layer of the group, and
-        // a slot whose batch is still uploading is not read by the device yet
-        const uint64_t done = admit ? admit->n_done.load(std::memory_order_acquire) : 0;
+        // the residency of the hosted layers: the admissions above can evict the experts of any layer of the group, and
+        // a slot whose batch is still uploading is not read by the device yet. A layer is rebuilt when its slot map
+        // changed, or when it holds such a slot and a batch landed since; only the rebuilt layers' span is uploaded
+        const uint64_t done   = admit ? admit->n_done.load(std::memory_order_acquire) : 0;
+        const bool     landed = done != res_done;
+        const bool     all    = !(hosted_fast & 2);
+        res_done = done;
+        int32_t l0 = INT32_MAX, l1 = -1;
         for (size_t il = 0; il < layers.size(); ++il) {
-            int32_t * res = host_res.data() + il*(size_t) n_expert_model;
             if (!host->layer_ok((int32_t) il)) {
                 continue;
             }
-            const layer & l = layers[il];
-            const group & g = groups[l.ig];
+            group & g = groups[layers[il].ig];
+            if (!all && !g.lru.layer_dirty[il] && !(landed && res_held[il] > 0)) {
+                n_res_held += res_held[il];
+                continue;
+            }
+            g.lru.layer_dirty[il] = 0;
+            int32_t * res = host_res.data() + il*(size_t) n_expert_model;
             const int32_t * slots = g.lru.slot_map[il];
+            int32_t held = 0;
             for (int32_t e = 0; e < n_expert_model; ++e) {
                 const int32_t s = slots[e];
                 const bool cached = s < g.n_slots;
                 const bool ready  = cached && (!admit || g.slot_batch[s] <= done);
                 res[e] = ready ? s : -1;
-                n_res_held += cached && !ready;
+                held += cached && !ready;
             }
+            res_held[il] = held;
+            n_res_held  += held;
+            l0 = std::min(l0, (int32_t) il);
+            l1 = (int32_t) il + 1;
         }
-        host->set_residency(host_res);
+        if (l1 > l0) {
+            host->set_residency(host_res, l0, l1);
+        }
+        ahead_ready = false; // a ranking made ahead is for the round of this window only
+        host_taken  = false;
         host->arm(host_list);
     }
 
@@ -2400,7 +2505,47 @@ struct llama_moe_cache::impl {
         }
         g.lru.key_of[s]       = g.lru.make_key(il, e);
         g.lru.slot_map[il][e] = s;
+        if (old >= 0) {
+            g.lru.touch(g.lru.key_layer(old));
+        }
+        g.lru.touch(il);
         tier_fills.push_back({ il, e, s });
+    }
+
+    // the routed entries of the last hosted graph's layers, counted for the adaptive tier (Basalt's expert_dispatch.cpp
+    // counts every entry)
+    void tier_count() {
+        const int32_t ne = n_expert_model;
+        for (const llama_moe_host_served & sv : host_served) {
+            const int32_t * res = host_res.data() + (size_t) sv.il*ne; // the residency the graph read
+            float * u = tier_usage.data() + (size_t) sv.il*ne;
+            for (int32_t e : sv.ids) {
+                u[e] += 1.0f;
+                n_tier_hit_rows += res[e] >= 0;
+            }
+            n_tier_rows += sv.ids.size();
+        }
+    }
+
+    // a round's ranking over the slot maps of the tier's group (Basalt's SwapRanker::across), into swaps; returns
+    // whether the round is saturated
+    bool tier_rank(size_t cap, std::vector<llama_moe_tier_swap> & swaps) {
+        const group & g = groups[tier_group];
+        const int32_t ne = n_expert_model;
+        std::fill(tier_res.begin(), tier_res.end(), -1);
+        for (int32_t il : g.layers) {
+            const int32_t * slots = g.lru.slot_map[il];
+            for (int32_t e = 0; slots != nullptr && e < ne; ++e) {
+                if (slots[e] < g.n_slots) {
+                    tier_res[(size_t) il*ne + e] = slots[e];
+                }
+            }
+        }
+        if (tier_prof.empty()) {
+            tier_init_prof();
+        }
+        return tier->across((int64_t) layers.size(), ne, tier_usage.data(), tier_res.data(), tier_prof.data(),
+            tier_base, cap, tier_base*kTierSatRatio, swaps);
     }
 
     // the profile's rank of each expert, which orders the ranking's ties (Basalt's prof_rank): by share, then key
@@ -2424,22 +2569,12 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // one decode window of the adaptive tier (the last hosted graph is served): its routed entries are counted
-    // (Basalt's expert_dispatch.cpp counts every entry), its misses take the empty slots, and a round may run
-    // (batch.cpp round_begin, tiers.cpp xq_round); the copies join the admitter's next batch
+    // one decode window of the adaptive tier (the last hosted graph is served and its routed entries counted,
+    // take_served): its misses take the empty slots, and a round may run (batch.cpp round_begin, tiers.cpp xq_round);
+    // the copies join the admitter's next batch
     void tier_window(ggml_backend_t backend, bool admit_full, uint64_t batch) {
         group & g = groups[tier_group];
-        const int32_t ne = n_expert_model;
         tier_fills.clear();
-        for (const llama_moe_host_served & sv : host_served) {
-            const int32_t * res = host_res.data() + (size_t) sv.il*ne; // the residency the graph read
-            float * u = tier_usage.data() + (size_t) sv.il*ne;
-            for (int32_t e : sv.ids) {
-                u[e] += 1.0f;
-                n_tier_hit_rows += res[e] >= 0;
-            }
-            n_tier_rows += sv.ids.size();
-        }
         if (admit_full || g.lru.n_lent > 0) {
             return; // the copies would queue behind a full admitter, or the prompt's ring holds slots: a later window
         }
@@ -2466,22 +2601,17 @@ struct llama_moe_cache::impl {
         if (tier_stage != 0) {
             tier_stage = tier_stage == 1 ? 2 : 0;
         } else {
-            const size_t cap        = tier_saturated ? tier_base*kTierSatBoost : tier_base;
-            const size_t saturation = tier_base*kTierSatRatio;
-            std::fill(tier_res.begin(), tier_res.end(), -1);
-            for (int32_t il : g.layers) {
-                const int32_t * slots = g.lru.slot_map[il];
-                for (int32_t e = 0; slots != nullptr && e < ne; ++e) {
-                    if (slots[e] < g.n_slots) {
-                        tier_res[(size_t) il*ne + e] = slots[e];
-                    }
-                }
+            // the ranking made while the host waited, if the slot maps it read are unchanged (Basalt's xq_round
+            // takes rank_ahead's when its inputs match)
+            const size_t cap = tier_saturated ? tier_base*kTierSatBoost : tier_base;
+            if (ahead_ready && ahead_gen == g.lru.gen && ahead_cap == cap) {
+                tier_swaps.swap(ahead_swaps);
+                tier_saturated = ahead_sat;
+                n_tier_ahead++;
+            } else {
+                tier_saturated = tier_rank(cap, tier_swaps);
             }
-            if (tier_prof.empty()) {
-                tier_init_prof();
-            }
-            tier_saturated = tier->across((int64_t) layers.size(), ne, tier_usage.data(), tier_res.data(), tier_prof.data(),
-                tier_base, cap, saturation, tier_swaps);
+            ahead_ready = false;
             for (const llama_moe_tier_swap & s : tier_swaps) {
                 const int32_t slot = g.lru.slot_map[s.lout][s.out];
                 if (slot < g.n_slots) {
@@ -2984,10 +3114,11 @@ struct llama_moe_cache::impl {
         if (tier) {
             fprintf(stderr, "moe-cache-stats: adaptive tier: %zu rounds (%zu saturated), %zu swaps (%.1f a round), %zu empty "
                 "slots filled, %.1f MiB uploaded (%.3f MiB a graph), at most %zu swaps a round (%.1f GB/s); %zu of %zu "
-                "routed entries resident when read (%.2f%%)\n",
+                "routed entries resident when read (%.2f%%); %zu rounds ranked while the host waited on the device\n",
                 n_tier_rounds, n_tier_sat, n_tier_swaps, n_tier_rounds ? (double) n_tier_swaps/n_tier_rounds : 0.0,
                 n_tier_fills, tier_bytes/1048576.0, n_hosted_graphs ? tier_bytes/1048576.0/n_hosted_graphs : 0.0,
-                tier_base, tier_gbps, n_tier_hit_rows, n_tier_rows, n_tier_rows ? 100.0*n_tier_hit_rows/n_tier_rows : 0.0);
+                tier_base, tier_gbps, n_tier_hit_rows, n_tier_rows, n_tier_rows ? 100.0*n_tier_hit_rows/n_tier_rows : 0.0,
+                n_tier_ahead);
         }
         fflush(stderr);
     }
@@ -3174,6 +3305,14 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
 
 void llama_moe_cache::hosted_begin(ggml_cgraph * gf) {
     pimpl->hosted_begin(gf);
+}
+
+void llama_moe_cache::hosted_reuse() {
+    pimpl->hosted_reuse();
+}
+
+void llama_moe_cache::hosted_wait() {
+    pimpl->hosted_wait();
 }
 
 void llama_moe_cache::hosted_cancel() {

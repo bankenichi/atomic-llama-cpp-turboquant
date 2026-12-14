@@ -227,12 +227,20 @@ public:
         cancelled.store(false, std::memory_order_relaxed);
     }
 
-    void set_residency(const std::vector<int32_t> & res) override {
+    bool idle() override {
+        std::lock_guard<std::mutex> lock(mu);
+        return gen_done == gen_armed;
+    }
+
+    void set_residency(const std::vector<int32_t> & res, int32_t l0, int32_t l1) override {
         GGML_ASSERT(res.size() == res_host.size());
-        // same size: the buffer stays and the copy below reads it; a pageable source is staged by the call, so the
-        // next assignment cannot change an upload still in flight (a page-locked res_host would need an event)
-        res_host = res;
-        ggml_backend_tensor_set_async(backend, t_res, res_host.data(), 0, ggml_nbytes(t_res));
+        GGML_ASSERT(0 <= l0 && l0 < l1 && l1 <= n_layer);
+        // the buffer stays and the copy below reads it; a pageable source is staged by the call, so the next
+        // assignment cannot change an upload still in flight (a page-locked res_host would need an event)
+        const size_t i0 = (size_t) l0*n_expert;
+        const size_t n  = (size_t) (l1 - l0)*n_expert;
+        std::copy(res.begin() + i0, res.begin() + i0 + n, res_host.begin() + i0);
+        ggml_backend_tensor_set_async(backend, t_res, res_host.data() + i0, i0*sizeof(int32_t), n*sizeof(int32_t));
     }
 
     void arm(const std::vector<int32_t> & list) override {

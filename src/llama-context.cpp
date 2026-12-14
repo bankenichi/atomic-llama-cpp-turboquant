@@ -1189,6 +1189,11 @@ void llama_context::synchronize() {
     }
     sync_pending = false;
 
+    // fork (round K3, D3): the hosted MoE's tier ranks its next round while the device finishes a hosted graph
+    if (moe_cache) {
+        moe_cache->hosted_wait();
+    }
+
     const int64_t t_sy0 = host_t.on ? ggml_time_us() : 0; // LLAMA_HOST_TIMING (round K3, D3): the device wait
 
     ggml_backend_sched_synchronize(sched.get());
@@ -2516,6 +2521,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        // fork (round K3, D3): the hosted MoE takes the graph's hosted layers from its last start
+        if (moe_cache) {
+            moe_cache->hosted_reuse();
+        }
         if (chain_stats) {
             mtp_chain_rs.reused++;
         }

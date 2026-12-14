@@ -58,6 +58,12 @@ struct moe_cache_lru {
     std::vector<int64_t> n_tok;    // [n_layer]
     std::vector<int64_t> n_picked; // [n_layer*n_expert]
 
+    // the layers whose slot map changed since the hosted MoE's last residency (it rebuilds and uploads only those), and
+    // a count of the changes (a ranking made ahead is taken only if the maps it read are unchanged); a miss sent to a
+    // zero slot is not a change: its residency stays "not cached"
+    std::vector<uint8_t> layer_dirty; // [n_layer]
+    uint64_t gen = 0;
+
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;  // the distinct selected experts
@@ -90,6 +96,14 @@ struct moe_cache_lru {
         n_tok.assign(n_layer, 0);
         n_picked.assign((size_t) n_layer*n_expert, 0);
         seen.assign(n_expert, 0);
+        layer_dirty.assign(n_layer, 1);
+        gen++;
+    }
+
+    // the slot map of layer il changed
+    void touch(int32_t il) {
+        layer_dirty[il] = 1;
+        gen++;
     }
 
     // the CRF that an expert selected with probability p by each lookup converges to
@@ -107,6 +121,7 @@ struct moe_cache_lru {
         last_use[key] = 0;
         key_of[s]     = key;
         slot_map[key_layer(key)][key_expert(key)] = s;
+        touch(key_layer(key));
         move(s, class_of(key));
         return s;
     }
@@ -164,6 +179,7 @@ struct moe_cache_lru {
             if (key_of[s] >= 0) {
                 lent.push_back({ key_of[s], s });
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                touch(key_layer(key_of[s]));
                 key_of[s] = -1;
                 n_filled--;
             }
@@ -225,6 +241,7 @@ struct moe_cache_lru {
                 key_of[t.from] = kc;
                 sm[t.hot]  = t.to;
                 sm[t.cold] = t.from;
+                touch(il);
                 move(t.to,   class_of(kh));
                 move(t.from, class_of(kc));
             }
@@ -268,6 +285,7 @@ struct moe_cache_lru {
             }
             key_of[s] = key;
             sm[key_expert(key)] = s;
+            touch(key_layer(key));
             n_filled++;
             move(s, class_of(key));
             entries[kept++] = x;
@@ -474,12 +492,14 @@ struct moe_cache_lru {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                touch(key_layer(key_of[s]));
             } else {
                 n_filled++;
             }
             const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
+            touch(il);
             move(s, class_of(key));
             fills.push_back({ e, s });
         }

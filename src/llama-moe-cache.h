@@ -65,6 +65,14 @@ public:
     // residency and start serving the layers of gf; nothing for a graph without hosted layers
     void hosted_begin(ggml_cgraph * gf);
 
+    // before hosted_begin: its graph is the one the context started last time, reused unchanged (it is not scanned
+    // again for its hosted layers)
+    void hosted_reuse();
+
+    // the context waits on the device: after a hosted graph, once its layers are served, the adaptive tier ranks its
+    // next round while the device finishes the graph (Basalt's rank_ahead)
+    void hosted_wait();
+
     // after a graph that hosted_begin started failed to compute: the hosted MoE stops serving it and resets
     void hosted_cancel();
 

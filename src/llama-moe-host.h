@@ -50,13 +50,17 @@ public:
     // returns false after a failure, the protocol is then reset (the device synchronized, the counts zeroed)
     virtual bool wait_idle(std::vector<llama_moe_host_served> & served) = 0;
 
+    // whether the layers of the last armed graph are served (wait_idle would not wait)
+    virtual bool idle() = 0;
+
     // after the armed graph failed to compute: the thread stops waiting for its publishes and the protocol is reset
     // (otherwise the next wait_idle waits for the 20 s timeout); a no-op when the thread is idle
     virtual void cancel() = 0;
 
     // the slot of each expert of each layer in the cache or -1, [n_layer][n_expert]: uploaded to res() on the backend
-    // stream, and read by the thread for the next armed graph; call between wait_idle and arm
-    virtual void set_residency(const std::vector<int32_t> & res) = 0;
+    // stream, and read by the thread for the next armed graph; call between wait_idle and arm. Only the layers
+    // [l0, l1) are taken and uploaded (the others are as last set)
+    virtual void set_residency(const std::vector<int32_t> & res, int32_t l0, int32_t l1) = 0;
 
     // the publishes of the next graph, in order; the thread serves them as the device makes them
     virtual void arm(const std::vector<int32_t> & layers) = 0;

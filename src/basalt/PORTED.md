@@ -430,6 +430,20 @@ wait; ledger row D3).
 |---|---|---|
 | `ggml/src/ggml-cuda/host-upload.cu`, `host-upload.cuh` | `src/kernels/cuda/elementwise.cu` (`copy_i32_segs_from_mapped_kernel`, `MappedSegs`) | a unit of 4 bytes or 1 byte per segment (any ggml type, a view at any element), 32 segments a launch instead of 6, an entry point the scheduler finds by name |
 
+Round K3, D3, the hosted MoE's graph start: before each hosted graph the cache scanned all 6,400 nodes for the hosted
+layers, rebuilt and uploaded the residency of all 40 layers (40 KiB), and ranked the adaptive tier's round, about
+0.19 ms of host time a verify before the launch. Basalt's step loop does none of these at the launch: its graphs are
+captured once, its residency words change only where a swap lands, and its next round is ranked while the host waits
+on the drafts (`rank_ahead` in `src/models/qwen4exp/serve/tiers.cpp`, called from the drafts' launch hook in
+`serve/qfn_solo.cpp`; `xq_round` takes that ranking if its inputs are unchanged). The fork now keeps a reused graph's
+hosted layers from its last start (the context says when it reuses a graph), rebuilds and uploads only the layers
+whose slot map changed (every slot-map write marks its layer) or whose held slots landed, and ranks the next round in
+`llama_context::synchronize` once the host thread has served the graph's layers, while the device finishes the
+graph's last layers and the output (the fork's drafts run in another context, without the cache, so Basalt's hook
+point has no counterpart). The round takes the ranking only if the slot maps it read are unchanged (glue, on by
+default since its run on the card; `LLAMA_MOE_HOSTED_FAST` turns the three parts off by bit, 0 is the old start;
+ledger row D3).
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -484,6 +498,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `tools/server/server-context.cpp` | `server_context_impl`: `struct step_timing` and `yield_timed`; `update_slots`, `pre_decode`, `decode`, `post_decode` | `LLAMA_SERVER_STEP_TIMING`, `st_step`, `yield_timed(step_timing::...)` | the decode loop's steps that verify a draft, split by part (loop gap, draft, checkpoint, batch build, render, target decode call, target wait, draft-context process, decode rest, verify sampling, post rest, queue yield), on stderr every N such steps (fork addition, off unless `LLAMA_SERVER_STEP_TIMING` is set; ledger row D3) |
 | `src/llama-moe-cache.cpp`, `src/llama-moe-host.cpp` / `.h` | `hosted_begin`, `print_stats_line`; `llama_moe_host::stats_str` | `LLAMA_MOE_CACHE_STATS` | the hosted graphs' admissions, the cache's slots and the host thread's CPU rows as running totals on stderr every N hosted graphs (glue, off unless set; ledger row D1a) |
 | `src/llama-moe-cache.cpp` | `hosted_begin`, `init_tier`, `tier_window` | `LLAMA_MOE_CACHE_ADAPT`, `tier_window(backend` | Basalt's adaptive tier for the hosted MoE on one cache in place of the LRU's admission of every miss (glue, on by default since its run on the card; `LLAMA_MOE_CACHE_ADAPT=0` keeps the LRU; ledger row D1a) |
+| `src/llama-context.cpp`, `src/llama-moe-cache.cpp` / `.h`, `src/llama-moe-cache-lru.h`, `src/llama-moe-host.cpp` / `.h` | `llama_context::process_ubatch` (the reuse branch), `llama_context::synchronize`; `hosted_begin`, `hosted_scan`, `take_served`, `hosted_wait`, `tier_window`, `tier_rank`; `moe_cache_lru::touch`; `set_residency` | `hosted_reuse()`, `hosted_wait()`, `LLAMA_MOE_HOSTED_FAST`, `layer_dirty`, `ahead_gen` | the hosted MoE's graph start without the node scan of a reused graph, with the residency of the changed layers only, and with the tier's round ranked while the device finishes the last graph (Basalt's `rank_ahead`; glue, on by default since its run on the card, `LLAMA_MOE_HOSTED_FAST=0` is the old start; ledger row D3) |
 | `src/llama-moe-host.cpp` | the host thread's constructor | `LLAMA_MOE_HOST_FULL_SPEED` | Basalt's `keep_full_speed` (`src/platform/system.cpp`, called by its CLI startup, `program/cli/startup.cpp`): the process opts out of Windows' power throttling when the CPU expert pool starts (glue, opt-in: no gain on the card, and Basalt's serve mode returns before the call; ledger row D3) |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `gguf_layout` | `test_moe_blob` over a GGUF model's three expert tensors |
 | `ggml/src/ggml-cuda/batch-copy.cu` | `ggml_cuda_copy_tensor_n` | `ggml_cuda_staged_copy_n` | batched copies through the page-locked staging buffer (`pinned-staging.cu`, glue, off unless `GGML_CUDA_STAGED_COPY_MIB` is set; ledger row P13) |
