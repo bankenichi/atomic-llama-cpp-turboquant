@@ -5491,6 +5491,48 @@ static void ggml_compute_forward_get_rows_f16(
     }
 }
 
+// fork: int8 rows (row-scaled I8 weights, the scale applied by the caller) gathered as their integer values
+static void ggml_compute_forward_get_rows_i8(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int64_t nc = ne00;
+    const int64_t nr = ggml_nelements(src1);
+
+    assert(ne0  == nc);
+    assert(ne02 == ne11);
+    assert(nb00 == sizeof(int8_t));
+    assert(ggml_nrows(dst) == nr);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int dr = (nr + nth - 1)/nth;
+
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t i = ir0; i < ir1; ++i) {
+        const int64_t i12 = i/(ne11*ne10);
+        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+
+        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+        const int8_t * x = (const int8_t *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03);
+        float        * y = (float *)        ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3);
+        for (int64_t j = 0; j < nc; ++j) {
+            y[j] = (float) x[j];
+        }
+    }
+}
+
 static void ggml_compute_forward_get_rows_bf16(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -5645,6 +5687,10 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_BF16:
             {
                 ggml_compute_forward_get_rows_bf16(params, dst);
+            } break;
+        case GGML_TYPE_I8:
+            {
+                ggml_compute_forward_get_rows_i8(params, dst);
             } break;
         case GGML_TYPE_F32:
         case GGML_TYPE_I32:

@@ -114,6 +114,16 @@ struct llama_dspark_ctx {
     std::vector<float>   v_ctx_feat;
     std::vector<int32_t> v_ctx_pos;  // [n_ctx_rows], absolute position id per context row
 };
+
+// fork: a drafter's context rows (Basalt's Dflash2CtxRows, src/basalt/include/basalt/models/qwen4exp/decode/
+// dflash2_vocab.hpp): a draft head that scores a reduced vocabulary (d2t) also scores the tokens the conversations used
+// that the vocabulary lacks, from the target's head rows. The graph reads one row per ring slot: a used slot reads its
+// token's row and keeps its logit; an unused slot reads a distinct token that no slot and no listed row holds, and its
+// logit is -inf, so it writes -inf where -inf already is.
+struct llama_draft_ctx_rows {
+    std::vector<int32_t> slot; // [n_rows] the token each slot's logit goes to
+    std::vector<float>   bias; // [n_rows] 0 for a used slot, -inf for an unused one
+};
 struct llm_graph_params;
 
 //
@@ -168,6 +178,21 @@ class llm_graph_input_dspark_ctx : public llm_graph_input_i {
     const llama_dspark_ctx * dctx;
     int32_t                  reuse_mask_id          = -1;
     int64_t                  correction_prefix_rows = 0;
+};
+
+// fork: the slots and biases of a drafter's context rows (llama_draft_ctx_rows), read again at every compute
+class llm_graph_input_draft_ctx_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_draft_ctx_rows(const llama_draft_ctx_rows * rows) : rows(rows) {}
+    virtual ~llm_graph_input_draft_ctx_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * slot = nullptr; // I32 [n_rows]
+    ggml_tensor * bias = nullptr; // F32 [n_rows, 1]
+
+    const llama_draft_ctx_rows * rows;
 };
 class llm_graph_input_dspark_logsnr : public llm_graph_input_i {
 public:
@@ -987,6 +1012,9 @@ struct llm_graph_params {
     int64_t                  dspark_ctx_rows    = 0;
     int64_t                  dspark_ctx_width   = 0;
 
+    // fork: a drafter's context rows, null unless the context took them (llama_draft_ctx_rows_enable)
+    const llama_draft_ctx_rows * draft_ctx_rows = nullptr;
+
     const llama_hadamard * hdmd = nullptr;
     ggml_tensor * mtp_chain_embd = nullptr;
 
@@ -1071,6 +1099,10 @@ struct llm_graph_params {
         if ((dspark_ctx == nullptr) != (other.dspark_ctx == nullptr) ||
             dspark_has_context != other.dspark_has_context || dspark_ctx_rows != other.dspark_ctx_rows ||
             dspark_ctx_width != other.dspark_ctx_width) {
+            return false;
+        }
+
+        if ((draft_ctx_rows == nullptr) != (other.draft_ctx_rows == nullptr)) {
             return false;
         }
 
@@ -1328,6 +1360,8 @@ struct llm_graph_context {
     bool                     dspark_has_context;
     int64_t                  dspark_ctx_rows;
     int64_t                  dspark_ctx_width;
+
+    const llama_draft_ctx_rows * draft_ctx_rows;
 
     const llama_hadamard * hdmd;
 

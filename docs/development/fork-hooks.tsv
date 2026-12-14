@@ -810,3 +810,27 @@ hcprompt	src/models/qwen4exp.cpp	llama_model_qwen4exp::graph::build_hc_mix_fused
 hcprompt	src/models/qwen4exp.cpp	llama_model_qwen4exp::graph::hc_flush	ggml_cast\(ctx0, res_hc, GGML_TYPE_F32\)	1	required	the chain ends in F32 before anything reads the streams
 hcprompt	src/models/qwen4exp.cpp	(file)	hc_plane_in_place\(tap\)	1	required	the block tap copies a plane the next read overwrites
 hcprompt	tests/test-hc-mix.cpp	(file)	\btest_bf16\(	2	required	the form against the unfused ops and its in-place chain
+draft-ctx-rows	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_get_rows	ggml_compute_forward_get_rows_i8\(	1	required	the CPU gather of I8 rows (a draft head's context rows read from the target's int8 head)
+draft-ctx-rows	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	\(const int8_t \*\) src0_d	1	required	the CUDA gather of I8 rows
+draft-ctx-rows	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	GGML_TYPE_I8	1	required	CUDA takes the I8 gather (else the scheduler moves the target's head to the CPU)
+draft-ctx-rows	src/models/dflash.cpp	llama_model_dflash::graph_base::build_logits	llm_graph_input_draft_ctx_rows	1	required	the drafter's logits score the context rows beside the listed ones (Basalt's DFlash2 context rows, --spec-draft-ctx-rows)
+draft-ctx-rows	src/models/dflash.cpp	llama_model_dflash::graph_base::build_logits	\bctx_slot\b	3	required	the context rows' logits are set into the full-vocabulary logits at their slots
+draft-ctx-rows	src/llama-graph.h	llm_graph_params	\bdraft_ctx_rows\b	3	required	the graph params carry the rows and a graph is reused only with the same state
+draft-ctx-rows	src/llama-graph.cpp	(file)	llm_graph_input_draft_ctx_rows::set_input	1	required	the slots and biases are read again at every compute
+draft-ctx-rows	src/llama-context.cpp	llama_context::graph_params	draft_ctx_ring \? &draft_ctx_rows : nullptr	1	required	a context that took the rows hands them to its graphs
+draft-ctx-rows	src/llama-context.cpp	(file)	basalt/models/qwen4exp/decode/dflash2_vocab.hpp	1	required	the ring is Basalt's Dflash2CtxRows
+draft-ctx-rows	src/llama-ext.h	(file)	\bllama_draft_ctx_rows_(enable|note_prompt|note|scored|noted)\b	5	required	the API
+draft-ctx-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	llama_draft_ctx_rows_note_prompt\(	1	required	a request's prompt is noted in begin
+draft-ctx-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	llama_draft_ctx_rows_note\(ctx_dft, &anchor, 1\)	1	required	each draft's anchor is noted before the draft
+draft-ctx-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	llama_draft_ctx_rows_enable\(	1	required	the switch enables the rows on a DFlash2 head, with an ON/OFF line at load
+draft-ctx-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	draft-dflash2 context rows: 	1	required	the use counters: drafted and accepted tokens only a context row could have proposed
+draft-ctx-rows	common/common.h	common_params_speculative_draft	\bdraft_ctx_rows\b	1	required	the switch, off by default
+draft-ctx-rows	common/arg.cpp	(file)	--spec-draft-ctx-rows	1	required	the flag
+draft-ctx-rows	tests/CMakeLists.txt	(file)	test-dflash2-vocab	1	required	Basalt's test of the ring
+vram-budget	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	GGML_CUDA_VRAM_TRACE	1	required	diagnostic: every pool growth and every graph's drop of free VRAM, by node (off unless set)
+vram-budget	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_vram_trace_log\(	2	required	the trace's lines
+vram-budget	src/llama-context.cpp	llama_context::vram_settle_final	with everything loaded on	2	required	the final settle: every context's reserve, then the free VRAM line (an error line below the reserve)
+vram-budget	src/llama-context.cpp	(file)	elastic_kv->guard\(	1	required	the runtime guard before a decode: the expert cache yields below the reserve and takes back with hysteresis
+vram-budget	src/llama-elastic.cpp	(file)	\bLLAMA_ELASTIC_GUARD_HYST_MIB\b	1	required	the guard's hysteresis
+vram-budget	tools/server/server-context.cpp	(file)	llama_vram_settle_final\(ctx_tgt, ctx_dft\)	1	required	the server settles after its warm-ups, both contexts
+vram-budget	include/llama.h	(file)	\bllama_vram_settle_final\b	1	required	the API

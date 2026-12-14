@@ -821,6 +821,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 }
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+    ggml_tensor * hidden = cur;
+
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
 
@@ -831,15 +833,52 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
-    if (model.dflash_selector_hidden) {
-        if (hparams.f_logit_scale != 0.0f) {
-            cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
+    const auto out_transforms = [&](ggml_tensor * x) {
+        if (model.dflash_selector_hidden) {
+            if (hparams.f_logit_scale != 0.0f) {
+                x = ggml_scale(ctx0, x, hparams.f_logit_scale);
+            }
+            if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {
+                x = ggml_scale(ctx0, x, 1.0f / hparams.f_final_logit_softcapping);
+                x = ggml_tanh(ctx0, x);
+                x = ggml_scale(ctx0, x, hparams.f_final_logit_softcapping);
+            }
         }
-        if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {
-            cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
-            cur = ggml_tanh(ctx0, cur);
-            cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+        return x;
+    };
+    cur = out_transforms(cur);
+
+    // fork: the context rows (Basalt's Dflash2CtxRows, llama_draft_ctx_rows): the target's head rows of the tokens the
+    // conversations used that the draft vocabulary lacks, scored beside it. Built only when the context took them
+    // (llama_draft_ctx_rows_enable checked the target's head and the d2t map).
+    ggml_tensor * ctx_logits = nullptr;
+    ggml_tensor * ctx_slot   = nullptr;
+    if (draft_ctx_rows != nullptr && model.d2t && cparams.ctx_other != nullptr) {
+        ggml_tensor * head = llama_get_model(cparams.ctx_other)->output;
+        GGML_ASSERT(head != nullptr && head->ne[0] == hidden->ne[0]);
+
+        const int64_t n_rows = (int64_t) draft_ctx_rows->slot.size();
+        auto inp = std::make_unique<llm_graph_input_draft_ctx_rows>(draft_ctx_rows);
+        inp->slot = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
+        ggml_set_input(inp->slot);
+        ggml_set_name(inp->slot, "draft_ctx_slot");
+        inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_rows, 1);
+        ggml_set_input(inp->bias);
+        ggml_set_name(inp->bias, "draft_ctx_bias");
+        ctx_slot = inp->slot;
+        ggml_tensor * bias = inp->bias;
+        res->add_input(std::move(inp));
+
+        // the rows as the head stores them (an I8 head's integer values), then its row scales
+        ggml_tensor * rows = ggml_get_rows(ctx0, head, ctx_slot);              // [n_embd, n_rows]
+        ctx_logits = ggml_mul_mat(ctx0, rows, build_hadamard_input(head, hidden)); // [n_rows, n_outputs]
+        if (ggml_tensor * s = get_weight_scale(head)) {
+            ggml_tensor * s_rows = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, s, 1, ggml_nelements(s)), ctx_slot);
+            ctx_logits = ggml_mul(ctx0, ctx_logits, ggml_reshape_2d(ctx0, s_rows, n_rows, 1));
         }
+        // an unused slot: -inf after the transforms (a softcap would map -inf to a finite value)
+        ctx_logits = ggml_add(ctx0, out_transforms(ctx_logits), bias);
+        cb(ctx_logits, "draft_ctx_logits", -1);
     }
 
     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
@@ -855,6 +894,13 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         cur = ggml_set_rows(ctx0, logits,
                 ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
                 ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
+        if (ctx_logits) {
+            // the slots address tokens no listed row holds, each a different one
+            const int64_t n_rows = ctx_slot->ne[0];
+            cur = ggml_set_rows(ctx0, cur,
+                    ggml_reshape_3d(ctx0, ctx_logits, 1,      n_rows, n_outputs),
+                    ggml_reshape_3d(ctx0, ctx_slot,   n_rows, 1,      1));
+        }
         cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_outputs);
     }
     cb(cur, "result_output", -1);

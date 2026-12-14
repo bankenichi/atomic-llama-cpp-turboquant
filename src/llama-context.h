@@ -16,7 +16,12 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include <vector>
+
+namespace basalt::core {
+class Dflash2CtxRows;
+}
 
 struct llama_model;
 class llama_batch_allocr;
@@ -162,6 +167,13 @@ struct llama_context {
     // position pos[i]'s raw concatenated multi-layer tap feature, pre dspark.fc).
     // pass n_ctx_rows <= 0 (or feat == nullptr) to clear the staged context.
     void set_dspark_ctx(const float * feat, int64_t n_ctx_rows, int64_t n_embd_cap, const int32_t * pos);
+
+    // fork: a drafter's context rows (llama_draft_ctx_rows_enable and the rest in llama-ext.h)
+    bool    draft_ctx_rows_enable();
+    void    draft_ctx_rows_note_prompt(const llama_token * ids, int64_t n);
+    void    draft_ctx_rows_note(const llama_token * ids, int32_t n);
+    int32_t draft_ctx_rows_scored(llama_token t) const;
+    int64_t draft_ctx_rows_noted() const;
 
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
@@ -414,6 +426,13 @@ private:
     // see llama_dspark_ctx in llama-graph.h for why this needs its own side channel
     // instead of riding batch.token/embd.
     llama_dspark_ctx dspark_ctx;
+    // fork: a drafter's context rows: Basalt's ring (basalt::core::Dflash2CtxRows) and the graph's form of it, rebuilt
+    // when the ring has noted a token since (draft_ctx_rows_at)
+    std::shared_ptr<basalt::core::Dflash2CtxRows> draft_ctx_ring;
+    llama_draft_ctx_rows draft_ctx_rows;
+    std::vector<int32_t> draft_ctx_stage;
+    int64_t              draft_ctx_rows_at = -1;
+    void                 draft_ctx_rows_form();
     llama_moe_cache_ptr moe_cache;
     // round B of the Basalt port (llama-elastic.h): the elastic KV's manager (after the memory and the MoE cache, so it
     // goes first)

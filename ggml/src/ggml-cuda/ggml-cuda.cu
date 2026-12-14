@@ -5200,6 +5200,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_F32:
                     case GGML_TYPE_BF16:
                     case GGML_TYPE_I32:
+                    case GGML_TYPE_I8: // fork: row-scaled int8 rows (a draft head's context rows), as integer values
                     case GGML_TYPE_Q1_0:
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                     case GGML_TYPE_S1_32: // sign factors: CUDA only (the HIP/MUSA branches were never run)

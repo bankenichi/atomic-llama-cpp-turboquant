@@ -19,6 +19,8 @@
 #include "llama-sampler.h"
 #include "llama.h"
 
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp" // Basalt's context rows (draft_ctx_rows_*)
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -2735,6 +2737,121 @@ void llama_context::set_dspark_ctx(const float * feat, int64_t n_ctx_rows, int64
     }
 }
 
+// fork: a drafter's context rows, Basalt's Dflash2CtxRows (src/basalt/include/basalt/models/qwen4exp/decode/
+// dflash2_vocab.hpp; Basalt's Dflash2Drafter::bind, note_prompt and ctx_send in src/models/qwen4exp/decode/dflash2.cpp)
+bool llama_context::draft_ctx_rows_enable() {
+    if (draft_ctx_ring) {
+        return true;
+    }
+    const char * why = nullptr;
+    const llama_model * tgt = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+    ggml_tensor * head = tgt ? tgt->output : nullptr;
+    if (model.d2t == nullptr) {
+        why = "the drafter's head scores the whole vocabulary (no d2t map)";
+    } else if (head == nullptr) {
+        why = "no target context with an output head";
+    } else if (head->ne[0] != (int64_t) model.hparams.n_embd) {
+        why = "the target's head is not as wide as the drafter's hidden state";
+    } else if (tgt->w_scales.get_input(head) != nullptr) {
+        why = "the target's head has an input scale";
+    } else if (model.d2t->type != GGML_TYPE_I64 || ggml_n_dims(model.d2t) != 1) {
+        why = "the d2t map is not a vector of I64 ids";
+    }
+    const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
+    std::vector<int32_t> listed;
+    if (why == nullptr) {
+        std::vector<int64_t> d2t((size_t) model.d2t->ne[0]);
+        ggml_backend_tensor_get(model.d2t, d2t.data(), 0, ggml_nbytes(model.d2t));
+        std::vector<uint8_t> seen((size_t) n_vocab, 0);
+        for (const int64_t t : d2t) {
+            if (t < 0 || t >= n_vocab || t >= head->ne[1] || seen[(size_t) t]++) {
+                why = "the d2t map repeats an id or holds one outside the vocabulary";
+                break;
+            }
+            listed.push_back((int32_t) t);
+        }
+        if (why == nullptr && (int64_t) listed.size() + basalt::core::Dflash2CtxRows::kRows >= n_vocab) {
+            why = "the vocabulary has no room for the context rows beside the listed ones";
+        }
+    }
+    if (why != nullptr) {
+        LLAMA_LOG_WARN("%s: draft context rows OFF: %s\n", __func__, why);
+        return false;
+    }
+
+    draft_ctx_ring = std::make_shared<basalt::core::Dflash2CtxRows>();
+    draft_ctx_ring->reset(n_vocab, listed.data(), (int64_t) listed.size());
+    draft_ctx_stage.assign((size_t) basalt::core::Dflash2CtxRows::kRows, -1);
+    draft_ctx_rows.slot.assign((size_t) basalt::core::Dflash2CtxRows::kRows, 0);
+    draft_ctx_rows.bias.assign((size_t) basalt::core::Dflash2CtxRows::kRows, 0.0f);
+    draft_ctx_rows_at = -1;
+    draft_ctx_rows_form();
+    sched_need_reserve = true;
+    LLAMA_LOG_INFO("%s: draft context rows ON: %lld rows (%lld a prompt at most) beside %zu listed tokens, from the "
+            "target's head (%s)\n", __func__, (long long) basalt::core::Dflash2CtxRows::kRows,
+            (long long) basalt::core::Dflash2CtxRows::kPromptRows, listed.size(), ggml_type_name(head->type));
+    return true;
+}
+
+// the graph's form of the ring: what Basalt's upload sends (the rows noted since the last one, at their ring
+// positions), and for an unused slot a token that no slot and no listed row holds, its logit -inf
+void llama_context::draft_ctx_rows_form() {
+    if (!draft_ctx_ring || draft_ctx_ring->noted() == draft_ctx_rows_at) {
+        return;
+    }
+    draft_ctx_rows_at = draft_ctx_ring->noted();
+    // the copy is synchronous here (set_input), so the staging is free again at once
+    const basalt::core::Dflash2CtxRows::Upload u = draft_ctx_ring->stage(draft_ctx_stage.data());
+    draft_ctx_ring->sent(u);
+    draft_ctx_ring->released();
+
+    const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
+    int32_t free_id = 0;
+    for (size_t i = 0; i < draft_ctx_stage.size(); ++i) {
+        const int32_t t = draft_ctx_stage[i];
+        if (t >= 0) {
+            draft_ctx_rows.slot[i] = t;
+            draft_ctx_rows.bias[i] = 0.0f;
+            continue;
+        }
+        while (free_id < n_vocab && draft_ctx_ring->scored(free_id) != 0) {
+            ++free_id;
+        }
+        GGML_ASSERT(free_id < n_vocab); // enable checked the room
+        draft_ctx_rows.slot[i] = free_id++;
+        draft_ctx_rows.bias[i] = -INFINITY;
+    }
+}
+
+void llama_context::draft_ctx_rows_note_prompt(const llama_token * ids, int64_t n) {
+    if (!draft_ctx_ring || ids == nullptr || n <= 0) {
+        return;
+    }
+    draft_ctx_ring->note_prompt(ids, n);
+    draft_ctx_rows_form();
+}
+
+void llama_context::draft_ctx_rows_note(const llama_token * ids, int32_t n) {
+    if (!draft_ctx_ring || ids == nullptr) {
+        return;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        draft_ctx_ring->note(ids[i]);
+    }
+    draft_ctx_rows_form();
+}
+
+int32_t llama_context::draft_ctx_rows_scored(llama_token t) const {
+    if (!draft_ctx_ring || t < 0 || t >= (llama_token) model.vocab.n_tokens()) {
+        return -1;
+    }
+    return draft_ctx_ring->scored(t);
+}
+
+int64_t llama_context::draft_ctx_rows_noted() const {
+    return draft_ctx_ring ? draft_ctx_ring->noted() : -1;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -4708,6 +4825,7 @@ llm_graph_params llama_context::graph_params(
         /*.dspark_has_context =*/ !dspark_ctx.v_ctx_feat.empty(),
         /*.dspark_ctx_rows    =*/ dspark_ctx.n_ctx_rows,
         /*.dspark_ctx_width   =*/ dspark_ctx.n_embd_cap,
+        /*.draft_ctx_rows     =*/ draft_ctx_ring ? &draft_ctx_rows : nullptr,
         /*.hdmd        =*/ (hdmd.rot.empty() && hdmd.inv.empty()) ? nullptr : &hdmd,
         /*.mtp_chain_embd =*/ mtp_chain_embd,
         /*.layer_inp_dev =*/ layer_inp_dev,
@@ -6724,6 +6842,28 @@ void llama_set_dspark_ctx(llama_context * ctx,
                           int64_t         n_embd_cap,
                           const int32_t * pos) {
     ctx->set_dspark_ctx(feat, n_ctx_rows, n_embd_cap, pos);
+}
+
+// fork: a drafter's context rows C API ------------------------------------------
+
+bool llama_draft_ctx_rows_enable(llama_context * ctx) {
+    return ctx->draft_ctx_rows_enable();
+}
+
+void llama_draft_ctx_rows_note_prompt(llama_context * ctx, const llama_token * ids, int64_t n) {
+    ctx->draft_ctx_rows_note_prompt(ids, n);
+}
+
+void llama_draft_ctx_rows_note(llama_context * ctx, const llama_token * ids, int32_t n) {
+    ctx->draft_ctx_rows_note(ids, n);
+}
+
+int32_t llama_draft_ctx_rows_scored(llama_context * ctx, llama_token t) {
+    return ctx->draft_ctx_rows_scored(t);
+}
+
+int64_t llama_draft_ctx_rows_noted(llama_context * ctx) {
+    return ctx->draft_ctx_rows_noted();
 }
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {

@@ -2177,6 +2177,37 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 (double) cum2_kept / cum2_windows, params.n_max, cum2_cut, (double) cum2_accepted / cum2_windows, th);
     }
 
+    // --spec-draft-ctx-rows on a DFlash2 head: on when the draft context took them; each sequence's last draft (its tokens
+    // that are context rows count as accepted in accept()) and the use counters, printed every 256 drafts
+    bool dflash2_ctx_rows = false;
+    std::vector<llama_tokens> ctx_rows_draft;
+    int64_t ctx_rows_drafts = 0, ctx_rows_drafted = 0, ctx_rows_accepted = 0;
+
+    // a draft's tokens: those only a context row could have proposed (scored 2) are counted, and kept for accept()
+    void ctx_rows_count(llama_seq_id seq_id, const llama_tokens & result) {
+        if (!dflash2_ctx_rows || seq_id < 0 || (size_t) seq_id >= ctx_rows_draft.size()) {
+            return;
+        }
+        ctx_rows_draft[seq_id] = result;
+        if (result.empty()) {
+            return;
+        }
+        for (const llama_token t : result) {
+            ctx_rows_drafted += llama_draft_ctx_rows_scored(params.ctx_dft, t) == 2;
+        }
+        ++ctx_rows_drafts;
+        ctx_rows_report(false);
+    }
+
+    void ctx_rows_report(bool force) {
+        if (!dflash2_ctx_rows || (!force && ctx_rows_drafts % 256 != 0) || ctx_rows_drafts == 0) {
+            return;
+        }
+        LOG_INF("draft-dflash2 context rows: %" PRId64 " tokens noted, %" PRId64 " drafts, %" PRId64 " drafted tokens "
+                "from context rows, %" PRId64 " of them accepted\n", llama_draft_ctx_rows_noted(params.ctx_dft),
+                ctx_rows_drafts, ctx_rows_drafted, ctx_rows_accepted);
+    }
+
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     bool is_dspark = false;
     bool prompt_lookup = false;
@@ -2356,6 +2387,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     "%d drafts a window)%s\n", __func__, basalt::core::draft_cum_base(), this->params.n_max,
                     selector_beam_width > 1 ? "; not with the beam walk, which keeps its own window" : "");
         }
+        // --spec-draft-ctx-rows on a DFlash2 head (Basalt port): Basalt's context rows. The head also scores up to 1,024
+        // tokens the conversations used that its listed vocabulary lacks, read from the target's head rows; a request's
+        // prompt adds its latest 768 such tokens (begin), each draft its anchor (draft). The context checks it can
+        // (llama_draft_ctx_rows_enable); the use counters are the drafted and accepted tokens that only a context row
+        // could have proposed
+        if (is_dflash2) {
+            dflash2_ctx_rows = this->params.draft_ctx_rows && llama_draft_ctx_rows_enable(this->params.ctx_dft);
+            LOG_INF("%s: draft-dflash2: Basalt's context rows %s\n", __func__,
+                    dflash2_ctx_rows ? "ON" : this->params.draft_ctx_rows ? "OFF (the drafter cannot take them, see above)" : "OFF");
+            ctx_rows_draft.assign(n_seq, {});
+        }
         char lilicorr_meta[32] = {};
         lilicorr_top_k = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
                 ? std::atoi(lilicorr_meta) : 0;
@@ -2531,6 +2573,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_dflash() override {
+        ctx_rows_report(true);
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
@@ -2678,6 +2721,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         // reseed per request rather than per round, or two identical requests differ
         dflash2_seed[seq_id] = -1;
+
+        // the context rows learn the request's prompt: its latest 768 tokens the rows lack (Basalt's qfn_slots read);
+        // the counters so far first, once a request
+        ctx_rows_report(true);
+        if (dflash2_ctx_rows && !prompt.empty()) {
+            llama_draft_ctx_rows_note_prompt(params.ctx_dft, prompt.data(), (int64_t) prompt.size());
+        }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
         const llama_pos expected = windows[seq_id].next - 1;
@@ -3013,6 +3063,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        // the context rows take each draft's anchor before the draft reads them (Basalt's ctx_send)
+        if (dflash2_ctx_rows) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] >= 0) {
+                    const llama_token anchor = dparams[seq_id].id_last;
+                    llama_draft_ctx_rows_note(ctx_dft, &anchor, 1);
+                }
+            }
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
@@ -3106,6 +3166,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (result.size() < (size_t) params.n_min) {
                         result.clear();
                     }
+                    if (is_dflash2) {
+                        ctx_rows_count(seq_id, result);
+                    }
                     continue;
                 }
 
@@ -3198,6 +3261,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (cum_on && !result.empty()) {
                     cum2_report();
                 }
+                if (is_dflash2) {
+                    ctx_rows_count(seq_id, result);
+                }
                 continue;
             }
 
@@ -3285,6 +3351,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 cum2_accepted += std::min<int64_t>(n_accepted, (int64_t) cum2[seq_id].probs.size());
             }
             cum2[seq_id].accept(n_accepted, is_other);
+        }
+        // --spec-draft-ctx-rows: the accepted drafts only a context row could have proposed
+        if (dflash2_ctx_rows && seq_id >= 0 && (size_t) seq_id < ctx_rows_draft.size()) {
+            auto & last = ctx_rows_draft[seq_id];
+            if (!is_other) {
+                for (size_t i = 0; i < last.size() && i < (size_t) n_accepted; ++i) {
+                    ctx_rows_accepted += llama_draft_ctx_rows_scored(params.ctx_dft, last[i]) == 2;
+                }
+            }
+            last.clear();
         }
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || !awaiting_verification[seq_id]) {
             return;

@@ -4495,6 +4495,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CUM"));
     add_opt(common_arg(
+        {"--spec-draft-ctx-rows"},
+        {"--no-spec-draft-ctx-rows"},
+        string_format("DFlash2 drafts: Basalt's context rows: a draft head over a reduced vocabulary also scores up to 1024 "
+                      "tokens the conversations used that its vocabulary lacks (768 from a prompt, each draft's anchor), "
+                      "read from the target's head (default: %s)",
+                      params.speculative.draft.draft_ctx_rows ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.draft_ctx_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CTX_ROWS"));
+    add_opt(common_arg(
         {"--spec-draft-auto"},
         {"--no-spec-draft-auto"},
         string_format("pick the draft length of every verify window from measured acceptance and times, at most "

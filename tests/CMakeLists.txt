@@ -703,6 +703,9 @@ target_include_directories(test-stream-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/s
 llama_build_and_test(test-draft-cum.cpp LABEL "main behavior" LINK ggml)
 target_include_directories(test-draft-cum PRIVATE ${PROJECT_SOURCE_DIR}/src/basalt/include)
 
+# Basalt's DFlash 2 draft vocabulary and context rows (basalt/models/qwen4exp/decode/dflash2_vocab.hpp), Basalt's own test
+llama_build_and_test(test-dflash2-vocab.cpp LABEL "main behavior" LINK ggml llama-basalt-port)
+
 # the routed-expert prompt walk on Basalt's MMQ: its decision, product plan and scales (ggml-cuda/basalt-mmq-prompt.h is
 # CUDA-free), on the CPU
 llama_build_and_test(test-basalt-mmq-prompt.cpp LABEL "main behavior" LINK ggml)

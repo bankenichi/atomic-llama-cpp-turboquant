@@ -136,6 +136,18 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
 // impl
 
+void llm_graph_input_draft_ctx_rows::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    const int64_t n = slot->ne[0];
+    GGML_ASSERT(rows && (int64_t) rows->slot.size() == n && (int64_t) rows->bias.size() == n);
+    ggml_backend_tensor_set(slot, rows->slot.data(), 0, n*sizeof(int32_t));
+    ggml_backend_tensor_set(bias, rows->bias.data(), 0, n*sizeof(float));
+}
+
+bool llm_graph_input_draft_ctx_rows::can_reuse(const llm_graph_params & params) {
+    return params.draft_ctx_rows == rows && rows && (int64_t) rows->slot.size() == slot->ne[0];
+}
+
 void llm_graph_input_dspark_ctx::set_input(const llama_ubatch * ubatch) {
     if (correction_prefix_rows > 0) {
         if (!ctx_feat || !dctx || dctx->n_ctx_rows != ctx_feat->ne[1]) {
@@ -1958,6 +1970,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     dspark_has_context(params.dspark_has_context),
     dspark_ctx_rows  (params.dspark_ctx_rows),
     dspark_ctx_width (params.dspark_ctx_width),
+    draft_ctx_rows   (params.draft_ctx_rows),
     // Prism: the context merges the target's Hadamard transforms for tensors a
     // drafter borrows through ctx_other, so take them from the params rather
     // than from this model alone (upstream reads model.hdmd).

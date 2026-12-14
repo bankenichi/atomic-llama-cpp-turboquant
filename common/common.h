@@ -362,6 +362,10 @@ struct common_params_speculative_draft {
     // table's acceptance rates of drafts 0..j stays at or above a per-request threshold (src/basalt/include/basalt/
     // core/draft_cum.hpp). Off by default; with it, p_min does not stop MTP drafts.
     bool    draft_cum = false;
+    // Basalt's DFlash2 context rows (--spec-draft-ctx-rows): a reduced-vocabulary draft head also scores up to 1,024
+    // tokens the conversations used that its vocabulary lacks, from the target's head rows (llama_draft_ctx_rows_enable
+    // in src/llama-ext.h). Off by default.
+    bool    draft_ctx_rows = false;
     int32_t auto_max = 6;
 
     // stop drafting once the sequence is this long (0 = never). Measured when a deep verify batch ran on the

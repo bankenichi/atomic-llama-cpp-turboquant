@@ -272,6 +272,19 @@ LLAMA_API void llama_set_dspark_ctx(struct llama_context * ctx,
                                     const int32_t *        pos);
 
 //
+// fork: a drafter's context rows (Basalt's DFlash 2 context rows)
+//
+// A draft head that scores a reduced vocabulary (a d2t map) also scores up to 1,024 tokens the conversations used that
+// the vocabulary lacks, read from the target's head rows (ctx_other's output). A prompt adds its latest 768 such tokens,
+// each draft its anchor; the oldest is replaced first. Enable once, before the context's graphs are reserved; it returns
+// false, and logs why, when the drafter cannot take them. scored: 0 unscored, 1 listed, 2 a context row, -1 off.
+LLAMA_API bool    llama_draft_ctx_rows_enable     (struct llama_context * ctx);
+LLAMA_API void    llama_draft_ctx_rows_note_prompt(struct llama_context * ctx, const llama_token * ids, int64_t n);
+LLAMA_API void    llama_draft_ctx_rows_note       (struct llama_context * ctx, const llama_token * ids, int32_t n);
+LLAMA_API int32_t llama_draft_ctx_rows_scored     (struct llama_context * ctx, llama_token t);
+LLAMA_API int64_t llama_draft_ctx_rows_noted      (struct llama_context * ctx);
+
+//
 // dspark drafter: model-level metadata + auxiliary-head weights
 //
 // The Phase 2 block-draft loop (common/speculative.cpp) needs a handful of
