@@ -1304,6 +1304,126 @@ copies alone are above it. Basalt's one chunk copies each expert once (10.5 GB, 
   scale bank); the refill's batches fill the admitter's queue, so the first decode graphs after a prompt skip their own
   admissions (their misses stay on the host) until the refill lands.
 
+#### d2. Layer-major prompt order (assessment, no code; owner's question on P8, 2026-12-13)
+
+**The idea.** Today a prompt runs ubatch-major: every layer for tokens 0 to 4,095, then every layer for the next 4,096,
+so each streamed layer's experts cross the bus once per ubatch (four times per 16k prompt, sixteen per 64k). Layer-major:
+run layer L (or a group of layers as deep as the ring) for every 4,096-token piece of the prompt before layer L+1,
+keeping each piece's activations between layers. Each layer's experts then cross the bus once per prompt, the kernels
+stay 4,096 wide, and no 16k compute buffer is needed, so nothing has to be lent for one.
+
+**(1) Correct for this model?** Yes, if every piece of a layer sees the state the earlier pieces of the same layer
+left, which holds when the pieces of each layer run in order. Each (piece, layer) computation then is the same graph on
+the same inputs as today, so the result is bit-identical to ubatch-major at the same piece width (no KLD gate, a
+bit-exactness test instead). Per layer kind (the pack: 40 layers, every 4th attention, 30 gated DeltaNet; one PLE
+layer, layer 1):
+
+- *Attention with QSA and its indexer (10 layers).* Piece k at layer L reads the K/V cells and the indexer's k-pool
+  (raw and pooled keys per block of `compress_ratio` cells) of pieces 0 to k at layer L. Pieces before k wrote them
+  earlier in the same layer's pass; piece k writes its own in its graph, as today. The selection inputs (k-pool block
+  list, KQ mask) are per piece and identical in every layer, as today per ubatch.
+- *Gated DeltaNet (30 layers).* The recurrent state and the conv history are per layer and per sequence, updated in
+  place; piece k reads what piece k-1 left at that layer. Order within the layer is all it needs.
+- *PLE (layer 1).* Its causal conv carries a per-layer history in the recurrent memory (same as above); its input, the
+  n-gram embedding rows (16 heads x 128 = 2,048 floats a token), is gathered from the token ids, so the group holding
+  layer 1 gathers it per piece, as today per ubatch. No boundary tensor for it.
+- *Hyper-connections.* The wide residual `res_hc` (4 streams x 2,048 = 8,192 F32 values a token, 32 KiB) is the only
+  tensor that crosses a layer boundary: one boundary tensor per piece, written in place by each layer group. Bytes for
+  the whole prompt: 512 MiB at 16k, 2 GiB at 64k (BF16 would halve it, but that changes the numerics and needs the
+  KLD check; the fork keeps the residual in F32). On the card: at 64k the 2 GiB must come from the MoE cache's slots
+  for the prompt's duration (design d's loan, step 1, which exists), since the best row's card peak is already
+  14.3-14.5 GB. On page-locked host memory instead: each group of G layers reads and writes every piece's boundary, so
+  the bus carries 2 GiB up and 2 GiB down per group at 64k; with the ring's G = 2 that is 19 x 2 GiB = 41 GB up, about
+  as much as design d's expert copies. Host storage does not pay; the boundary stays on the card.
+- *Cells reused inside one call.* With layer-major, a later piece's placement must never free a cell an earlier piece
+  still needs in a layer not yet run. A sliding-window cache (without `swa_full`) or the fork's exact KV tail
+  (`--kv-tail`) frees cells as positions advance; d2 is refused for them. The pack has neither by default.
+- *MTP and outputs.* The MTP head reads `res_hc` after the last layer (`h_nextn`) for every prompt token; the last
+  group produces it per piece, as today per ubatch. Logits (and embeddings) come only from the last group's graph of
+  each piece, through that piece's `out_ids` (a server prompt: the last piece only).
+
+**(2) What it takes in the fork.**
+
+- *The graph.* `llama_context::decode` loops over the memory context's ubatches and builds one whole-model graph per
+  ubatch (`process_ubatch` -> `graph_build` -> the model's builder, which loops over every layer). d2 needs a layer
+  range in `llm_graph_params` (layers [l0, l1), a boundary input when l0 > 0, a boundary output when l1 < n_layer, the
+  head only in the last group) and each model's builder honouring it: a few lines per architecture around its layer
+  loop (`qwen4exp.cpp`: the `hc_init` from the boundary, the loop bounds, `res_hc` to the boundary). A model whose
+  builder does not take a range keeps ubatch-major.
+- *The loop.* For each group, for each piece: select piece k in the memory context, build or reuse the group's graph,
+  compute; extract outputs after the last group. The memory contexts apply a ubatch's placement once and step through
+  ubatches with `next()` (`llama_kv_cache_context::apply`, `i_cur`); d2 needs `apply` at the first group only and a
+  `set_cur(k)` that restores piece k's slot info and its `n_kv` as recorded then (later groups must not see the cells
+  of later pieces, or the masked cells' contents and the attention kernels' tiling change). Same for the recurrent and
+  hybrid contexts.
+- *ggml's scheduler.* A group's graph is an ordinary graph; its compute buffer is a layer's peak, which the whole-model
+  graph's buffer already covers (1,557 MiB at 4,096 tokens on the best row), so the reserve does not change. The
+  scheduler runs (groups x pieces) graphs instead of pieces: 40 x 4 = 160 per 16k prompt, 640 per 64k. Kernel launches
+  stay the same in number (each (piece, layer) launches what it launches today); what multiplies is the per-graph host
+  work (build or reuse check, allocation, input upload, the compute call; P9's split) and P14's input uploads: today
+  the KQ mask and the k-pool inputs are uploaded once per ubatch, in d2 once per (piece, attention group), 10 times as
+  often. Either the per-piece inputs stay on the card while the piece's 10 attention groups run, or the causal mask is
+  built on the device from the cells' and the tokens' positions (both small). The graph-reuse check (`can_reuse`) works
+  per group shape: 40 groups at four layer kinds, one set of shapes per piece width and `n_kv`.
+- *The streamer's ring.* Today `stream_begin` queues every streamed layer of the graph it is given, two ring entries,
+  copied again for every ubatch. d2 needs: a ring entry that still holds layer L is not copied again for the next piece
+  (a layer and generation tag per entry), and the copy of the next group's layers queued when the current group's
+  first piece starts (look-ahead by one group), so that it runs under the current group's pieces. With two entries,
+  groups of one layer with a look-ahead of one: layer L's 280 MB copy (11.2 GB / 40) takes 8 ms at 34.7 GB/s and runs
+  under layer L-1's four pieces (about 62 ms of kernels a layer at 16k today, about 25 ms at the ~990 ms target).
+- *The server.* d2 acts inside one `llama_decode` call, so the batch must hold several pieces: `-b 16384` (or the
+  prompt's length) with `-ub 4096`, where the best row uses `-b 4096`. The server cuts the prompt's batches at its
+  checkpoints: at a user message's start and at 4 + n_ubatch and 4 tokens before the end (`server-context.cpp`). A
+  16k prompt of one user message becomes 12,284 + 4,096 + 4 tokens: two expert copies instead of one, the third piece
+  below `stream_min`. To keep one copy, the context would capture a checkpoint inside the call: each layer's recurrent
+  state copied as that layer's pass crosses the checkpoint position (the piece cut there), the server asking for the
+  positions before the call. Without it, d2 still turns four copies into two at 16k and sixteen into two at 64k.
+- *`n_ubatch` and `n_batch`.* `n_ubatch` keeps its meaning (kernel width, compute buffer). `n_batch` becomes the span
+  that shares one expert copy, and it now has a card cost: the boundary, 32 KiB a token on this model.
+
+**(3) Against Basalt's 16k chunk.** d2 keeps today's 4,096-wide kernels: an expert gets 128 rows on average (8 of 256
+experts a token) against 512 in a 16k chunk, so the routed products run more, smaller tiles; the same holds for the
+dense GEMMs at a quarter of the width. How much that costs is not known on this card: the `mmqprompt` run above shows
+Basalt's walk 5 % slower than ggml-cuda's MMQ at 4,096, which suggests width matters to it; one prefill run at
+`-ub 16384` with a smaller cache (no loan) would measure the width alone. d2 saves: the copies (once per call instead
+of per ubatch), the loan of a 16k compute buffer (about four times 1,557 MiB) and its refill before decode (about 6 GiB
+at 34.7 GB/s, 180 ms of bus time at the first decode tokens), and the second scheduler of design d's step 3. Its card
+peak grows by the boundary (512 MiB at 16k, 2 GiB at 64k, lent).
+
+**(4) Expert copies per prompt** (host to device, at the fork's measured 34.7 GB/s; a ubatch's copy is 11.2 GB, the
+experts not in cached slots; in brackets, with the server's default checkpoint cut of the last 4,100 tokens, which
+adds one copy where a call would otherwise hold the whole prompt):
+
+| Order | 16k: GB | 16k: bus ms | 64k: GB | 64k: bus ms |
+|---|---:|---:|---:|---:|
+| Today (ubatch-major, 4,096; the cut changes nothing) | 44.8 | 1,292 | 179 | 5,170 |
+| Design d (16k chunks, lent) | 11.2 (22.4) | 323 (646) | 44.8 (56.0) | 1,292 (1,615) |
+| d2 (layer-major, 4,096 pieces) | 11.2 (22.4) | 323 (646) | 11.2 (22.4) | 323 (646) |
+| d and d2 (16k pieces, layer-major) | 11.2 (22.4) | 323 (646) | 11.2 (22.4) | 323 (646) |
+
+Bus time is not wall time: today 1,069 of the 1,292 ms at 16k run under kernels and 223 ms do not (P8), and at 64k
+the kernels (longer, with attention's quadratic part) still cover most of the 5.2 s. So any of these pays the exposed
+part now (223 ms plus the 75 ms of ring waits at 16k) and the rest only as the kernels shrink toward the ~990 ms
+target, as K2 step 3 found for the chunking. In d2 the remaining copy is hidden layer by layer, except the first
+layer's 8 ms.
+
+**(5) Recommendation: d2 first.** (a) It removes the copy bound at every prompt length (one copy per call, two with
+the checkpoint split) where d leaves sixteen-to-four at 64k; (b) it is exact: the same kernels at the same width, so it
+needs a bit-exactness test, not a KLD gate; (c) its card cost is the boundary (512 MiB at 16k) instead of a lent 16k
+compute buffer and its refill. Its costs are the per-architecture layer range, the per-piece memory selection, the
+ring's look-ahead and the per-piece inputs. d's remaining value is the kernel width; measure it first (one `-ub 16384`
+run without the loan); if the width gain is large, d follows on top of d2 (16k pieces, layer-major), sharing the
+loan that funds the boundary. Order of the code: the layer range on `qwen4exp` with a CPU bit-exactness test on a toy
+hybrid model (layer-major against ubatch-major logits, the CPU backend), the context loop with `set_cur`, the ring's
+look-ahead, then the server's `-b` and the checkpoint capture.
+
+**Model-specific and general.** General: the context loop, the memory contexts' per-piece selection, the ring's
+look-ahead, the boundary buffer, the server's batch size; any streamed MoE model gains (a GGUF model with
+`--moe-stream` included). Model-specific: the layer range in each builder and the boundary's width (here 4 x n_embd for
+the hyper-connections; a plain residual model has one n_embd row a token, 8 KiB at n_embd 2,048); PLE-like per-layer
+inputs (gathered per piece where used); cell reuse inside a call (SWA, the exact tail) excludes a model or a cache
+setting.
+
 #### e. The drafter
 
 **Basalt.** The pack carries the drafter: `mtp/dense`, `mtp/dense.index`, `mtp/experts`, `mtp/draft_vocab`
