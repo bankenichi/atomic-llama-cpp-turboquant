@@ -320,6 +320,10 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
+bool llama_memory_hybrid_idx::supports_replay() const {
+    return llama_memory_hybrid::supports_replay() && (!mem_idx || mem_idx->supports_replay());
+}
+
 //
 // llama_memory_hybrid_idx_context
 //

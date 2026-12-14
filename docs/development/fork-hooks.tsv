@@ -685,6 +685,30 @@ prompt-layer-major	src/llama-memory-hybrid-idx.cpp	(file)	\breplay_seek\(	1	requ
 prompt-layer-major	src/models/qwen4exp.cpp	(file)	\blm_boundary\b	2	required	the builder runs a layer range
 prompt-layer-major	src/models/qwen35moe.cpp	(file)	\blm_boundary\b	2	required	
 prompt-layer-major	src/llama-moe-cache.cpp	(file)	\blm_begin\(	1	required	the boundary rows lent from the cache slots below the ring
+prompt-layer-major	src/llama-model.h	(file)	supports_layer_range\(\) const	1	required	the structural gate: the context asks the model whether its graph builds layer ranges, not the architecture
+prompt-layer-major	src/models/models.h	(file)	bool supports_layer_range\(\) const override \{ return true; \}	2	required	qwen4exp (its per-layer embedding block built in the range that holds its layer) and qwen35moe
+prompt-layer-major	src/llama-memory.h	(file)	supports_replay\(\) const	1	required	the structural gate: the memory says whether it puts a piece's state back (replay_seek)
+prompt-layer-major	src/llama-kv-cache.h	(file)	supports_replay\(\) const override \{ return !has_tail\(\); \}	1	required	a KV cache with the exact tail keeps cells across a call: it cannot replay
+prompt-layer-major	src/llama-memory-recurrent.h	(file)	supports_replay\(\) const override	1	required	
+prompt-layer-major	src/llama-memory-hybrid.cpp	(file)	supports_replay\(\)	2	required	
+prompt-layer-major	src/llama-memory-hybrid-idx.cpp	(file)	supports_replay\(\)	2	required	
+prompt-layer-major	src/models/qwen4exp.cpp	(file)	\brange_has_ple\b	4	required	the per-layer embeddings' input only in the range that holds the PLE layer (no whole-stack assert)
+prompt-layer-major	src/llama-context.cpp	(file)	model\.supports_layer_range\(\)	1	required	
+prompt-layer-major	src/llama-context.cpp	(file)	memory->supports_replay\(\)	1	required	
+prompt-layer-major	src/llama-context.cpp	(file)	layer-major prompt order (ON|OFF)	2	required	engagement: one stderr line at load, ON or OFF with the test that turned it off
+prompt-layer-major	src/llama-context.cpp	(file)	layer-major batch %llu	2	required	engagement: every layer-major batch says so on stderr (a job fails an lm arm without one)
+prompt-layer-major	src/llama-context.cpp	(file)	LLAMA_PROMPT_LAYER_MAJOR_CHECK	2	required	the check mode: the order without a streamed cache, the boundary the context's own (the CPU logits test)
+prompt-layer-major	src/llama-context.cpp	(file)	\blm_check_boundary\(	2	required	
+prompt-layer-major	src/llama-context.cpp	(file)	\blm_gen\b	3	required	a new boundary is a new generation of graphs (no reuse of views of an earlier boundary)
+prompt-layer-major	src/llama-graph.h	(file)	lm_gen != other\.lm_gen	1	required	
+prompt-layer-major	src/llama-context.cpp	(file)	prefill streaming totals	1	required	the expert bytes uploaded per prompt on stderr with the host timing (a killed server still shows them)
+prompt-layer-major	src/llama-moe-cache.cpp	(file)	::stream_totals\(	1	required	
+prompt-layer-major	src/llama-moe-cache.cpp	(file)	lm_layers     = std::max<int32_t>\(0, lm_group\)	1	required	one owner: the cache takes the context's decision, it reads no environment variable for it
+prompt-layer-major	src/llama-moe-cache.cpp	(file)	\bstream_n_max\b	8	required	the streamer and the slot maps are made for 2g ring entries, a batch uses 2 or 2g
+prompt-layer-major	src/llama-moe-cache.cpp	(file)	\blend_n_buf\b	8	required	the lent ring's size: lent again when the next batch's ring differs
+prompt-layer-major	src/llama-moe-cache.cpp	(file)	pimpl->stream_n_buf = 2;	1	required	lm_end: a piece-order batch keeps the default ring
+prompt-layer-major	src/llama-ext.h	(file)	\bllama_layer_major_batches\(	1	required	
+prompt-layer-major	tests/test-llama-archs.cpp	(file)	\btest_layer_major\(	2	required	--layer-major: the order's logits against the piece order's, bit for bit, the engaged batches counted
 elastic-kv	ggml/src/ggml-cuda/CMakeLists.txt	(file)	basalt/src/core/vmm\.cpp	1	required	round B: Basalt's VMM arena (vmm.cpp, verbatim) built into ggml-cuda
 elastic-kv	ggml/src/ggml-cuda/CMakeLists.txt	(file)	\bGGML_CUDA_ELASTIC\b	1	required	the elastic buffers are compiled unless GGML_CUDA_NO_VMM
 elastic-kv	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	"ggml_backend_elastic_(granularity|alloc|map|unmap|mapped)"	5	required	the elastic buffer procs the llama side looks up

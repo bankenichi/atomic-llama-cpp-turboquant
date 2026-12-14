@@ -605,9 +605,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 "the indexer cache must track the attention cache cell for cell");
     }
 
+    // the per-layer embeddings' input only in a graph whose layers hold the PLE layer (layer-major: one range of the
+    // stack). Its n-gram ids are the piece's tokens and the ones before them, read from the cells by position: group 0
+    // placed every piece before a later range runs, and a piece's replay keeps its own state of the conv history
+    bool range_has_ple = false;
+    for (int il = il0; il < il1 && !range_has_ple; ++il) {
+        range_has_ple = hparams.is_ple(il);
+    }
     ggml_tensor * ple_emb = nullptr;
-    if (hparams.ple_n_heads > 0) {
-        GGML_ASSERT(il0 == 0 && lm_head && "the per-layer embeddings are built for the whole layer stack");
+    if (hparams.ple_n_heads > 0 && range_has_ple) {
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split
         if (ple_emb != nullptr) {

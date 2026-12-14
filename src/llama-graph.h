@@ -1022,6 +1022,9 @@ struct llm_graph_params {
     int32_t       il_end      = -1;
     uint32_t      lm_piece    = 0;
     ggml_tensor * lm_boundary = nullptr;
+    // the boundary's generation: a new one whenever its tensor, data or shape changed, so a graph whose views were
+    // taken of an earlier boundary is not reused (a boundary made again can sit at the old tensor's address)
+    uint64_t      lm_gen      = 0;
 
     llm_graph_cb cb;
 
@@ -1076,7 +1079,7 @@ struct llm_graph_params {
 
         // fork (layer-major prompt): a range of layers, its piece of the boundary
         if (il_begin != other.il_begin || il_end != other.il_end || lm_piece != other.lm_piece ||
-            lm_boundary != other.lm_boundary) {
+            lm_boundary != other.lm_boundary || lm_gen != other.lm_gen) {
             return false;
         }
 

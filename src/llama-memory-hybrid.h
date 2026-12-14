@@ -89,6 +89,9 @@ public:
     llama_kv_cache * get_kv_tail_cache() override { return get_mem_attn(); }
     llama_memory_recurrent * get_mem_recr() const;
 
+    // layer-major prompt order: both parts replay
+    bool supports_replay() const override;
+
 private:
     const llama_hparams & hparams;
 

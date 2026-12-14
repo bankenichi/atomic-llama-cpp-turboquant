@@ -297,6 +297,12 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# the layer-major prompt order (LLAMA_PROMPT_LAYER_MAJOR, its check mode without a streamed MoE cache) against the
+# piece order on the CPU: qwen4exp with its per-layer embedding block in the first group and in a later one, and
+# qwen35moe, groups of 1 to 3 layers; every logit equal and both prompt batches counted as layer-major
+llama_test(test-llama-archs NAME test-layer-major LABEL "main behavior"
+    ARGS --layer-major -a "^(qwen4exp|qwen35moe)$" -s 42)
+
 # exact KV tail on the generated llama, qwen35 and qwen4exp models (docs/development/kv-exact-tail.md). Their own
 # fixture with a fixed seed: the shared one draws new weights on every run, and on about one draw in five the QSA
 # model's logits hardly depend on its KV cache (a turbo3 cache moves them by 1e-6 instead of 1e-4..2e-3), so the

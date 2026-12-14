@@ -1207,8 +1207,10 @@ struct llama_moe_cache::impl {
     std::vector<uint64_t> stream_ticket;  // [n_layer] the ticket of each streamed layer of the running graph, 0 if none
     std::vector<int32_t>  stream_buf;     // [n_layer] its ring entry
     std::vector<uint64_t> stream_waited;  // [n_layer] the last ticket whose wait the compute stream queued
-    std::vector<uint64_t> stream_last; // [stream_n_buf] the last ticket of each ring entry
-    int stream_n_buf = 2;              // ring entries
+    std::vector<uint64_t> stream_last; // [stream_n_max] the last ticket of each ring entry
+    int stream_n_buf = 2;              // ring entries of the running batch: 2, or 2g in a layer-major batch
+    int stream_n_max = 2;              // ring entries the streamer and the slot maps are made for
+    int lend_n_buf   = 0;              // the ring entries of the slots lent now (0: none lent)
     std::vector<std::pair<int32_t, int32_t>> stream_list;           // the streamed layers of the graph being started, ring entries
     std::unordered_map<const ggml_tensor *, ggml_tensor *> stream_views; // host experts -> waited ring view, for the layer being built
     std::unordered_map<const ggml_tensor *, llama_moe_cache_scales> stream_scales; // host experts -> their scales for the ring view, on the device
@@ -1256,10 +1258,12 @@ struct llama_moe_cache::impl {
     size_t n_elastic_shrinks = 0, n_elastic_grows = 0, n_elastic_evicted = 0, n_elastic_refilled = 0;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            const char * profile_path, const char * profile_save_path, bool host_op, bool stream_on, size_t elastic_front_bytes) :
+            const char * profile_path, const char * profile_save_path, bool host_op, bool stream_on, size_t elastic_front_bytes,
+            int32_t lm_group) :
             n_expert_used(model.hparams.n_expert_used_max()), n_expert_model((int32_t) model.hparams.n_expert),
             n_layer_main(model.hparams.n_layer()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         elastic_front = elastic_front_bytes;
+        lm_layers     = std::max<int32_t>(0, lm_group); // the context's decision (llama_context, layer-major)
         init(model, no_alloc, backends, bufts, size);
         if (no_alloc || groups.empty()) {
             return;
@@ -2307,8 +2311,10 @@ struct llama_moe_cache::impl {
                 s.bytes_up.load()/1073741824.0, s.bytes_moved.load()/1073741824.0, s.us_compute_wait/1e3/ng,
                 s.us_ring.load()/1e3/nj, s.us_issue.load()/1e3/nj, (unsigned long long) s.n_forced);
             if (lm_layers > 0) {
-                LLAMA_LOG_INFO("llama_moe_cache: layer-major prompt order: %zu batches, %zu graphs read the ring "
+                // on stderr, as the context's engagement lines: a job checks them at any log level
+                fprintf(stderr, "llama_moe_cache: layer-major prompt order: %zu batches, %zu graphs read the ring "
                     "entries of their group's first piece\n", n_lm_batches, n_lm_reused);
+                fflush(stderr);
             }
             stream.reset(); // stops the issuer and finishes its copies before the banks go
         }
@@ -2878,10 +2884,11 @@ struct llama_moe_cache::impl {
     }
 
     void init_stream() {
-        if (const char * e = getenv("LLAMA_PROMPT_LAYER_MAJOR"); e != nullptr && atoi(e) > 0) {
-            lm_layers    = atoi(e);
-            stream_n_buf = std::max(2, 2*lm_layers);
-        }
+        // the layer-major order is the context's decision (lm_layers, given at construction): its batches lend a ring of
+        // 2g layers (two groups, so a group's uploads run while the device computes the one before), every other batch
+        // the default two; the streamer and the slot maps are made for the larger
+        stream_n_buf = 2;
+        stream_n_max = std::max(2, 2*lm_layers);
         if (reader) {
             LLAMA_LOG_WARN("%s: prefill streaming needs the host experts in memory, not read with direct I/O; it is off\n", __func__);
             return;
@@ -2894,7 +2901,7 @@ struct llama_moe_cache::impl {
             if (!any) {
                 continue;
             }
-            stream = moe_cache_streamer::create(devices[id].backend, stream_n_buf);
+            stream = moe_cache_streamer::create(devices[id].backend, stream_n_max);
             if (stream) {
                 stream_device = (int32_t) id;
             }
@@ -2919,11 +2926,11 @@ struct llama_moe_cache::impl {
         }
         stream_ticket.assign(layers.size(), 0);
         stream_buf.assign(layers.size(), 0);
-        stream_last.assign(stream_n_buf, 0);
+        stream_last.assign(stream_n_max, 0);
         if (lm_layers > 0) {
-            fprintf(stderr, "llama_moe_cache: layer-major prompt order: groups of %d layers, a ring of %d layers (two "
-                "groups), the residual between groups in slots lent below it (LLAMA_PROMPT_LAYER_MAJOR)\n", lm_layers,
-                stream_n_buf);
+            fprintf(stderr, "llama_moe_cache: layer-major prompt order: groups of %d layers, its batches lend a ring of %d "
+                "layers (two groups) and the residual between groups in slots below it; other batches the ring of 2\n",
+                lm_layers, stream_n_max);
         }
         stream_waited.assign(layers.size(), 0);
         for (const group & g : groups) {
@@ -2954,7 +2961,7 @@ struct llama_moe_cache::impl {
             group & g = groups[ig];
             if (stream_group_ok(g, stream_device)) {
                 g.stream_map = ggml_new_tensor_2d(stream_map_ctx.get(), GGML_TYPE_I32, 1,
-                    (int64_t) stream_n_buf*stream_n_expert(g));
+                    (int64_t) stream_n_max*stream_n_expert(g));
                 ggml_format_name(g.stream_map, "moe_cache.%zu.stream_map", ig);
             }
         }
@@ -3165,24 +3172,30 @@ struct llama_moe_cache::impl {
         }
         std::fill(stream_ticket.begin(), stream_ticket.end(), 0);
 
-        if (stream_list.empty()) {
-            bool lent = false;
-            for (const group & g : groups) {
-                lent = lent || g.lru.n_lent > 0;
-            }
-            if (lent) {
-                stream->drain();
-                for (group & g : groups) {
-                    if (g.lru.n_lent > 0) {
-                        g.lru.give_back();
-                        if (loan_refill) {
-                            refill_loan(g);
-                        }
+        bool lent = false;
+        for (const group & g : groups) {
+            lent = lent || g.lru.n_lent > 0;
+        }
+        // no streamed layers: the slots come back, except inside a layer-major batch (its boundary is in them; a range
+        // without host experts, a model with some experts on the device). A ring lent for the other size (a
+        // layer-major batch's 2g entries and its boundary, or the default two before one): back as well, then lent
+        // again below with a fence, since the copies of one layout's entries are not ordered after the graphs that read
+        // the other's
+        if (lent && ((stream_list.empty() && !lm_on) || lend_n_buf != stream_n_buf)) {
+            stream->drain();
+            for (group & g : groups) {
+                if (g.lru.n_lent > 0) {
+                    g.lru.give_back();
+                    if (loan_refill) {
+                        refill_loan(g);
                     }
                 }
-                lm_ig    = -1;
-                lm_extra = 0;
             }
+            lm_ig      = -1;
+            lm_extra   = 0;
+            lend_n_buf = 0;
+        }
+        if (stream_list.empty()) {
             return;
         }
 
@@ -3199,6 +3212,7 @@ struct llama_moe_cache::impl {
                 }
                 g.lru.lend(stream_ring0(g), g.n_slots);
                 n_stream_lends++;
+                lend_n_buf = stream_n_buf;
                 fence = true;
             }
         }
@@ -3338,6 +3352,24 @@ struct llama_moe_cache::impl {
         if (ig < 0) {
             return nullptr;
         }
+        // the batch's ring: 2g entries (two groups); every group streamed with the default ring must hold it and a layer
+        // more, else the batch runs piece by piece with the default ring
+        std::vector<bool> ok2(groups.size());
+        for (size_t i = 0; i < groups.size(); ++i) {
+            ok2[i] = stream_group_ok(groups[i], stream_device);
+        }
+        stream_n_buf = stream_n_max;
+        const auto refuse = [&]() -> ggml_tensor * {
+            stream_n_buf = 2;
+            return nullptr;
+        };
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (ok2[i] && !stream_group_ok(groups[i], stream_device)) {
+                LLAMA_LOG_WARN("%s: layer-major prompt order: a group of %d slots cannot lend a ring of %d layers and keep "
+                    "one; the batch runs piece by piece\n", __func__, groups[i].n_slots, stream_n_max);
+                return refuse();
+            }
+        }
         group & g = groups[ig];
         // the slots' storage: the blobs, else the bank with the largest slots
         ggml_tensor * base = g.blob_bank;
@@ -3347,7 +3379,7 @@ struct llama_moe_cache::impl {
             }
         }
         if (base == nullptr || base->buffer == nullptr) {
-            return nullptr;
+            return refuse();
         }
         const size_t  S     = base->nb[2];
         const size_t  bytes = (size_t) width*rows*n_pieces*sizeof(float);
@@ -3358,14 +3390,14 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: layer-major prompt order: a boundary of %.1f MiB needs %d slots, the cache has room "
                 "for %d below its ring; the batch runs piece by piece\n", __func__, bytes/1048576.0, extra,
                 stream_ring0(g) - g.lru.n_retired - stream_n_expert(g));
-            return nullptr;
+            return refuse();
         }
         bool lent = false;
         for (const group & gg : groups) {
             lent = lent || gg.lru.n_lent > 0;
         }
-        if (lent && (lm_ig != ig || lm_extra < extra)) {
-            // the slots lent now hold no boundary this large: back, then lent again with it
+        if (lent && (lm_ig != ig || lm_extra < extra || lend_n_buf != stream_n_buf)) {
+            // the slots lent now hold no boundary this large (or the default ring): back, then lent again with it
             stream->drain();
             for (group & gg : groups) {
                 if (gg.lru.n_lent > 0) {
@@ -3375,8 +3407,9 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
-            lm_ig    = -1;
-            lm_extra = 0;
+            lm_ig      = -1;
+            lm_extra   = 0;
+            lend_n_buf = 0;
         }
         if (g.lru.n_lent == 0) {
             admit_wait(g);
@@ -3385,6 +3418,7 @@ struct llama_moe_cache::impl {
             }
             g.lru.lend(stream_ring0(g) - extra, g.n_slots);
             n_stream_lends++;
+            lend_n_buf = stream_n_buf;
             lm_fence = true;
             lm_ig    = ig;
             lm_extra = extra;
@@ -3394,17 +3428,23 @@ struct llama_moe_cache::impl {
                     stream_ring0(g) - extra);
             }
         }
-        ggml_init_params params = {
-            /*.mem_size   =*/ ggml_tensor_overhead(),
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        lm_ctx.reset(ggml_init(params));
-        ggml_tensor * t = ggml_new_tensor_3d(lm_ctx.get(), GGML_TYPE_F32, width, rows, n_pieces);
-        ggml_set_name(t, "lm_boundary");
         void * addr = (char *) base->data + (size_t) (stream_ring0(g) - lm_extra)*S;
-        if (ggml_backend_tensor_alloc(base->buffer, t, addr) != GGML_STATUS_SUCCESS) {
-            return nullptr;
+        ggml_tensor * t = lm_ctx ? ggml_get_first_tensor(lm_ctx.get()) : nullptr;
+        if (t == nullptr || t->data != addr || t->ne[0] != width || t->ne[1] != rows || t->ne[2] != n_pieces) {
+            // a new boundary (the context starts a new generation of graphs, llm_graph_params::lm_gen); else the same
+            // tensor, and the graphs of the batch before stay reusable
+            ggml_init_params params = {
+                /*.mem_size   =*/ ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            lm_ctx.reset(ggml_init(params));
+            t = ggml_new_tensor_3d(lm_ctx.get(), GGML_TYPE_F32, width, rows, n_pieces);
+            ggml_set_name(t, "lm_boundary");
+            if (ggml_backend_tensor_alloc(base->buffer, t, addr) != GGML_STATUS_SUCCESS) {
+                lm_ctx.reset();
+                return refuse();
+            }
         }
         lm_on = true;
         lm_gi = 0;
@@ -3659,8 +3699,9 @@ struct llama_moe_cache::impl {
                     gg.lru.give_back();
                 }
             }
-            lm_ig    = -1;
-            lm_extra = 0;
+            lm_ig      = -1;
+            lm_extra   = 0;
+            lend_n_buf = 0;
         }
         admit_wait(g);
         const size_t n0 = elastic_evicted.size();
@@ -3805,8 +3846,9 @@ struct llama_moe_cache::impl {
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-        const char * profile, const char * profile_save, bool host_op, bool stream, size_t elastic_front) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, profile, profile_save, host_op, stream, elastic_front)) {
+        const char * profile, const char * profile_save, bool host_op, bool stream, size_t elastic_front, int32_t lm_group) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, profile, profile_save, host_op, stream, elastic_front,
+        lm_group)) {
 }
 
 bool llama_moe_cache::elastic() const {
@@ -4067,6 +4109,18 @@ void llama_moe_cache::lm_end() {
     pimpl->lm_on = false;
     pimpl->lm_gi = 0;
     pimpl->lm_k  = 0;
+    // the next batch streams with the default ring of two unless it is layer-major too (lm_begin sets 2g again)
+    pimpl->stream_n_buf = 2;
+}
+
+bool llama_moe_cache::stream_totals(uint64_t & bytes_up, uint64_t & bytes_moved, uint64_t & n_graphs) const {
+    if (!pimpl->stream) {
+        return false;
+    }
+    bytes_up    = pimpl->stream->bytes_up.load();
+    bytes_moved = pimpl->stream->bytes_moved.load();
+    n_graphs    = pimpl->stream->n_graphs;
+    return true;
 }
 
 ggml_tensor * llama_moe_cache::get_stream_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {

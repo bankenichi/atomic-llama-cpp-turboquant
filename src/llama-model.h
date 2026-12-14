@@ -1169,6 +1169,11 @@ struct llama_model {
     // parameters. The recurrent memory's rows follow the answer, so it is asked before the memory is made.
     virtual bool gdn_basalt_supported(const llama_cparams & /*cparams*/) const { return false; }
 
+    // layer-major prompt order (Basalt port prefill row 4b): whether the graph builder builds a range of layers
+    // [il_begin, il_end) of one ubatch, the residual between ranges in a boundary tensor (llm_graph_params il_begin,
+    // il_end, lm_piece, lm_boundary). The context asks this, not the architecture, before it turns the order on.
+    virtual bool supports_layer_range() const { return false; }
+
     bool has_streamed() const { return !streamed.empty(); }
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;

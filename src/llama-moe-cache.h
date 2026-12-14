@@ -60,7 +60,9 @@ public:
     //         the next smaller ubatch (Basalt's prefill streaming)
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
             const char * profile = nullptr, const char * profile_save = nullptr, bool host_op = false, bool stream = false,
-            size_t elastic_front = 0);
+            size_t elastic_front = 0, int32_t lm_group = 0);
+    // lm_group: the context's layer-major decision (layers a group, 0: off); the ring the streamer is made for holds
+    // 2 lm_group layers, a layer-major batch lends them all, every other batch the default two
     ~llama_moe_cache();
 
     // before a graph is computed: with hosted layers, admit the experts missed by the last hosted graph, upload the
@@ -105,7 +107,13 @@ public:
     void lm_piece(int32_t group, uint32_t piece);
 
     // after the batch: back to the piece by piece order (the slots come back at the next graph without streamed layers)
+    // and to the default ring of two
     void lm_end();
+
+    // prefill streaming's running totals (false without streaming): the expert bytes uploaded from the host, the bytes
+    // copied from cached slots, and the streamed graphs. The context prints them with its host timing after each prompt,
+    // so a server that is killed still shows what crossed the link per prompt
+    bool stream_totals(uint64_t & bytes_up, uint64_t & bytes_moved, uint64_t & n_graphs) const;
 
     // prefill streaming: the ring view that the matmul of w reads, for the layer being built, nullptr if not streamed
     ggml_tensor * get_stream_weight(const ggml_tensor * w) const;

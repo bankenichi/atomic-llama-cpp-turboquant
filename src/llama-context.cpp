@@ -434,15 +434,13 @@ llama_context::llama_context(
         mtp_shape_graphs = atoi(e) != 0;  // fork (round K3, D3): see mtp_shape_graphs
     }
 
-    // fork (layer-major prompt order, Basalt port prefill row 4b): see lm_prefix; qwen4exp (without per-layer
-    // embeddings) and qwen35moe build layer ranges; the target context only
+    // fork (layer-major prompt order, Basalt port prefill row 4b): asked with LLAMA_PROMPT_LAYER_MAJOR=g (layers a
+    // group); decided once the memory exists, before the MoE cache is made (which is told the decision), see lm_prefix
     if (const char * e = getenv("LLAMA_PROMPT_LAYER_MAJOR"); e != nullptr && atoi(e) > 0) {
-        const bool range = (model.arch == LLM_ARCH_QWEN4EXP && hparams.ple_n_heads == 0) || model.arch == LLM_ARCH_QWEN35MOE;
-        if (range && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-            lm_group = atoi(e);
-            LLAMA_LOG_INFO("%s: layer-major prompt order: groups of %d layers for the prompt batches of several ubatches "
-                "(LLAMA_PROMPT_LAYER_MAJOR)\n", __func__, lm_group);
-        }
+        lm_asked = atoi(e);
+    }
+    if (const char * e = getenv("LLAMA_PROMPT_LAYER_MAJOR_CHECK"); e != nullptr && atoi(e) != 0) {
+        lm_check = true; // the bit-exactness check without a streamed cache, see lm_check
     }
 
     if (const char * e = getenv("LLAMA_HOST_TIMING"); e != nullptr && atoi(e) != 0) {
@@ -813,6 +811,36 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        // layer-major prompt order: on for a target context whose model's graph builds layer ranges and whose memory
+        // replays a batch, with the MoE cache's prefill streaming (the order exists so that a streamed expert goes up
+        // once a batch). The one owner of the decision: the cache is told it and sizes its ring by it. One line on
+        // stderr either way (a server's log hides the library's info lines)
+        if (lm_asked > 0) {
+            const char * off = nullptr;
+            if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+                off = "not a target context";
+            } else if (!model.supports_layer_range()) {
+                off = "the model's graph does not build layer ranges (llama_model::supports_layer_range)";
+            } else if (!memory || !memory->supports_replay()) {
+                off = "the memory cannot replay a batch (llama_memory_i::supports_replay)";
+            } else if (!lm_check && (cparams.moe_cache_size == 0 || !cparams.moe_stream)) {
+                off = "no MoE cache with prefill streaming (--moe-cache-mib, --moe-stream)";
+            } else if (lm_asked >= (int32_t) model.hparams.n_layer()) {
+                off = "a group would hold every layer";
+            }
+            lm_group = off == nullptr ? lm_asked : 0;
+            if (off == nullptr) {
+                fprintf(stderr, "llama_context: layer-major prompt order ON: groups of %d layers for the prompt batches "
+                    "of several ubatches (LLAMA_PROMPT_LAYER_MAJOR)%s\n", lm_group, lm_check ? "; check mode "
+                    "(LLAMA_PROMPT_LAYER_MAJOR_CHECK): without a streamed MoE cache the boundary is the context's own, "
+                    "for the logits test only" : "");
+            } else {
+                fprintf(stderr, "llama_context: layer-major prompt order OFF (LLAMA_PROMPT_LAYER_MAJOR=%d): %s\n",
+                    lm_asked, off);
+            }
+            fflush(stderr);
+        }
+
         if (cparams.moe_cache_size > 0) {
             // round B (llama-elastic.h): with an elastic KV, the cache's first slots are what the KV can take: its
             // unbacked cells and the reserve, in granules (Basalt's kv_tail_bytes; a solo session has no window headroom)
@@ -825,7 +853,8 @@ llama_context::llama_context(
                 }
             }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
-                params.moe_cache_profile, params.moe_cache_profile_save, cparams.moe_host_op, cparams.moe_stream, elastic_front);
+                params.moe_cache_profile, params.moe_cache_profile_save, cparams.moe_host_op, cparams.moe_stream, elastic_front,
+                lm_group);
             if (elastic_kv && moe_cache->elastic()) {
                 elastic_kv->cache = moe_cache.get();
             }
@@ -917,8 +946,15 @@ llama_context::~llama_context() {
         host_t.report();
     }
     if (lm_group > 0) {
-        LLAMA_LOG_INFO("%s: layer-major prompt order: %llu batches, %llu graphs before their last group\n", __func__,
-            (unsigned long long) lm_batches, (unsigned long long) lm_graphs);
+        // stderr: a server's log hides the library's info lines
+        uint64_t skipped = 0;
+        for (uint64_t n : lm_skipped) {
+            skipped += n;
+        }
+        fprintf(stderr, "llama_context: layer-major prompt order: %llu batches, %llu graphs before their last group, "
+            "%llu batches of several pieces ran piece by piece\n", (unsigned long long) lm_batches,
+            (unsigned long long) lm_graphs, (unsigned long long) skipped);
+        fflush(stderr);
     }
     for (auto & ev : nextn_ev) {
         if (ev) {
@@ -3166,22 +3202,45 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 int llama_context::lm_prefix(llama_memory_context_i * mctx, bool & used) {
     used   = false;
     lm_cur = {};
-    if (lm_group <= 0 || !moe_cache || mctx == nullptr) {
+    if (lm_group <= 0 || mctx == nullptr || mctx->n_ubatches() < 2) {
         return 0;
     }
     const int32_t  n_layer    = (int32_t) model.hparams.n_layer();
     const uint32_t n_pieces   = mctx->n_ubatches();
-    const int64_t  stream_min = moe_cache->lm_stream_min();
+    // without a streamed cache only the check mode runs the order (every piece size, the boundary the context's own)
+    const int64_t  cache_min  = moe_cache ? moe_cache->lm_stream_min() : 0;
+    const bool     own        = cache_min <= 0 && lm_check;
+    const int64_t  stream_min = own ? 1 : cache_min;
+    // a batch of several pieces that runs piece by piece: counted by reason, the first of each on stderr
+    static const char * const why_text[LM_SKIP_N] = {
+        "the MoE cache does not stream prompts",
+        "embeddings, non-causal attention, an MTP chain or layer taps",
+        "its first piece is below the stream size or holds several sequences",
+        "the memory did not keep the first piece's state (replay_save)",
+        "the MoE cache has no room for the boundary beside the ring",
+    };
+    const auto skip = [&](int why) {
+        if (lm_skipped[why]++ == 0) {
+            fprintf(stderr, "llama_context: layer-major prompt order: a batch of %u pieces runs piece by piece: %s "
+                "(the first such batch; counted at exit)\n", n_pieces, why_text[why]);
+            fflush(stderr);
+        }
+    };
     bool taps = cparams.embeddings_layer_inp_dev || cparams.n_capture_layers > 0;
     for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         taps = taps || cparams.embeddings_layer_inp[il];
     }
-    if (n_pieces < 2 || stream_min <= 0 || lm_group >= n_layer || cparams.embeddings || !cparams.causal_attn ||
-            cparams.mtp_chain_n > 0 || taps) {
+    if (stream_min <= 0) {
+        skip(0);
+        return 0;
+    }
+    if (cparams.embeddings || !cparams.causal_attn || cparams.mtp_chain_n > 0 || taps) {
+        skip(1);
         return 0;
     }
     const llama_ubatch & u0 = mctx->get_ubatch();
     if ((int64_t) u0.n_tokens < stream_min || u0.n_seqs_unq != 1) {
+        skip(2);
         return 0;
     }
     const llama_seq_id seq0 = u0.seq_id[0][0];
@@ -3193,16 +3252,26 @@ int llama_context::lm_prefix(llama_memory_context_i * mctx, bool & used) {
         return -3;
     }
     if (!mctx->replay_save()) {
+        skip(3);
         lm_cur.replay = true; // the loop takes the first piece as applied
         return 0;
     }
 
     // the residual between layers: qwen4exp's hc streams, else one row
     const int64_t width = (int64_t) model.hparams.n_embd*std::max<uint32_t>(1, model.hparams.dsv4_hc_mult);
-    ggml_tensor * boundary = moe_cache->lm_begin(width, cparams.n_ubatch, n_pieces);
+    ggml_tensor * boundary = own ? lm_check_boundary(width, cparams.n_ubatch, n_pieces)
+                                 : moe_cache->lm_begin(width, cparams.n_ubatch, n_pieces);
     if (boundary == nullptr) {
+        skip(4);
         lm_cur.replay = true;
         return 0;
+    }
+
+    if (boundary != lm_key_t || boundary->data != lm_key_data || boundary->ne[2] != lm_key_n) {
+        lm_gen++;
+        lm_key_t    = boundary;
+        lm_key_data = boundary->data;
+        lm_key_n    = boundary->ne[2];
     }
 
     const auto fail = [&](ggml_status status) -> int {
@@ -3238,8 +3307,11 @@ int llama_context::lm_prefix(llama_memory_context_i * mctx, bool & used) {
             lm_cur.il_end   = (gi + 1)*lm_group;
             lm_cur.piece    = k;
             lm_cur.boundary = boundary;
+            lm_cur.gen      = lm_gen;
             lm_cur.replay   = gi > 0 || k == 0; // piece 0 of group 0 was applied above
-            moe_cache->lm_piece(gi, k);
+            if (!own) {
+                moe_cache->lm_piece(gi, k);
+            }
             n_outputs = 0; // the graphs before the last group have no outputs
 
             ggml_status status;
@@ -3255,19 +3327,55 @@ int llama_context::lm_prefix(llama_memory_context_i * mctx, bool & used) {
         }
     }
 
+    // every layer-major batch says so on stderr (the engagement a job checks before it reports a number for the order)
     if (host_t.on) {
-        fprintf(stderr, "llama_context: layer-major prompt order: %u pieces of up to %u tokens, %d groups of %d layers; "
-            "the groups before the last took %.1f ms to queue\n", n_pieces, cparams.n_ubatch, n_groups, lm_group,
-            (ggml_time_us() - t_lm0)/1000.0);
+        fprintf(stderr, "llama_context: layer-major batch %llu: %u pieces of up to %u tokens, %d groups of %d layers; "
+            "the groups before the last took %.1f ms to queue\n", (unsigned long long) lm_batches, n_pieces,
+            cparams.n_ubatch, n_groups, lm_group, (ggml_time_us() - t_lm0)/1000.0);
+    } else {
+        fprintf(stderr, "llama_context: layer-major batch %llu: %u pieces of up to %u tokens, %d groups of %d layers\n",
+            (unsigned long long) lm_batches, n_pieces, cparams.n_ubatch, n_groups, lm_group);
     }
+    fflush(stderr);
 
     // the last group's layers, for the loop
     lm_cur.il_begin = (n_groups - 1)*lm_group;
     lm_cur.il_end   = -1;
     lm_cur.piece    = 0;
     lm_cur.boundary = boundary;
+    lm_cur.gen      = lm_gen;
     lm_cur.replay   = true;
+    lm_cur.own      = own;
     return 0;
+}
+
+ggml_tensor * llama_context::lm_check_boundary(int64_t width, int64_t rows, int64_t n_pieces) {
+    // one F32 [width, rows, n_pieces] tensor in a buffer of the first layer's device, kept while it is large enough
+    const size_t need = (size_t) width*rows*n_pieces*sizeof(float);
+    if (lm_check_ctx) {
+        ggml_tensor * t = ggml_get_first_tensor(lm_check_ctx.get());
+        if (t != nullptr && t->ne[0] == width && t->ne[1] == rows && t->ne[2] == n_pieces) {
+            return t; // the same boundary: the graphs of an earlier batch stay reusable
+        }
+    }
+    if (!lm_check_buf || ggml_backend_buffer_get_size(lm_check_buf.get()) < need) {
+        lm_check_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(model.dev_layer(0)), need));
+        if (!lm_check_buf) {
+            return nullptr;
+        }
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    lm_check_ctx.reset(ggml_init(params));
+    ggml_tensor * t = ggml_new_tensor_3d(lm_check_ctx.get(), GGML_TYPE_F32, width, rows, n_pieces);
+    ggml_set_name(t, "lm_boundary");
+    if (ggml_backend_tensor_alloc(lm_check_buf.get(), t, ggml_backend_buffer_get_base(lm_check_buf.get())) != GGML_STATUS_SUCCESS) {
+        return nullptr;
+    }
+    return t;
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -3568,7 +3676,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 return -3;
             }
             lm_cur.piece = lm_piece;
-            moe_cache->lm_piece(lm_last_group, lm_piece);
+            if (!lm_cur.own) {
+                moe_cache->lm_piece(lm_last_group, lm_piece);
+            }
             lm_piece++;
         }
 
@@ -3866,6 +3976,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (host_on && (batch_inp.tokens.size() >= 64 ||
             (host_t.every > 0 && (host_t.n_decode + host_t.n_decode1) % host_t.every == 0))) {
         host_t.report();
+        // the prefill streaming's running totals: the expert bytes that crossed the link, per prompt by difference
+        uint64_t up = 0, moved = 0, ng = 0;
+        if (moe_cache && moe_cache->stream_totals(up, moved, ng)) {
+            fprintf(stderr, "llama_context: prefill streaming totals: %.3f GiB uploaded, %.3f GiB from cached slots, "
+                "%llu streamed graphs\n", up/1073741824.0, moved/1073741824.0, (unsigned long long) ng);
+            fflush(stderr);
+        }
     }
 
     if (layer_inp_dev && ev_layer_inp_written) {
@@ -4467,6 +4584,7 @@ llm_graph_params llama_context::graph_params(
         /*.il_end      =*/ lm_cur.il_end,
         /*.lm_piece    =*/ lm_cur.piece,
         /*.lm_boundary =*/ lm_cur.boundary,
+        /*.lm_gen      =*/ lm_cur.gen,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
@@ -6203,6 +6321,10 @@ void llama_context::moe_usage_save() {
     if (moe_cache) {
         moe_cache->usage_save();
     }
+}
+
+uint64_t llama_layer_major_batches(const llama_context * ctx) {
+    return ctx == nullptr ? 0 : ctx->layer_major_batches();
 }
 
 void llama_context::moe_usage_restore() {

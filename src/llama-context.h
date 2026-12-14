@@ -69,6 +69,8 @@ struct llama_context {
     // Basalt port prefill row 5: see llama_moe_usage_save
     void moe_usage_save();
     void moe_usage_restore();
+    // Basalt port prefill row 4b: see llama_layer_major_batches
+    uint64_t layer_major_batches() const { return lm_batches; }
     bool elastic_settle();
     uint64_t elastic_room_wanted(int64_t positions) const;
 
@@ -614,10 +616,28 @@ private:
         uint32_t      piece    = 0;
         ggml_tensor * boundary = nullptr;
         bool          replay   = false; // process_ubatch: the memory context was sought to `piece`, not applied
+        bool          own      = false; // the boundary is the context's (check mode): the MoE cache is not told
+        uint64_t      gen      = 0;     // llm_graph_params::lm_gen
     };
+    // the last boundary's tensor, data and pieces; a change makes a new generation (lm_prefix)
+    uint64_t            lm_gen      = 0;
+    const ggml_tensor * lm_key_t    = nullptr;
+    const void *        lm_key_data = nullptr;
+    int64_t             lm_key_n    = 0;
     layer_major lm_cur;
-    int32_t     lm_group = 0; // layers a group, 0: off
+    int32_t     lm_asked = 0; // LLAMA_PROMPT_LAYER_MAJOR
+    int32_t     lm_group = 0; // layers a group, 0: off (decided after the model's and the memory's capabilities)
     uint64_t    lm_batches = 0, lm_graphs = 0;
+    // LLAMA_PROMPT_LAYER_MAJOR_CHECK=1: the order also runs without a streamed MoE cache, its boundary in a buffer of
+    // the context's on the first layer's device; for the bit-exactness test against the piece order (test-llama-archs
+    // --layer-major, the CPU backend), it has no speed meaning
+    bool                    lm_check = false;
+    ggml_context_ptr        lm_check_ctx;
+    ggml_backend_buffer_ptr lm_check_buf;
+    ggml_tensor * lm_check_boundary(int64_t width, int64_t rows, int64_t n_pieces);
+    // batches of several pieces that ran piece by piece, by reason (lm_prefix); the first of each reason is logged
+    static constexpr int LM_SKIP_N = 5;
+    uint64_t    lm_skipped[LM_SKIP_N] = {};
     // runs the groups before the last of a prompt batch; false: the batch runs piece by piece (nothing was computed)
     int lm_prefix(llama_memory_context_i * mctx, bool & used);
 

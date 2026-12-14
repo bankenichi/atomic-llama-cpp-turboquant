@@ -81,6 +81,9 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // layer-major prompt order: the hybrid's parts and the indexer cache replay (the k-pool layout is kept per ubatch)
+    bool supports_replay() const override;
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 

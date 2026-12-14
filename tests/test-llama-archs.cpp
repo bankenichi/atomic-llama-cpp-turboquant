@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <random>
@@ -201,6 +202,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --layer-major            Check the layer-major prompt order against the piece order (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2079,6 +2081,165 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value != nullptr ? value : ""); // an empty value removes the variable
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// --layer-major: the layer-major prompt order (LLAMA_PROMPT_LAYER_MAJOR=g in its check mode, the boundary the context's
+// own, no streamed MoE cache) against the piece order on the CPU backend, for the archs whose graph builds layer ranges.
+// Two prompt batches of several ubatches and one token; every logit must be equal and both prompt batches must run in
+// the layer-major order (llama_layer_major_batches). qwen4exp runs twice: its per-layer embedding block on layer 0
+// (the first group) and on layer 2 (a later group), so the block is built in the group that holds it
+static int test_layer_major(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    // pieces above qwen4exp's 16-token deferred PLE gather, so the prompt path's gather is the one checked
+    const uint32_t n_ubatch = 32;
+    const std::vector<uint32_t> batches = { 128, 96, 1 }; // 4 pieces, 3 pieces, one token (the toy's n_ctx is 256)
+    const uint64_t n_lm_want = 2;
+    uint32_t n_all = 0;
+    for (uint32_t n : batches) {
+        n_all += n;
+    }
+    const std::vector<llama_token> tokens = get_tokens(n_all, 128, seed);
+
+    struct variant {
+        llm_arch arch;
+        int32_t  ple_layer; // < 0: the arch's own layout
+    };
+    const variant variants[] = {
+        { LLM_ARCH_QWEN4EXP,  0 },
+        { LLM_ARCH_QWEN4EXP,  2 },
+        { LLM_ARCH_QWEN35MOE, -1 },
+    };
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    common_log_flush(common_log_main());
+    LOG("|%12s|%6s|%4s|%6s|%12s|%12s|%10s|%s\n", "Model arch.", "Config", "PLE", "Groups", "max |diff|", "NMSE",
+        "LM batches", "Status");
+
+    for (const variant & v : variants) {
+        if (!arch_matches(arch_filter, v.arch) || !arch_supported(v.arch)) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(v.arch)) {
+                continue;
+            }
+            if (!moe && moe_mandatory(v.arch)) {
+                continue;
+            }
+            const char * config_name = moe ? "MoE" : "Dense";
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(v.arch, moe, 4);
+            if (v.ple_layer >= 0) {
+                const uint32_t l = (uint32_t) v.ple_layer;
+                gguf_set_arr_data(gguf_ctx.get(), llama_arch_kv_name(v.arch, LLM_KV_PLE_LAYERS).c_str(), GGUF_TYPE_UINT32, &l, 1);
+            }
+            const std::string ple = v.ple_layer >= 0 ? std::to_string(v.ple_layer) : "-";
+
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER);
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+            const int32_t  n_layer = llama_model_n_layer(model.get());
+
+            // the logits of every token of the three batches, and the layer-major batches the context counted
+            const auto run = [&](int32_t g, uint64_t & n_lm) {
+                if (g > 0) {
+                    set_env("LLAMA_PROMPT_LAYER_MAJOR", std::to_string(g).c_str());
+                    set_env("LLAMA_PROMPT_LAYER_MAJOR_CHECK", "1");
+                }
+                llama_context_params ctx_params = llama_context_default_params();
+                ctx_params.n_ctx           = 0;
+                ctx_params.n_threads       = 4;
+                ctx_params.n_threads_batch = 4;
+                ctx_params.n_batch         = batches[0];
+                ctx_params.n_ubatch        = n_ubatch;
+                ud.verbosity = LOG_LEVEL_OUTPUT;
+                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                ud.verbosity = verbosity;
+                set_env("LLAMA_PROMPT_LAYER_MAJOR", nullptr);
+                set_env("LLAMA_PROMPT_LAYER_MAJOR_CHECK", nullptr);
+                if (!lctx) {
+                    throw std::runtime_error("failed to create llama context");
+                }
+                std::vector<float> ret;
+                ret.reserve((size_t) n_all*n_vocab);
+                common_batch batch(lctx.get());
+                uint32_t pos = 0;
+                for (uint32_t n : batches) {
+                    batch.clear();
+                    for (uint32_t i = 0; i < n; i++) {
+                        batch.add(tokens[pos + i], pos + i, 0, true);
+                    }
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                        throw std::runtime_error("failed to decode batch");
+                    }
+                    for (uint32_t i = 0; i < n; i++) {
+                        const float * logits_ith = llama_get_logits_ith(lctx.get(), i);
+                        ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+                    }
+                    pos += n;
+                }
+                n_lm = llama_layer_major_batches(lctx.get());
+                return ret;
+            };
+
+            uint64_t n_lm_ref = 0;
+            const std::vector<float> ref = run(0, n_lm_ref);
+            for (int32_t g = 1; g < n_layer; ++g) {
+                uint64_t n_lm = 0;
+                const std::vector<float> got = run(g, n_lm);
+                double max_diff = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    max_diff = std::max(max_diff, (double) std::fabs(ref[i] - got[i]));
+                }
+                const double nmse_val = nmse(ref, got);
+                const bool ok = got.size() == ref.size() && max_diff == 0.0 && n_lm == n_lm_want && n_lm_ref == 0;
+                LOG("|%12s|%6s|%4s|%6d|%12.3e|%12.3e|%10llu|%s\n", llama_arch_name(v.arch), config_name, ple.c_str(), g,
+                    max_diff, nmse_val, (unsigned long long) n_lm, ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m");
+                n_tests++;
+                n_failed += ok ? 0 : 1;
+            }
+        }
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    LOG("%zu/%zu layer-major tests passed\n", n_tests - n_failed, n_tests);
+    if (n_tests == 0) {
+        LOG_ERR("%s: no arch with layer ranges matched\n", __func__);
+        return 1;
+    }
+    return n_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2093,6 +2254,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool layer_major = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2181,6 +2343,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--layer-major") == 0) {
+            layer_major = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2201,6 +2365,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (layer_major) {
+            return test_layer_major(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

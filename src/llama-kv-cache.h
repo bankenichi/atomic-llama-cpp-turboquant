@@ -273,6 +273,9 @@ public:
 
     llama_kv_cache * get_kv_tail_cache() override { return this; }
 
+    // layer-major prompt order: a batch replays unless the exact tail moves rows between slots on each apply
+    bool supports_replay() const override { return !has_tail(); }
+
     // allocate the tail buffers and turn the tail on; n_reserve rows per sequence are kept exact past the window (so a
     // rollback of up to that many positions keeps them), n_ubatch sizes the slots of the rows of one ubatch
     // returns false with the reason when this cache cannot take a tail

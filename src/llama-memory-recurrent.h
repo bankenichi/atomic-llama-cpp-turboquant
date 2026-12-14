@@ -56,6 +56,9 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
+    // layer-major prompt order: a batch's ubatches replay with the cells and state indices each apply derived
+    bool supports_replay() const override { return true; }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;

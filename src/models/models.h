@@ -3203,6 +3203,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     // Basalt's GDN window on every GDN layer's device (ggml_gdn_commit, ggml_gdn_window)
     bool gdn_basalt_supported(const llama_cparams & cparams) const override;
 
+    // the graph builds layer ranges, the per-layer embedding block in the range that holds its layer
+    bool supports_layer_range() const override { return true; }
+
     // of idx, the rows whose background reads prefetch_next has not got under way since the last call; forgets the rest
     // (a verify takes its rows, what is left belongs to drafts it rejected)
     std::vector<int32_t> take_unread(const std::vector<int32_t> & idx) const;
@@ -3366,6 +3369,9 @@ struct llama_model_qwen35moe : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+
+    // the graph builds layer ranges (layer-major prompt order)
+    bool supports_layer_range() const override { return true; }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

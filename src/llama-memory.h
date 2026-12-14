@@ -182,6 +182,11 @@ struct llama_memory_i {
     // the attention KV cache that can take an exact tail (--kv-tail, docs/development/kv-exact-tail.md);
     // nullptr if this memory has none or does not support it
     virtual llama_kv_cache * get_kv_tail_cache() { return nullptr; }
+
+    // fork (layer-major prompt order, Basalt port prefill row 4b): whether this memory's batch contexts replay a batch
+    // (llama_memory_context_i::replay_save and replay_seek). Asked when the context is made; a batch can still refuse
+    // at its start (its first replay_save)
+    virtual bool supports_replay() const { return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;
