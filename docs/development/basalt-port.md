@@ -1244,6 +1244,31 @@ excluded):
 | `--spec-draft-cum` on the conv fixture with the pack's MTP head, beside the default (`--spec-draft-p-min`) and `--spec-draft-auto`, one column each: tokens accepted per step, drafts per step, decode tok/s, outputs identical at temperature 0 | design e, the rule (D2) | 10 |
 | The best prefill row with `--ctx-checkpoints 0` beside the default (16k and 64k) | the size of P12 and P13 together | 6 |
 
+### Round K: where the work without the card stands (hand-off, 2026-12-13)
+
+Done without the card, each opt-in with its row in the table above: the staged batched copies (P13,
+`GGML_CUDA_STAGED_COPY_MIB`), the stream plan's first step (design a, `GGML_CUDA_STREAM_PLAN=1`, log only) and the draft
+rule (design e, `--spec-draft-cum`). Next, in this order:
+
+1. **Design e, what a draft costs (D3).** How Basalt runs its MTP chain (which kernels, launches per draft, whether the
+   chain stays on the device between drafts) against the fork's path (one graph evaluation per draft), the port that
+   closes the difference, the tokens accepted per step the fork gets today with the pack's MTP on the conv fixture if
+   an existing log has it, and the D3 run in the table above.
+2. **Design c.** Basalt's NVFP4 MMQ instance, the grouped walk and `quantize_swiglu`, compiled, opt-in
+   (`GGML_CUDA_BASALT_ON=mmqprompt`), with CPU tests of the grouping tables, the dispatch decision and the GGUF scale
+   source.
+3. **Design d, the cache side.** The lending and refill rule in the MoE cache's residency table with CPU tests, and the
+   P8 row corrected against the fork trace's copy rate: 42.4 GB of copies per 16k prompt is about 1.8 s of bus time at
+   the rate Basalt's own trace shows, hidden today behind 2.5 s of kernels but the floor once they shrink toward the
+   ~990 ms target, so d is on the critical path.
+4. **Design b.** The mode-4 reader port (compile only), and a row in the owed table for the fork's turbo4 cache (already
+   rotated 4-bit): whether the mode-4 reader can take it, or what differs.
+5. **Design a, additions.** A P9 row that splits the 113 ms of host work outside CUDA calls by function (graph build,
+   scheduler allocation and reserve, llama-side batch preparation, the streamer thread), with the run that measures it
+   in the table above and a change for the largest part once known; step 2 becomes P14 and the 53 ms of stream
+   synchronizations; the side-branch launch is written only if the stream-plan log on the card shows regions whose size
+   pays for the events.
+
 ## Not yet ported
 
 - **Round B:** the VRAM budget (`--vram-reserve-mib`), the adaptive tier with heat swaps and its bus budget, elastic KV.
