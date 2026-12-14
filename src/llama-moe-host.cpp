@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -243,6 +244,17 @@ public:
             (unsigned long long) st_failures);
     }
 
+    std::string stats_str() const override {
+        char buf[320];
+        snprintf(buf, sizeof(buf), "host: %llu graphs, %llu layer publishes, %llu with misses (%.1f a graph), "
+            "%llu of %llu rows on the CPU (%.2f%%, %.2f a graph), pool %.3f ms a graph",
+            (unsigned long long) st_graphs, (unsigned long long) st_publish, (unsigned long long) st_publish_miss,
+            st_graphs ? (double) st_publish_miss/st_graphs : 0.0, (unsigned long long) st_rows,
+            (unsigned long long) st_rows_all, st_rows_all ? 100.0*st_rows/st_rows_all : 0.0,
+            st_graphs ? (double) st_rows/st_graphs : 0.0, st_graphs ? st_pool_ms/st_graphs : 0.0);
+        return buf;
+    }
+
 private:
     static void store_word(uint32_t * w, uint32_t v) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -384,6 +396,7 @@ private:
                 sv.n_used = nu;
                 sv.ids.assign(ids, ids + nt*nu);
                 st_publish++;
+                st_rows_all += (uint64_t) (nt*nu);
                 if (nm > 0) {
                     const auto t1 = clock::now();
                     serve_layer(il, nt, nu);
@@ -514,6 +527,7 @@ private:
     uint64_t st_publish = 0;
     uint64_t st_publish_miss = 0;
     uint64_t st_rows = 0;
+    uint64_t st_rows_all = 0; // the published rows, served on the device or the CPU
     uint64_t st_failures = 0;
     double   st_pool_ms = 0.0;
 };

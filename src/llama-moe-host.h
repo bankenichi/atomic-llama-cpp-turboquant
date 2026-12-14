@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 // the host experts of a layer
@@ -61,4 +62,7 @@ public:
     virtual void arm(const std::vector<int32_t> & layers) = 0;
 
     virtual void log_stats() const = 0;
+
+    // the running totals in one line (LLAMA_MOE_CACHE_STATS): call when the thread is idle (after wait_idle)
+    virtual std::string stats_str() const = 0;
 };

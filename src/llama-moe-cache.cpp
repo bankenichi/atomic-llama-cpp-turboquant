@@ -2214,6 +2214,15 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: hosted MoE: the last graph failed, its experts are not admitted\n", __func__);
         }
         n_hosted_graphs++;
+        // LLAMA_MOE_CACHE_STATS=N: the running totals on stderr every N hosted graphs (the server's log keeps stderr;
+        // the library's info lines it drops below -lv 4, and a killed server prints no exit statistics)
+        static const int stats_every = [] {
+            const char * e = getenv("LLAMA_MOE_CACHE_STATS");
+            return e != nullptr ? atoi(e) : 0;
+        }();
+        if (stats_every > 0 && n_hosted_graphs % (size_t) stats_every == 0) {
+            print_stats_line();
+        }
         // with the admitter, the fills below form its next batch. The queue holds at most two batches (one uploading,
         // one waiting): when graphs miss more than the link uploads per graph, the batches beyond are not admitted. An
         // unbounded queue grew by the difference every token, and the next prompt, whose copies wait for the admitter,
@@ -2722,6 +2731,29 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
         return true;
+    }
+
+    // LLAMA_MOE_CACHE_STATS: one line of running totals on stderr (the hosted graphs' admissions, the cache's slots and
+    // the host thread's rows); called between graphs, the host thread idle
+    void print_stats_line() const {
+        const stats & st = stats_small;
+        const size_t n = st.hits + st.misses;
+        int32_t slots = 0, filled = 0, lent = 0;
+        size_t experts = 0;
+        for (const group & g : groups) {
+            slots  += g.n_slots;
+            filled += g.lru.n_filled;
+            lent   += g.lru.n_lent;
+            experts += g.layers.size()*(size_t) g.ref[0]->ne[2];
+        }
+        fprintf(stderr, "moe-cache-stats: %zu hosted graphs; admissions: hits %zu, misses %zu (%zu on the CPU), hit rate "
+            "%.2f%%, uploaded %.1f MiB (%.3f MiB a graph), %zu graphs not admitted (queue full), %.1f cached experts a "
+            "graph not yet readable; slots %d of %zu experts (%.1f%%), %d filled, %d lent; %s\n",
+            n_hosted_graphs, st.hits, st.misses, st.cpu, n ? 100.0*st.hits/n : 0.0, st.bytes/1048576.0,
+            n_hosted_graphs ? st.bytes/1048576.0/n_hosted_graphs : 0.0, n_admit_skipped,
+            n_hosted_graphs ? (double) n_res_held/n_hosted_graphs : 0.0, slots, experts,
+            experts ? 100.0*slots/experts : 0.0, filled, lent, host ? host->stats_str().c_str() : "no host");
+        fflush(stderr);
     }
 
     void log_stats() const {

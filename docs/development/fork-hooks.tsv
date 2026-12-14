@@ -520,3 +520,4 @@ basalt-hcmix	src/models/models.h	(file)	\bbuild_hc_mix_fused\b	1	required
 basalt-hcmix	src/models/qwen4exp.cpp	(file)	\bbuild_hc_mix_fused\(	5	required	the main graph's reads take the pending write (definition and four calls)
 basalt-hcmix	src/models/qwen4exp.cpp	(file)	\bhc_flush\(res_hc, pend	4	required	PLE, a control vector, a layer tap and h_nextn apply the pending write first
 basalt-hcmix	tests/CMakeLists.txt	(file)	test-hc-mix	1	required	the op against the unfused ops on the CPU
+moe-cache	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_STATS	1	required	the running totals on stderr every N hosted graphs (Basalt port D1a, 2026-12-13)
