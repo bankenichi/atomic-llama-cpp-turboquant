@@ -1,0 +1,339 @@
+// Round B of the Basalt port: see llama-elastic.h. The arena and the manager's rules are Basalt's (decode/kv_arena.cpp,
+// core/expert_cache.cpp's segmented arena, serve/kv.cpp's kv_fit_side / kv_release_side / cache_regrow_side,
+// program/image_loan.cpp's kv_cache_spare_granules and kv_ceiling, Basalt v0.7.2, https://github.com/jesdga95/basalt,
+// commit c696074aa19b348df8efcdf2ce5da31f3a61293e, Copyright (c) 2026 Jesús Gulfo, MIT License, see
+// licenses/LICENSE-basalt), rewritten as glue over the fork's KV cache and MoE cache. Written for the fork by an AI
+// agent (Claude Opus 5.5).
+
+#include "llama-elastic.h"
+
+#include "llama-impl.h"
+#include "llama-kv-cache.h"
+#include "llama-moe-cache.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+
+// the manager's events go to stderr, as the MoE cache's statistics do: a server's log drops the library's info lines
+// below -lv 4, and a grow or a release is what round B's rows read
+#define LLAMA_ELASTIC_LOG(...) do { std::fprintf(stderr, __VA_ARGS__); std::fflush(stderr); } while (0)
+
+static std::string llama_elastic_mib(int64_t bytes) {
+    return std::to_string(bytes >> 20);
+}
+
+//
+// llama_elastic_request
+//
+
+static thread_local llama_elastic_request * g_elastic_request = nullptr;
+
+llama_elastic_request::llama_elastic_request(int64_t floor) : floor(floor), prev(g_elastic_request) {
+    g_elastic_request = this;
+}
+
+llama_elastic_request::~llama_elastic_request() {
+    g_elastic_request = prev;
+}
+
+llama_elastic_request * llama_elastic_request::current() {
+    return g_elastic_request;
+}
+
+//
+// llama_elastic_kv (Basalt's kv_fit_side / kv_release_side / cache_regrow_side, one card, a solo session)
+//
+
+int64_t llama_elastic_kv::cells() const {
+    int64_t c = max_cells;
+    for (const llama_kv_cache * kv : kvs) {
+        c = std::min<int64_t>(c, kv->get_elastic()->cells());
+    }
+    return c;
+}
+
+int64_t llama_elastic_kv::room() const {
+    size_t free  = 0;
+    size_t total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    return (int64_t) free - reserve;
+}
+
+size_t llama_elastic_kv::grow_bytes(int64_t c) const {
+    size_t b = 0;
+    for (const llama_kv_cache * kv : kvs) {
+        b += kv->get_elastic()->grow_bytes(c);
+    }
+    return b;
+}
+
+size_t llama_elastic_kv::bytes_for(int64_t c) const {
+    size_t b = 0;
+    for (const llama_kv_cache * kv : kvs) {
+        b += kv->get_elastic()->bytes_for(c);
+    }
+    return b;
+}
+
+size_t llama_elastic_kv::mapped_bytes() const {
+    size_t b = 0;
+    for (const llama_kv_cache * kv : kvs) {
+        b += kv->get_elastic()->mapped_bytes();
+    }
+    return b;
+}
+
+bool llama_elastic_kv::adjust(int64_t positions, std::string & err) {
+    if (positions <= cells()) {
+        return true;
+    }
+    // a solo session's slot_cells: the positions and a grow step (kv_fit raises it to the floor)
+    return fit(std::min<int64_t>(positions + step, max_cells), std::min<int64_t>(positions, max_cells), err);
+}
+
+bool llama_elastic_kv::trim(int64_t positions, std::string & err) {
+    // the cells in use stay whatever the caller asks (another sequence, a server slot, may hold them)
+    int64_t used = 0;
+    for (const llama_kv_cache * kv : kvs) {
+        used = std::max<int64_t>(used, kv->elastic_used());
+    }
+    const int64_t keep = std::max(positions, used);
+    return release(keep <= 0 ? 0 : keep + step, err);
+}
+
+bool llama_elastic_kv::fit(int64_t want, int64_t min_cells, std::string & e) {
+    const bool segmented = cache != nullptr && cache->elastic();
+    int64_t c = std::min<int64_t>(std::max<int64_t>(want, floor), max_cells);
+    int64_t add = (int64_t) grow_bytes(c);
+    if (add <= 0) {
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t had       = cells();
+    const int64_t before    = segmented ? cache->elastic_live() : 0;
+    const int64_t kv_before = (int64_t) mapped_bytes();
+    int64_t room = this->room();
+
+    bool drained    = false;
+    bool driver_oom = false;
+    for (int shrink_pass = 0;; ++shrink_pass) {
+        add = (int64_t) grow_bytes(c);
+        if (add <= 0) {
+            break;
+        }
+        auto fail_room = [&] {
+            n_short++;
+            e = "elastic KV: +" + llama_elastic_mib(add) + " MiB of KV would pass the VRAM it may use (" +
+                llama_elastic_mib(std::max<int64_t>(0, room)) + " MiB left above the reserve)";
+            return false;
+        };
+        if (add <= std::max<int64_t>(0, room) && !driver_oom) {
+            std::string me;
+            bool ok = true;
+            for (llama_kv_cache * kv : kvs) {
+                ok = ok && kv->get_elastic()->map(c, me);
+            }
+            if (ok) {
+                break;
+            }
+            if (!segmented) {
+                e = "elastic KV: " + me;
+                return false;
+            }
+            add = (int64_t) grow_bytes(c);
+            if (add <= 0) {
+                break;
+            }
+            driver_oom = true;
+            room = std::min<int64_t>(room, 0);
+        }
+        if (!segmented || shrink_pass >= 16) {
+            return fail_room();
+        }
+        // only a cache that gives its slots waits for the work in flight (it reads and fills them)
+        if (!drained) {
+            if (drain) {
+                drain();
+            }
+            drained = true;
+        }
+        const int64_t g = (int64_t) std::max<size_t>(gran, 1);
+        auto keep_for = [&](int64_t a) {
+            return std::max<int64_t>(0, ((int64_t) cache->elastic_mapped() - (a - room))/g*g);
+        };
+        const int64_t cfloor = cache->elastic_floor();
+        auto leaves_floor = [&](int64_t x) {
+            const int64_t a = (int64_t) grow_bytes(x);
+            return a <= room && !driver_oom ? true : cache->elastic_slots_after_shrink(keep_for(a)) >= cfloor;
+        };
+        if (!leaves_floor(c)) {
+            // the most cells on the 256-cell grid that leave it, down to `min_cells`
+            int64_t best = -1;
+            if (min_cells > 0 && min_cells < c && leaves_floor(min_cells)) {
+                best = min_cells;
+                for (int64_t lo = min_cells/LLAMA_ELASTIC_KV_GRID + 1, hi = c/LLAMA_ELASTIC_KV_GRID; lo <= hi;) {
+                    const int64_t mid = lo + (hi - lo)/2;
+                    if (mid*LLAMA_ELASTIC_KV_GRID > min_cells && leaves_floor(mid*LLAMA_ELASTIC_KV_GRID)) {
+                        best = mid*LLAMA_ELASTIC_KV_GRID;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+            }
+            if (best < 0) {
+                n_short++;
+                const int64_t w = min_cells > 0 && min_cells < c ? min_cells : c;
+                e = "elastic KV: " + std::to_string(w) + " cells of KV (+" + llama_elastic_mib((int64_t) grow_bytes(w)) +
+                    " MiB) would take the expert cache below the " + std::to_string(cfloor) + " slots the next prompt " +
+                    "chunk needs (" + std::to_string(cache->elastic_live()) + " now, " +
+                    llama_elastic_mib(room) + " MiB free above the reserve)";
+                return false;
+            }
+            c   = best;
+            add = (int64_t) grow_bytes(c);
+        }
+        // whole segments: everything not kept goes
+        int64_t keep = keep_for(add);
+        // when mapping hit the driver's OOM despite the free memory read, an extra slack is reclaimed if the floor allows
+        const int64_t slack = std::max<int64_t>(g, 16LL << 20);
+        if (driver_oom && keep >= slack) {
+            const int64_t keep_slack = std::max<int64_t>(0, (keep - slack)/g*g);
+            if (cache->elastic_slots_after_shrink(keep_slack) >= cfloor) {
+                keep = keep_slack;
+            }
+        }
+        const int64_t cache_before = (int64_t) cache->elastic_mapped();
+        // a keep just past a whole segment's boundary would give nothing: one shrink at the nearest boundary below the
+        // mapped end, when the floor allows it
+        const int64_t cand = cache->elastic_seg_start_below(cache_before);
+        if (keep > cand && cache->elastic_slots_after_shrink(cand) >= cfloor) {
+            keep = cand;
+        }
+        if (keep >= cache_before) {
+            return fail_room();
+        }
+        if (!cache->elastic_shrink(keep, e)) {
+            return false;
+        }
+        if ((int64_t) cache->elastic_mapped() >= cache_before) {
+            return fail_room();
+        }
+        driver_oom = false;
+        room = this->room();
+    }
+    n_grows++;
+    peak_cells = std::max(peak_cells, cells());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ms_moves += ms;
+    LLAMA_ELASTIC_LOG("%s: elastic KV: %lld cells backed (+%.0f MiB, from %lld), the expert cache %lld -> %lld slots, in %.1f ms\n",
+        __func__, (long long) cells(), ((int64_t) mapped_bytes() - kv_before)/1048576.0, (long long) had, (long long) before,
+        (long long) (segmented ? cache->elastic_live() : 0), ms);
+    return true;
+}
+
+bool llama_elastic_kv::release(int64_t keep, std::string & e) {
+    keep = std::min<int64_t>(std::max<int64_t>(keep, floor), max_cells);
+    if (bytes_for(cells()) <= bytes_for(keep)) {
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (drain) {
+        drain();
+    }
+    const bool segmented = cache != nullptr && cache->elastic();
+    const int64_t before = segmented ? cache->elastic_live() : 0;
+    const int64_t had    = cells();
+    for (llama_kv_cache * kv : kvs) {
+        if (!kv->get_elastic()->unmap(keep, e)) {
+            e = "elastic KV: " + e;
+            return false;
+        }
+    }
+    if (!regrow(e)) {
+        return false;
+    }
+    n_releases++;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ms_moves += ms;
+    if (had != cells() || before != (segmented ? cache->elastic_live() : 0)) {
+        LLAMA_ELASTIC_LOG("%s: elastic KV: %lld -> %lld cells backed, the expert cache %lld -> %lld slots, in %.1f ms\n", __func__,
+            (long long) had, (long long) cells(), (long long) before, (long long) (segmented ? cache->elastic_live() : 0), ms);
+    }
+    return true;
+}
+
+bool llama_elastic_kv::regrow(std::string & e) {
+    if (cache == nullptr || !cache->elastic() || cache->elastic_mapped() >= cache->elastic_full()) {
+        return true;
+    }
+    const int64_t r = room();
+    if (r <= 0) {
+        return true;
+    }
+    if (!cache->elastic_grow(cache->elastic_mapped() + (size_t) r, e)) {
+        return false;
+    }
+    n_regrows++;
+    return true;
+}
+
+bool llama_elastic_kv::settle(std::string & e) {
+    if (cache != nullptr && cache->elastic()) {
+        const int64_t r = std::max<int64_t>(0, room());
+        if (!cache->elastic_settle(cache->elastic_mapped() + (size_t) r, e)) {
+            return false;
+        }
+    }
+    const int64_t full = max_cells;
+    const int64_t c    = ceiling();
+    LLAMA_ELASTIC_LOG("%s: elastic KV: %lld cells backed (floor %lld, grow step %lld, -c %lld); about %lld cells fit before "
+        "the expert cache reaches the %lld slots a prompt chunk needs (%lld at full context); reserve %lld MiB\n", __func__,
+        (long long) cells(), (long long) floor, (long long) step, (long long) full, (long long) c,
+        (long long) (cache != nullptr && cache->elastic() ? cache->elastic_floor() : 0), (long long) full,
+        (long long) (reserve >> 20));
+    return true;
+}
+
+int64_t llama_elastic_kv::ceiling() const {
+    // kv_ceiling_side: the free VRAM above the reserve, plus what the cache's segments down to its floor pay for
+    int64_t spare = room();
+    if (cache != nullptr && cache->elastic()) {
+        const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
+        const int64_t mapped = (int64_t) cache->elastic_mapped();
+        const int64_t cfloor = std::min<int64_t>(cache->elastic_floor(), cache->elastic_slots());
+        // kv_cache_spare_granules
+        int64_t lo = 0;
+        int64_t hi = mapped/g;
+        while (lo < hi) {
+            const int64_t mid = lo + (hi - lo + 1)/2;
+            if (cache->elastic_slots_after_shrink(mapped - mid*g) >= cfloor) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        spare += g*lo;
+    }
+    spare = std::max<int64_t>(0, spare);
+    // kv_ceiling for one session
+    int64_t best = std::min(cells(), max_cells);
+    for (int64_t lo = best/LLAMA_ELASTIC_KV_GRID + 1, hi = (max_cells + LLAMA_ELASTIC_KV_GRID - 1)/LLAMA_ELASTIC_KV_GRID; lo <= hi;) {
+        const int64_t mid = lo + (hi - lo)/2;
+        const int64_t c   = std::min<int64_t>(mid*LLAMA_ELASTIC_KV_GRID, max_cells);
+        if ((int64_t) grow_bytes(c) <= spare) {
+            best = c;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
+
+void llama_elastic_kv::log_stats() const {
+    LLAMA_ELASTIC_LOG("llama_elastic_kv: %llu grows, %llu releases, %llu cache regrows, %llu refused, peak %lld cells, "
+        "%.1f ms moving\n", (unsigned long long) n_grows, (unsigned long long) n_releases, (unsigned long long) n_regrows,
+        (unsigned long long) n_short, (long long) peak_cells, ms_moves);
+}

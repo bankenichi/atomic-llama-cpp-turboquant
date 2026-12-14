@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "llama-ext.h"
 #include "llama-cparams.h"
+#include "llama-elastic.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -60,6 +61,9 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+
+    // round B of the Basalt port: see llama_elastic_trim
+    bool elastic_trim(int32_t n_keep);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -398,6 +402,9 @@ private:
     // instead of riding batch.token/embd.
     llama_dspark_ctx dspark_ctx;
     llama_moe_cache_ptr moe_cache;
+    // round B of the Basalt port (llama-elastic.h): the elastic KV's manager (after the memory and the MoE cache, so it
+    // goes first)
+    std::unique_ptr<llama_elastic_kv> elastic_kv;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

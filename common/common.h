@@ -662,6 +662,8 @@ struct common_params {
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_host_op         = false; // hosted MoE: the cache misses of small batches on a host thread (Basalt's CPU expert pool)
     bool   moe_stream          = false; // prefill streaming: large ubatches read the experts from a ring of cache slots filled on a second stream
+    bool    kv_elastic         = false; // elastic KV: a floor of cells at start, grown by steps from the MoE cache's VRAM (Basalt's)
+    int32_t vram_reserve_mib   = 1024;  // with kv_elastic: VRAM left free on the card for other programs
     std::string moe_cache_profile;      // expert profile that fills the MoE cache before the first token (warm start)
     std::string moe_cache_profile_save; // where the expert profile learned in the session is written at exit
 

@@ -45,6 +45,7 @@ struct moe_cache_lru {
     int32_t n_filled = 0;         // slots that hold an expert
     int32_t lent0    = 0;         // prefill streaming: slots [lent0, lent0 + n_lent) are lent out (see lend)
     int32_t n_lent   = 0;
+    int32_t n_retired = 0;        // round B (llama-elastic.h): slots [0, n_retired) have no memory, the elastic KV took it
 
     // the entries (key, slot) the last lend() took out of the cache, for refill()
     std::vector<loan::LentEntry> lent;
@@ -114,8 +115,8 @@ struct moe_cache_lru {
     // a warm start: put key in the next empty slot with the CRF its profile frequency p predicts, as if used at clock 0
     // call in order of increasing p, so the most used experts end at the most recently used end of their lists
     int32_t place(int32_t key, float p) {
-        GGML_ASSERT(n_filled < n_slots);
-        const int32_t s = n_filled++;
+        GGML_ASSERT(n_retired + n_filled < n_slots);
+        const int32_t s = n_retired + n_filled++;
         GGML_ASSERT(key_of[s] < 0);
         crf[key]      = std::max(1.0f, steady_crf(p));
         last_use[key] = 0;
@@ -173,7 +174,7 @@ struct moe_cache_lru {
 
     // prefill streaming: lend slots [s0, s1) out of the cache; their experts leave it and victim() skips the slots
     void lend(int32_t s0, int32_t s1) {
-        GGML_ASSERT(n_lent == 0 && 0 <= s0 && s0 <= s1 && s1 <= n_slots);
+        GGML_ASSERT(n_lent == 0 && n_retired <= s0 && s0 <= s1 && s1 <= n_slots);
         lent.clear();
         for (int32_t s = s0; s < s1; ++s) {
             if (key_of[s] >= 0) {
@@ -203,6 +204,62 @@ struct moe_cache_lru {
             list_of[s] = 0;
         }
         n_lent = 0;
+    }
+
+    // the slots that can hold an expert now
+    int32_t live() const {
+        return n_slots - n_retired;
+    }
+
+    // round B: the first k slots lose their memory to the elastic KV; their experts leave the cache (out gets each
+    // entry, for restore's refill) and victim() never picks the slots
+    void retire(int32_t k, std::vector<loan::LentEntry> & out) {
+        // a loan out holds the last slots: the retired ones stay below it
+        GGML_ASSERT(n_retired <= k && k <= n_slots && (n_lent == 0 || k <= lent0));
+        for (int32_t s = n_retired; s < k; ++s) {
+            if (key_of[s] >= 0) {
+                out.push_back({ key_of[s], s });
+                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                touch(key_layer(key_of[s]));
+                key_of[s] = -1;
+                n_filled--;
+            }
+            unlink(s);
+        }
+        n_retired = k;
+    }
+
+    // round B: slots [k, n_retired) have memory again; they come back empty at the least recently used end of list 0,
+    // so the next misses (or the caller's refill) fill them first
+    void restore(int32_t k) {
+        GGML_ASSERT(0 <= k && k <= n_retired);
+        for (int32_t s = n_retired - 1; s >= k; --s) {
+            prev[s] = -1;
+            next[s] = head[0];
+            if (head[0] >= 0) {
+                prev[head[0]] = s;
+            } else {
+                tail[0] = s;
+            }
+            head[0]    = s;
+            list_of[s] = 0;
+        }
+        n_retired = k;
+    }
+
+    // round B: an empty slot s gets key (the regrow's refill: the expert the slot held, or another one); false if the
+    // expert is cached already or the slot is not empty
+    bool put(int32_t s, int32_t key) {
+        int32_t * sm = slot_map[key_layer(key)];
+        if (s < n_retired || s >= n_slots || key_of[s] >= 0 || sm == nullptr || sm[key_expert(key)] < n_slots) {
+            return false;
+        }
+        key_of[s] = key;
+        sm[key_expert(key)] = s;
+        touch(key_layer(key));
+        n_filled++;
+        move(s, crf[key] >= 1.0f ? class_of(key) : 0); // class_of needs a CRF of 1 or more
+        return true;
     }
 
     // design d, before lend(first, n_slots): the experts in [first, n_slots) that their layers used lately trade places
@@ -280,8 +337,8 @@ struct moe_cache_lru {
             const int32_t key = x.first;
             const int32_t s   = x.second;
             int32_t * sm = slot_map[key_layer(key)];
-            if (s < 0 || s >= n_slots || key_of[s] >= 0 || sm == nullptr || sm[key_expert(key)] < n_slots) {
-                continue;
+            if (s < n_retired || s >= n_slots || key_of[s] >= 0 || sm == nullptr || sm[key_expert(key)] < n_slots) {
+                continue; // retired meanwhile (round B), refilled, or cached elsewhere
             }
             key_of[s] = key;
             sm[key_expert(key)] = s;
@@ -418,7 +475,7 @@ struct moe_cache_lru {
                 uniq.push_back(ids[i]);
             }
         }
-        if (uniq.size() > (size_t) (n_slots - n_lent)) {
+        if (uniq.size() > (size_t) (n_slots - n_lent - n_retired)) {
             return false;
         }
 

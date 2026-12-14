@@ -35,3 +35,5 @@ moe-stream	src/basalt/src/models/qwen4exp/serve/loan_moves.hpp	loan_moves\.hpp	r
 basalt-build	ggml/src/ggml-cuda/basalt/src/models/qwen4exp/kernels/qsa_prompt_attn.cu	qsa_prompt_attn\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-prompt-attn)
 mtp-nextn	common/speculative-mtp-rule.h	speculative-mtp-rule\.h	required	included by common/speculative.cpp and tests/test-mtp-chain.cpp
 host-upload	ggml/src/ggml-cuda/host-upload.cu,ggml/src/ggml-cuda/host-upload.cuh	host-upload\.cuh	required	included by ggml-cuda.cu
+elastic-kv	ggml/src/ggml-cuda/basalt-elastic.cu,ggml/src/ggml-cuda/basalt-elastic.cuh	basalt-elastic\.cuh	required	included by ggml-cuda.cu
+elastic-kv	src/llama-elastic.h	llama-elastic\.h	required	included by llama-context.h, llama-kv-cache.cpp, llama-moe-cache.cpp

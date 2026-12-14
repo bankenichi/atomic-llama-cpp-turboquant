@@ -12,6 +12,9 @@ struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
 struct llama_context;
+struct llama_kv_arena;
+struct llama_elastic_kv;
+struct llama_elastic_api;
 
 //
 // llama_kv_cache
@@ -126,7 +129,16 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
+
+    // round B of the Basalt port (llama-elastic.h): the tensors' elastic buffers, null when the KV is not elastic
+    llama_kv_arena * get_elastic() const { return elastic.get(); }
+    // the manager whose rules back the cells (llama_context sets it on the caches it registered)
+    void set_elastic_mgr(llama_elastic_kv * mgr) { elastic_mgr = mgr; }
+    // the cells find_slot may use: the backed ones of an elastic KV (of the cache whose cells it shares), else n
+    uint32_t elastic_cap(uint32_t n) const;
+    // the cells up to the last one in use (an elastic KV has one stream)
+    uint32_t elastic_used() const;
 
     //
     // llama_memory_i
@@ -513,6 +525,18 @@ private:
     void tail_free_slot(kv_tail_stream & ts, int32_t slot);
     static int32_t tail_pop_free_slot(kv_tail_stream & ts);
     void tail_reset(uint32_t strm);
+
+    // round B of the Basalt port (llama-elastic.h): the tensors of the context in elastic buffers, the floor's cells
+    // backed; the manager grows and shrinks them
+    std::unique_ptr<llama_kv_arena> elastic;
+    ggml_context_ptr elastic_ctx;
+    llama_elastic_kv * elastic_mgr = nullptr;
+
+    void elastic_init(ggml_backend_buffer_type_t buft, ggml_context_ptr ctx, const llama_elastic_api * api, size_t gran,
+            uint32_t kv_size, int64_t floor);
+    llama_elastic_kv * elastic_manager() const;
+    // the cells `need` backed before they are written (prepare, state_read)
+    void elastic_need(int64_t need) const;
 
 
     size_t total_size() const;

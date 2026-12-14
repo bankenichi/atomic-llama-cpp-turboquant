@@ -119,6 +119,11 @@ if (CUDAToolkit_FOUND)
     # code ported from Basalt (src/basalt/PORTED.md), under Basalt's own paths: Qwen4's int8-row projection (round K1),
     # compiled with ggml-cuda for every architecture; Basalt's shared targets are basalt/CMakeLists.txt's (round K0)
     list(APPEND GGML_SOURCES_CUDA basalt/src/models/qwen4exp/kernels/dense_sk.cu)
+    # Basalt's virtual memory functions (host code, round B: the elastic KV and the expert cache that gives way to it,
+    # basalt-elastic.cu); without the driver's virtual memory management there is no elastic memory
+    if (NOT GGML_CUDA_NO_VMM)
+        list(APPEND GGML_SOURCES_CUDA basalt/src/core/vmm.cpp)
+    endif()
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
@@ -134,6 +139,9 @@ if (CUDAToolkit_FOUND)
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
     target_include_directories(ggml-cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/basalt/include)
+    if (NOT GGML_CUDA_NO_VMM)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_ELASTIC)
+    endif()
 
     # Basalt's shared CUDA targets, where the toolkit and the architectures allow them (basalt/CMakeLists.txt);
     # GGML_CUDA_BASALT tells ggml-cuda's sources they are there

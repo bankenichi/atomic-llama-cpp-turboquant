@@ -685,3 +685,27 @@ prompt-layer-major	src/llama-memory-hybrid-idx.cpp	(file)	\breplay_seek\(	1	requ
 prompt-layer-major	src/models/qwen4exp.cpp	(file)	\blm_boundary\b	2	required	the builder runs a layer range
 prompt-layer-major	src/models/qwen35moe.cpp	(file)	\blm_boundary\b	2	required	
 prompt-layer-major	src/llama-moe-cache.cpp	(file)	\blm_begin\(	1	required	the boundary rows lent from the cache slots below the ring
+elastic-kv	ggml/src/ggml-cuda/CMakeLists.txt	(file)	basalt/src/core/vmm\.cpp	1	required	round B: Basalt's VMM arena (vmm.cpp, verbatim) built into ggml-cuda
+elastic-kv	ggml/src/ggml-cuda/CMakeLists.txt	(file)	\bGGML_CUDA_ELASTIC\b	1	required	the elastic buffers are compiled unless GGML_CUDA_NO_VMM
+elastic-kv	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	"ggml_backend_elastic_(granularity|alloc|map|unmap|mapped)"	5	required	the elastic buffer procs the llama side looks up
+elastic-kv	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_elastic_free\(	1	required	an elastic buffer frees its reservation, not cudaFree
+elastic-kv	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_elastic_clear\(	1	required	clear writes only the mapped extents
+elastic-kv	src/llama-kv-cache.cpp	(file)	\bllama_elastic_request::current\(\)	1	required	the KV takes elastic buffers when the context asks
+elastic-kv	src/llama-kv-cache.cpp	(file)	\bn_cap = elastic_cap\(cells\.size\(\)\)	1	required	find_slot places tokens only in backed cells
+elastic-kv	src/llama-kv-cache.cpp	(file)	\belastic_need\(	4	required	prepare and both state restores back the cells first (plus the definition)
+elastic-kv	src/llama-kv-cache.cpp	(file)	\bn_shift = elastic_cap\(get_size\(\)\)	1	required	the shift graph covers the backed cells only
+elastic-kv	src/llama-context.cpp	(file)	\bllama_elastic_request\b	2	required	the request scope around create_memory
+elastic-kv	src/llama-context.cpp	(file)	\belastic_kv->settle\(	1	required	the KV and the MoE cache settle after the compute buffers are reserved
+elastic-kv	src/llama-context.cpp	(file)	\bbool llama_elastic_trim\(	1	required	the release API (Basalt's slot_kv_trim)
+elastic-kv	include/llama.h	(file)	\bkv_elastic;	1	required	
+elastic-kv	include/llama.h	(file)	\bvram_reserve_mib;	1	required	
+elastic-kv	include/llama.h	(file)	\bllama_elastic_trim\(	1	required	
+elastic-kv	common/arg.cpp	(file)	"--kv-elastic"	1	required	
+elastic-kv	common/arg.cpp	(file)	"--vram-reserve-mib"	1	required	
+elastic-kv	common/common.cpp	(file)	cparams\.(kv_elastic|vram_reserve_mib)\s*=	2	required	
+elastic-kv	tools/server/server-context.cpp	(file)	\bllama_elastic_trim\(	3	required	Basalt's trim points: prompt truncation, slot erase, the context-shift rebuild
+elastic-kv	src/CMakeLists.txt	(file)	\bllama-elastic\.cpp\b	1	required	
+elastic-kv	src/CMakeLists.txt	(file)	\bllama-elastic-arena\.cpp\b	1	required	
+elastic-kv	tests/CMakeLists.txt	(file)	\btest-elastic-arena\.cpp\b	1	required	
+elastic-kv	src/llama-moe-cache.cpp	(file)	\belastic_(settle|shrink|grow)\(	3	required	the MoE cache gives its first slots to the KV and takes them back
+elastic-kv	src/llama-moe-cache-lru.h	(file)	\bn_retired\b	6	required	the retired slots stay out of the LRU, the refill and the loans

@@ -1,6 +1,7 @@
 #include "llama-kv-cache.h"
 
 #include "gguf.h"
+#include "llama-elastic.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-model.h"
@@ -384,6 +385,36 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // round B of the Basalt port (llama-elastic.h): when llama_context asked for an elastic KV, the tensors go to elastic
+    // buffers, each reserved for the whole context, with the floor's cells backed
+    if (llama_elastic_request * ereq = no_alloc ? nullptr : llama_elastic_request::current()) {
+        size_t gran = 0;
+        const llama_elastic_api * api = nullptr;
+        const char * why = nullptr;
+        if (other) {
+            why = "it shares the cells of another cache";
+        } else if (n_stream != 1) {
+            why = "it keeps a stream per sequence (the KV is not unified)";
+        } else if (v_trans) {
+            why = "its V is transposed (flash attention is off)";
+        } else if (n_swa > 0 || swa_type != LLAMA_SWA_TYPE_NONE) {
+            why = "it has a sliding window";
+        } else if (turbo_rotation != nullptr || llama_kv_type_is_turbo(type_k) || llama_kv_type_is_turbo(type_v)) {
+            why = "it holds TurboQuant types";
+        } else if (layers.empty() || ctx_map.size() != 1) {
+            why = "its layers are not all on one device";
+        } else if ((api = llama_elastic_api::get(ctx_map.begin()->first, &gran)) == nullptr) {
+            why = "its device has no elastic buffers";
+        }
+        if (why != nullptr) {
+            ereq->refused.push_back(std::string("the KV cache ") + name_tag + (*name_tag ? " " : "") + "stays whole: " + why);
+        } else {
+            elastic_init(ctx_map.begin()->first, std::move(ctx_map.begin()->second), api, gran, kv_size, ereq->floor);
+            ctx_map.clear();
+            ereq->caches.push_back(this);
+        }
+    }
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
@@ -504,6 +535,84 @@ llama_kv_cache::llama_kv_cache(
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
+llama_kv_cache::~llama_kv_cache() = default;
+
+// round B of the Basalt port (llama-elastic.h): Basalt's KvArena over the cache's tensors, one elastic buffer each
+void llama_kv_cache::elastic_init(ggml_backend_buffer_type_t buft, ggml_context_ptr ctx, const llama_elastic_api * api,
+        size_t gran, uint32_t kv_size, int64_t floor) {
+    auto ar = std::make_unique<llama_kv_arena>();
+    ar->api  = api;
+    ar->gran = gran;
+    ar->pages = ((int64_t) kv_size + ar->page_cells - 1)/ar->page_cells;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        if (t->view_src != nullptr) {
+            continue;
+        }
+        GGML_ASSERT(ggml_is_contiguous(t) && t->ne[2] == 1); // a prefix of cells is a prefix of bytes
+        llama_kv_arena::array a;
+        a.page_bytes = (size_t) ar->page_cells*t->nb[1];
+        const size_t size = std::max(ggml_backend_buft_get_alloc_size(buft, t), (size_t) ar->pages*a.page_bytes);
+        ggml_backend_buffer_t buf = api->alloc(buft, size);
+        if (buf == nullptr) {
+            throw std::runtime_error("failed to reserve the address range of an elastic KV tensor");
+        }
+        a.buf.reset(buf);
+        a.reserved = ggml_backend_buffer_get_size(buf);
+        // the device's buffer initializes a quantized tensor's padding past its rows unless it holds compute data:
+        // none of it is backed yet
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        if (ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("failed to place an elastic KV tensor");
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_ANY);
+        ar->arrays.push_back(std::move(a));
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        if (t->view_src != nullptr && t->buffer == nullptr) {
+            GGML_ASSERT(ggml_backend_view_init(t) == GGML_STATUS_SUCCESS);
+        }
+    }
+    std::string err;
+    if (!ar->map(std::min<int64_t>(floor, ar->max_cells()), err)) {
+        throw std::runtime_error("elastic KV: " + err);
+    }
+    LLAMA_LOG_INFO("%s: %10s elastic KV: %.2f MiB reserved for %u cells, %lld cells backed (%.2f MiB), granule %zu KiB\n",
+        __func__, ggml_backend_buft_name(buft), ar->reserved_bytes()/1048576.0, kv_size, (long long) ar->cells(),
+        ar->mapped_bytes()/1048576.0, gran >> 10);
+    elastic     = std::move(ar);
+    elastic_ctx = std::move(ctx);
+}
+
+uint32_t llama_kv_cache::elastic_cap(uint32_t n) const {
+    if (other) {
+        return other->elastic_cap(n);
+    }
+    return elastic ? (uint32_t) std::min<int64_t>(n, elastic->cells()) : n;
+}
+
+uint32_t llama_kv_cache::elastic_used() const {
+    uint32_t n = 0;
+    for (const auto & cells : v_cells) {
+        n = std::max(n, cells.used_max_p1());
+    }
+    return n;
+}
+
+llama_elastic_kv * llama_kv_cache::elastic_manager() const {
+    return other ? other->elastic_manager() : elastic_mgr;
+}
+
+void llama_kv_cache::elastic_need(int64_t need) const {
+    llama_elastic_kv * mgr = elastic_manager();
+    if (mgr == nullptr) {
+        return;
+    }
+    std::string err;
+    if (!mgr->adjust(need, err)) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+    }
+}
+
 void llama_kv_cache::init_rotation(const char * name_tag) {
     if (!(n_rot_k || n_rot_v) || layers.empty()) {
         return;
@@ -566,6 +675,11 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+        if (elastic) {
+            for (auto & a : elastic->arrays) {
+                ggml_backend_buffer_clear(a.buf.get(), 0); // the backed bytes
+            }
         }
         for (auto & [_, buf] : tail_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -899,6 +1013,10 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
 
+    if (elastic && !elastic->arrays.empty()) {
+        ret[ggml_backend_buffer_get_type(elastic->arrays[0].buf.get())] += elastic->mapped_bytes();
+    }
+
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
     }
@@ -972,6 +1090,16 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     std::vector<state_t> states;
 
     bool success = true;
+
+    // round B of the Basalt port (llama-elastic.h): the cells the ubatches can take are backed first (the KV grows by
+    // steps, taking the expert cache's first slots), and what a shrunken conversation left goes back to the cache
+    if (elastic_manager() != nullptr && n_stream == 1) {
+        int64_t need = v_cells[0].used_max_p1();
+        for (const auto & ubatch : ubatches) {
+            need += ubatch.n_tokens;
+        }
+        elastic_need(need);
+    }
 
     for (const auto & ubatch : ubatches) {
         // only find a suitable slot for the ubatch. don't modify the cells yet
@@ -1246,14 +1374,20 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
 
+        // round B (llama-elastic.h): an elastic KV places tokens only in the cells memory backs
+        const uint32_t n_cap = elastic_cap(cells.size());
+        if (head_cur >= n_cap) {
+            head_cur = 0;
+        }
+
         // if we have enough unused cells before the current head ->
         //   better to start searching from the beginning of the cache, hoping to fill it
         if (head_cur > cells.get_used() + 2*n_tokens) {
             head_cur = 0;
         }
 
-        if (n_tokens > cells.size()) {
-            LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
+        if (n_tokens > n_cap) {
+            LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, n_cap);
             return { };
         }
 
@@ -1264,8 +1398,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         const uint32_t n_test = cont ? n_tokens : 1;
 
         while (true) {
-            if (head_cur + n_test > cells.size()) {
-                n_tested += cells.size() - head_cur;
+            if (head_cur + n_test > n_cap) {
+                n_tested += n_cap - head_cur;
                 head_cur = 0;
                 continue;
             }
@@ -1339,7 +1473,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 res.idxs[s].clear();
             }
 
-            if (n_tested >= cells.size()) {
+            if (n_tested >= n_cap) {
                 //LLAMA_LOG_ERROR("%s: failed to find a slot for %d tokens\n", __func__, n_tokens);
                 return { };
             }
@@ -2154,11 +2288,14 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
 
     int32_t * data = (int32_t *) dst->data;
 
+    // the shift input covers the cells the graph shifts (an elastic KV's backed ones, round B)
+    const uint32_t n = (uint32_t) (dst->ne[0]/n_stream);
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            data[s*cells.size() + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
+        for (uint32_t i = 0; i < n; ++i) {
+            data[s*n + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
         }
     }
 }
@@ -3334,6 +3471,10 @@ size_t llama_kv_cache::total_size() const {
         size += ggml_backend_buffer_get_size(buf.get());
     }
 
+    if (elastic) {
+        size += elastic->mapped_bytes();
+    }
+
     return size;
 }
 
@@ -3459,7 +3600,10 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
     auto inp = std::make_unique<llm_graph_input_k_shift>(this);
 
-    inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) get_size()*n_stream);
+    // round B (llama-elastic.h): an elastic KV shifts the cells memory backs
+    const uint32_t n_shift = elastic_cap(get_size());
+
+    inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) n_shift*n_stream);
     ggml_set_input(inp->k_shift);
 
     // the exact K rows get the same RoPE shift as their quantized rows
@@ -3478,7 +3622,8 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
+        ggml_tensor * k   = n_shift == get_size() ? layer.k : ggml_view_2d(ctx, layer.k, layer.k->ne[0], n_shift, layer.k->nb[1], 0);
+        ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, layer.k_rot, il);
 
         ggml_build_forward_expand(gf, cur);
 
@@ -3956,6 +4101,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
         seq_rm(dest_seq_id, -1, -1);
 
+        // round B (llama-elastic.h): the cells the sequence gets back are backed first
+        if (sinfo_in == nullptr) {
+            elastic_need((int64_t) cells.used_max_p1() + cell_count);
+        }
+
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
         llama_ubatch ubatch = balloc.ubatch_reserve(cell_count, 1);
@@ -4067,6 +4217,15 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
         if (cell_count > cells.size()) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+            return false;
+        }
+
+        // round B (llama-elastic.h): the cells restored are backed first
+        if (sinfo_in == nullptr) {
+            elastic_need(cell_count);
+        }
+        if (cell_count > elastic_cap(cells.size())) {
+            LLAMA_LOG_ERROR("%s: the elastic KV could not back %u cells\n", __func__, cell_count);
             return false;
         }
 

@@ -401,6 +401,8 @@ llama_context::llama_context(
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_host_op         = params.moe_host_op;
     cparams.moe_stream          = params.moe_stream;
+    cparams.kv_elastic          = params.kv_elastic;
+    cparams.vram_reserve_mib    = params.vram_reserve_mib >= 0 ? params.vram_reserve_mib : (int32_t) LLAMA_ELASTIC_RESERVE_MIB;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -603,7 +605,63 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        // round B of the Basalt port (llama-elastic.h): the KV caches made now keep their tensors in elastic buffers
+        std::unique_ptr<llama_elastic_request> ereq;
+        if (cparams.kv_elastic && !model.no_alloc()) {
+            if (cparams.kv_tail > 0) {
+                LLAMA_LOG_WARN("%s: elastic KV: not with --kv-tail (the tail's slots follow the cells), the KV stays whole\n", __func__);
+            } else if (cparams.training) {
+                LLAMA_LOG_WARN("%s: elastic KV: not when training, the KV stays whole\n", __func__);
+            } else {
+                // LLAMA_ELASTIC_KV_FLOOR (cells) is for tests (grows within a short run); the default is Basalt's
+                int64_t floor = LLAMA_ELASTIC_KV_FLOOR;
+                if (const char * e = getenv("LLAMA_ELASTIC_KV_FLOOR"); e != nullptr && atoll(e) > 0) {
+                    floor = atoll(e);
+                }
+                ereq = std::make_unique<llama_elastic_request>(floor);
+            }
+        }
+
         memory.reset(model.create_memory(params_mem, cparams));
+
+        if (ereq) {
+            for (const auto & why : ereq->refused) {
+                LLAMA_LOG_WARN("%s: elastic KV: %s\n", __func__, why.c_str());
+            }
+            if (ereq->caches.empty()) {
+                LLAMA_LOG_WARN("%s: elastic KV: no cache of this model can be elastic, the KV stays whole\n", __func__);
+            } else {
+                auto mgr = std::make_unique<llama_elastic_kv>();
+                mgr->kvs     = ereq->caches;
+                mgr->floor   = ereq->floor;
+                mgr->reserve = (int64_t) cparams.vram_reserve_mib << 20;
+                // LLAMA_ELASTIC_KV_STEP (cells) is for tests as well; the default is Basalt's
+                if (const char * e = getenv("LLAMA_ELASTIC_KV_STEP"); e != nullptr && atoll(e) > 0) {
+                    mgr->step = atoll(e);
+                }
+                llama_kv_arena * ar0 = mgr->kvs[0]->get_elastic();
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ar0->arrays[0].buf.get());
+                mgr->dev = ggml_backend_buft_get_device(buft);
+                llama_elastic_api::get(buft, &mgr->gran);
+                mgr->max_cells = INT64_MAX;
+                for (llama_kv_cache * kv : mgr->kvs) {
+                    mgr->max_cells = std::min<int64_t>(mgr->max_cells, std::min<int64_t>(kv->get_elastic()->max_cells(), kv->get_size()));
+                    if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kv->get_elastic()->arrays[0].buf.get())) != mgr->dev) {
+                        throw std::runtime_error("elastic KV: the caches of the model are on different devices");
+                    }
+                    kv->set_elastic_mgr(mgr.get());
+                    kv->get_elastic()->extent_cells = mgr->step; // a release gives back what a grow step took
+                }
+                // only a cache that gives its slots waits for the work in flight; a grow without one never drains
+                mgr->drain = [this]() {
+                    if (sched) {
+                        ggml_backend_sched_synchronize(sched.get());
+                    }
+                };
+                elastic_kv = std::move(mgr);
+            }
+            ereq.reset();
+        }
 
         // exact KV tail (docs/development/kv-exact-tail.md): refused at start-up when the cache cannot take it, never
         // run without it
@@ -729,13 +787,34 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
+            // round B (llama-elastic.h): with an elastic KV, the cache's first slots are what the KV can take: its
+            // unbacked cells and the reserve, in granules (Basalt's kv_tail_bytes; a solo session has no window headroom)
+            size_t elastic_front = 0;
+            if (elastic_kv) {
+                const int64_t g = (int64_t) std::max<size_t>(elastic_kv->gran, 1);
+                const int64_t unbacked = (int64_t) elastic_kv->bytes_for(elastic_kv->max_cells) - (int64_t) elastic_kv->mapped_bytes();
+                if (unbacked > 0) {
+                    elastic_front = (size_t) ((unbacked + std::max<int64_t>(elastic_kv->reserve, 0) + g - 1)/g*g);
+                }
+            }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
-                params.moe_cache_profile, params.moe_cache_profile_save, cparams.moe_host_op, cparams.moe_stream);
+                params.moe_cache_profile, params.moe_cache_profile_save, cparams.moe_host_op, cparams.moe_stream, elastic_front);
+            if (elastic_kv && moe_cache->elastic()) {
+                elastic_kv->cache = moe_cache.get();
+            }
         } else if (cparams.moe_host_op || cparams.moe_stream) {
             LLAMA_LOG_WARN("%s: the hosted MoE op and prefill streaming need the MoE cache (moe_cache_size): ignored\n", __func__);
         }
 
         sched_reserve();
+
+        // round B: after the compute buffers, the expert cache takes the VRAM above the reserve (its warm start follows)
+        if (elastic_kv) {
+            std::string err;
+            if (!elastic_kv->settle(err)) {
+                throw std::runtime_error(err);
+            }
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -822,6 +901,10 @@ llama_context::~llama_context() {
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (elastic_kv) {
+        elastic_kv->log_stats();
+    }
 
     // the hosted MoE synchronizes its backend when it stops, and the members free the backends before the cache
     if (moe_cache) {
@@ -5761,6 +5844,8 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_profile_save      =*/ nullptr,
         /*.moe_host_op                 =*/ false,
         /*.moe_stream                  =*/ false,
+        /*.kv_elastic                  =*/ false,
+        /*.vram_reserve_mib            =*/ (int32_t) LLAMA_ELASTIC_RESERVE_MIB,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -6035,6 +6120,22 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+bool llama_context::elastic_trim(int32_t n_keep) {
+    if (!elastic_kv) {
+        return false;
+    }
+    std::string err;
+    if (!elastic_kv->trim(n_keep, err)) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool llama_elastic_trim(llama_context * ctx, int32_t n_keep) {
+    return ctx->elastic_trim(n_keep);
 }
 
 float * llama_get_logits(llama_context * ctx) {

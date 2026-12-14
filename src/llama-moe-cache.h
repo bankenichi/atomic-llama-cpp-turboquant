@@ -4,6 +4,7 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -58,7 +59,8 @@ public:
     //         matmuls (the cached ones from their slots, the others from the host experts), and the slots come back at
     //         the next smaller ubatch (Basalt's prefill streaming)
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            const char * profile = nullptr, const char * profile_save = nullptr, bool host_op = false, bool stream = false);
+            const char * profile = nullptr, const char * profile_save = nullptr, bool host_op = false, bool stream = false,
+            size_t elastic_front = 0);
     ~llama_moe_cache();
 
     // before a graph is computed: with hosted layers, admit the experts missed by the last hosted graph, upload the
@@ -140,6 +142,35 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // round B of the Basalt port (llama-elastic.h): the expert cache that gives way to the elastic KV. With
+    // elastic_front > 0 at construction, the banks of the one cached group on a device with elastic buffers are address
+    // ranges reserved for every slot and backed by segments (Basalt's segmented arena, mirrored: granule-sized segments
+    // over the first elastic_front bytes, about 1 GiB after); at load only the last segment and the cache's floor are
+    // backed, until elastic_settle. The cache gives up its FIRST slots (its last ones hold the prefill ring and the zero
+    // rows). Off (false) otherwise. The calls below are Basalt's ExpertCache's, in bytes of the cache's mapped tail.
+    bool    elastic() const;
+    // the slots backed now (Basalt's slots()), all of them (full_slots()), and the least the cache keeps (Basalt's
+    // cache_floor_slots: the prefill ring and a layer's experts, then 128 more)
+    int64_t elastic_live() const;
+    int64_t elastic_slots() const;
+    int64_t elastic_floor() const;
+    // the VRAM the banks' segments hold now (mapped_bytes) and when all are mapped (full_bytes)
+    size_t  elastic_mapped() const;
+    size_t  elastic_full() const;
+    int64_t elastic_slots_after_shrink(int64_t keep_bytes) const;
+    int64_t elastic_seg_start_below(int64_t pos) const;
+    // keeps the segments whose bytes after them are below keep_bytes: the slots of the others leave the cache (their
+    // experts are served from host memory), after the cache's own work in flight on them lands; the caller drained the
+    // context first. False with err when the driver refused
+    bool    elastic_shrink(int64_t keep_bytes, std::string & err);
+    // maps segments back while the mapped bytes stay at most want_bytes, and refills the slots it gets back with the
+    // experts they held, or the layer's most used ones not cached (Basalt's cache_regrow); a driver refusal only stops
+    // the growth
+    bool    elastic_grow(size_t want_bytes, std::string & err);
+    // at load, after the compute buffers: grows to want_bytes, then the link probe and the warm start that elastic mode
+    // held back until the cache had its memory
+    bool    elastic_settle(size_t want_bytes, std::string & err);
 
 private:
     struct impl;

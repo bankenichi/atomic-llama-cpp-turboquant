@@ -445,6 +445,8 @@ extern "C" {
         const char * moe_cache_profile_save; // write the expert profile learned in the session here at exit, nullptr = none [EXPERIMENTAL]
         bool         moe_host_op;            // with the MoE cache: graphs of up to 8 tokens compute the cache misses on a host thread with Basalt's CPU expert pool while the GPU computes the hits [EXPERIMENTAL]
         bool         moe_stream;             // with the MoE cache: ubatches of 2,048 tokens or more read the experts from a ring of cache slots that a second stream fills ahead of each layer (Basalt's prefill streaming) [EXPERIMENTAL]
+        bool         kv_elastic;             // elastic KV (Basalt's): the attention KV backs 32,768 cells at start and grows by 16,384 up to n_ctx, taking the VRAM of the MoE cache's first slots when the card is short; llama_elastic_trim gives it back [EXPERIMENTAL]
+        int32_t      vram_reserve_mib;       // with kv_elastic: the VRAM (MiB) a grow and the MoE cache leave free on the card for other programs (Basalt's --vram-reserve-mib)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -1235,6 +1237,12 @@ extern "C" {
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+
+    // elastic KV (kv_elastic): give the VRAM backing the cells past n_keep positions (and the cells in use) and a grow
+    // step back to the MoE cache, which maps it and refills those slots; n_keep <= 0 keeps the floor. A server calls it
+    // where Basalt trims: a request's start (n_keep = its prompt), a slot erased (0), a context rebuilt shorter.
+    // Returns false when the context has no elastic KV or the driver refused a mapping [EXPERIMENTAL]
+    LLAMA_API bool llama_elastic_trim(struct llama_context * ctx, int32_t n_keep);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

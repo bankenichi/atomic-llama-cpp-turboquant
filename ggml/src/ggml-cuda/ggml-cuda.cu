@@ -76,6 +76,7 @@
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/moe-host.cuh"
 #include "ggml-cuda/host-upload.cuh"
+#include "ggml-cuda/basalt-elastic.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -1108,6 +1109,9 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    // fork (round B of the Basalt port): an elastic buffer's memory, whose address range is dev_ptr; only what the
+    // caller mapped is backed (basalt-elastic.cuh)
+    ggml_cuda_elastic * elastic = nullptr;
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1115,6 +1119,10 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        if (elastic != nullptr) {
+            ggml_cuda_elastic_free(elastic);
+            return;
+        }
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1328,6 +1336,10 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ctx->elastic != nullptr) {
+        ggml_cuda_elastic_clear(ctx->elastic, value); // only the backed bytes
+        return;
+    }
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -4712,6 +4724,50 @@ static void ggml_backend_cuda_unpin_host_range(void * buffer) {
     }
 }
 
+// fork (round B of the Basalt port): elastic buffers (basalt-elastic.cuh). An elastic buffer is a CUDA buffer of `buft`
+// whose `size` bytes are an address range reserved whole; the caller backs and gives back granule-aligned ranges of
+// it. The KV cache keeps each tensor in one (Basalt's KvArena), the MoE cache its banks (Basalt's segmented arena).
+static size_t ggml_backend_cuda_elastic_granularity(ggml_backend_buffer_type_t buft) {
+    if (!ggml_backend_buft_is_cuda(buft)) {
+        return 0;
+    }
+    return ggml_cuda_elastic_granularity(((ggml_backend_cuda_buffer_type_context *) buft->context)->device);
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    if (!ggml_backend_buft_is_cuda(buft)) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    ggml_cuda_set_device(device);
+    ggml_cuda_elastic * e = ggml_cuda_elastic_new(device, size);
+    if (e == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, ggml_cuda_elastic_base(e));
+    ctx->elastic = e;
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, ggml_cuda_elastic_reserved(e));
+}
+
+static ggml_cuda_elastic * ggml_backend_cuda_elastic_of(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return nullptr;
+    }
+    return ((ggml_backend_cuda_buffer_context *) buffer->context)->elastic;
+}
+
+static bool ggml_backend_cuda_elastic_map(ggml_backend_buffer_t buffer, size_t off, size_t bytes, bool * oom) {
+    return ggml_cuda_elastic_map(ggml_backend_cuda_elastic_of(buffer), off, bytes, oom);
+}
+
+static size_t ggml_backend_cuda_elastic_unmap(ggml_backend_buffer_t buffer, size_t off, size_t bytes) {
+    return ggml_cuda_elastic_unmap(ggml_backend_cuda_elastic_of(buffer), off, bytes);
+}
+
+static size_t ggml_backend_cuda_elastic_mapped(ggml_backend_buffer_t buffer) {
+    return ggml_cuda_elastic_mapped(ggml_backend_cuda_elastic_of(buffer));
+}
+
 
 // backend device
 
@@ -5673,6 +5729,22 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unpin_host_range") == 0) {
         return (void *)ggml_backend_cuda_unpin_host_range;
+    }
+    // fork: elastic buffers (round B of the Basalt port: the elastic KV and the expert cache that gives way to it)
+    if (strcmp(name, "ggml_backend_elastic_granularity") == 0) {
+        return (void *)ggml_backend_cuda_elastic_granularity;
+    }
+    if (strcmp(name, "ggml_backend_elastic_alloc") == 0) {
+        return (void *)ggml_backend_cuda_elastic_alloc;
+    }
+    if (strcmp(name, "ggml_backend_elastic_map") == 0) {
+        return (void *)ggml_backend_cuda_elastic_map;
+    }
+    if (strcmp(name, "ggml_backend_elastic_unmap") == 0) {
+        return (void *)ggml_backend_cuda_elastic_unmap;
+    }
+    if (strcmp(name, "ggml_backend_elastic_mapped") == 0) {
+        return (void *)ggml_backend_cuda_elastic_mapped;
     }
     // fork: the scheduler's small host inputs of a split in one launch (host-upload.cuh)
     if (strcmp(name, "ggml_backend_host_upload_batch") == 0) {

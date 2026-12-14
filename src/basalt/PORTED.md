@@ -560,6 +560,20 @@ and unmaps physical memory under it through the runtime's driver entry points. g
 | `include/basalt/core/vmm.hpp` | `include/basalt/core/vmm.hpp` | none |
 | `src/core/vmm.cpp` | `src/core/vmm.cpp` | none |
 
+The glue over it (`--kv-elastic`, `--vram-reserve-mib N`, default 1,024): `ggml/src/ggml-cuda/basalt-elastic.cu` gives
+ggml-cuda an elastic buffer (a reserved range, mapped and unmapped by whole granules, zeroed when mapped), exposed as
+five backend procs (`ggml_backend_elastic_*`). `src/llama-elastic-arena.cpp` rewrites Basalt's `KvArena`
+(`decode/kv_arena.cpp`: the KV tensors' cells in pages, mapped in extents of the grow step) and the segmented arena of
+its expert cache (`core/expert_cache.cpp`: the cache's slots in segments, the first ones unmapped while the KV holds
+their VRAM) over those buffers. `src/llama-elastic.cpp` rewrites Basalt's manager rules (`serve/kv.cpp`'s
+`kv_fit_side`, `kv_release_side` and `cache_regrow_side`; `program/image_loan.cpp`'s `kv_cache_spare_granules` and
+`kv_ceiling`) for one card and one session: the attention KV backs Basalt's floor (32,768 cells) at load, `prepare`
+grows it by Basalt's step (16,384 cells) when the ubatches need cells, from the free VRAM above the reserve and then
+from the MoE cache's first slots (retired from its LRU, `src/llama-moe-cache-lru.h`, and refilled with the most used
+experts when they come back), and `llama_elastic_trim` gives the cells above the ones in use plus a step back, the cache
+taking them again at once. The server trims where Basalt's `slot_kv_trim` runs: a request whose prompt is cut, a slot
+erase, and the context-shift path that rebuilds the cache. Glue, opt-in.
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -567,7 +581,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -648,5 +662,13 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-graph.h`, `src/llama-graph.cpp` | `llm_graph_params`, `llm_graph_context`, `allow_reuse` | `lm_boundary`, `lm_expand_inputs(` | a graph's layer range, its piece and the boundary rows; unused inputs expanded so their setters find them |
 | `src/llama-memory.h`, `llama-kv-cache`, `llama-memory-recurrent`, `llama-memory-hybrid`, `llama-memory-hybrid-idx` | the memory contexts | `replay_save(`, `replay_seek(` | a ubatch's slot placement saved when applied and restored for the later groups |
 | `src/models/qwen4exp.cpp`, `src/models/qwen35moe.cpp` | the graph builders | `lm_boundary`, `lm_expand_inputs(` | the builders run a layer range, from and to the boundary rows |
+| `ggml/src/ggml-cuda/CMakeLists.txt` | file | `basalt/src/core/vmm.cpp`, `GGML_CUDA_ELASTIC` | Basalt's virtual memory layer and the elastic buffers, unless `GGML_CUDA_NO_VMM` (round B) |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | the buffer context, `ggml_backend_cuda_buffer_free_buffer`, `_clear`, `ggml_backend_cuda_reg_get_proc_address` | `"ggml_backend_elastic_map"`, `ggml_cuda_elastic_free(`, `ggml_cuda_elastic_clear(` | the elastic buffer (`basalt-elastic.cu`): freed and cleared through its reservation, its five procs |
+| `src/llama-kv-cache.cpp`, `src/llama-kv-cache.h` | the constructor, `prepare`, `find_slot`, `build_graph_shift`, `set_input_k_shift`, `state_read_meta`, `memory_breakdown`, `total_size`, `clear` | `llama_elastic_request::current()`, `elastic_need(`, `n_cap = elastic_cap(cells.size())`, `n_shift = elastic_cap(get_size())` | the KV's tensors on elastic buffers; cells backed before a ubatch or a restore takes them; slots and shifts only over backed cells |
+| `src/llama-context.cpp`, `src/llama-context.h`, `src/llama-cparams.h`, `include/llama.h` | the constructor, `~llama_context`, `llama_elastic_trim` | `llama_elastic_request`, `elastic_kv->settle(`, `kv_elastic`, `vram_reserve_mib` | the request around the memory's creation, the manager and the MoE cache's elastic front, the settle after the compute buffers, the trim API |
+| `src/llama-moe-cache.cpp`, `src/llama-moe-cache.h`, `src/llama-moe-cache-lru.h` | `init`, the constructor, `elastic_*`, the LRU | `elastic_settle(`, `elastic_shrink(`, `n_retired` | the cache's banks on a segmented arena; its first slots retired to the KV and refilled when they come back |
+| `common/arg.cpp`, `common/common.cpp`, `common/common.h` | the options, the cparams | `--kv-elastic`, `--vram-reserve-mib` | the switches |
+| `tools/server/server-context.cpp` | the prompt truncation, `SERVER_TASK_TYPE_SLOT_ERASE`, the context shift's rebuild | `llama_elastic_trim(` | Basalt's trim points |
+| `src/CMakeLists.txt`, `tests/CMakeLists.txt` | file | `llama-elastic.cpp`, `llama-elastic-arena.cpp`, `test-elastic-arena.cpp` | the manager, the arenas and their CPU test |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

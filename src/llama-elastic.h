@@ -1,0 +1,197 @@
+#pragma once
+
+// Round B of the Basalt port: the elastic KV and the expert cache that gives way to it (src/basalt/PORTED.md).
+//
+// Basalt backs a session's KV with a floor of cells at start (kElasticKvBase, 32,768) and gives the expert cache every
+// other byte above the card's reserve (--vram-reserve-mib, 1,024 MiB). As a conversation grows, its KV takes whole steps
+// of cells (kKvGrowCells, 16,384) from the cache's VRAM, whose slots it takes are emptied first (their experts go back
+// to host memory and are computed there until the cache has room again); when the conversation shrinks, the KV gives
+// the memory back and the cache maps it again and refills it. Every address stays the same: the KV's tensors and the
+// cache's banks are address ranges reserved whole and backed piece by piece (ggml-cuda's elastic buffers,
+// basalt-elastic.cuh, on Basalt's vmm.cpp). `-c` is the ceiling.
+//
+// The rules are Basalt's (src/models/qwen4exp/serve/kv.cpp: kv_fit_side, kv_release_side, cache_regrow_side;
+// serve/qfn_slots.cpp: slot_cells, slot_kv_trim; decode/kv_arena.cpp; core/expert_cache.cpp's segmented arena;
+// include/basalt/core/elastic_kv.hpp; Basalt v0.7.2, https://github.com/jesdga95/basalt, commit
+// c696074aa19b348df8efcdf2ce5da31f3a61293e, Copyright (c) 2026 Jesús Gulfo, MIT License, see licenses/LICENSE-basalt).
+// The fork's glue: the KV is llama.cpp's cells (one stream, K and V row-major, so a prefix of cells is a prefix of
+// bytes), the cache is the fork's MoE cache, which gives up its first slots (its last ones hold the prefill ring and
+// the zero rows). Written for the fork by an AI agent (Claude Opus 5.5).
+
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct ggml_tensor;
+struct ggml_context;
+class llama_kv_cache;
+class llama_moe_cache;
+
+// Basalt's figures (include/basalt/core/elastic_kv.hpp, serve/verify.cpp, load/options.hpp)
+constexpr int64_t LLAMA_ELASTIC_KV_FLOOR     = 32768; // kElasticKvBase: cells backed at start
+constexpr int64_t LLAMA_ELASTIC_KV_GROW      = 16384; // kKvGrowCells: a solo session's grow step
+constexpr int64_t LLAMA_ELASTIC_KV_GRID      = 256;   // the cell grid of a grow's fallback (kv_fit's search)
+constexpr int64_t LLAMA_ELASTIC_RESERVE_MIB  = 1024;  // --vram-reserve-mib's default
+
+// the backend's elastic buffers (ggml_backend_reg_get_proc_address), null when its device has none
+struct llama_elastic_api {
+    size_t                (*granularity)(ggml_backend_buffer_type_t)                  = nullptr;
+    ggml_backend_buffer_t (*alloc)(ggml_backend_buffer_type_t, size_t)                = nullptr;
+    bool                  (*map)(ggml_backend_buffer_t, size_t, size_t, bool *)       = nullptr;
+    size_t                (*unmap)(ggml_backend_buffer_t, size_t, size_t)             = nullptr;
+    size_t                (*mapped)(ggml_backend_buffer_t)                            = nullptr;
+
+    // the entry points of buft's backend (buft must be its device's default buffer type), and the granularity; null
+    // when they are missing or the device has no virtual memory management
+    static const llama_elastic_api * get(ggml_backend_buffer_type_t buft, size_t * gran = nullptr);
+};
+
+// Basalt's KvArena (decode/kv_arena.cpp) over a KV cache's tensors: one elastic buffer per tensor, each reserved for
+// the whole context; `map` backs the first cells of every tensor, `unmap` gives back the mappings past a cut. A page is
+// `page_cells` cells of a tensor's rows; a map splits at the grid lines of `extent_cells`, so a release can give back
+// what a grow took.
+struct llama_kv_arena {
+    struct extent {
+        size_t off, bytes;
+    };
+    struct array {
+        ggml_backend_buffer_ptr buf;
+        size_t page_bytes = 0;
+        size_t reserved   = 0;
+        std::vector<extent> extents; // back to back from offset 0
+        size_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
+    };
+
+    const llama_elastic_api * api = nullptr;
+    std::vector<array> arrays;
+    size_t   gran         = 0;
+    int64_t  pages        = 0;
+    int64_t  page_cells   = LLAMA_ELASTIC_KV_GRID;
+    int64_t  extent_cells = LLAMA_ELASTIC_KV_GROW;
+    int64_t  cells_       = 0;   // backed in every array (whole pages)
+
+    int64_t max_cells() const { return pages*page_cells; }
+    int64_t cells() const { return cells_; }
+    size_t  need(const array & a, int64_t cells) const;
+    size_t  mapped_bytes() const;
+    size_t  bytes_for(int64_t cells) const;
+    size_t  grow_bytes(int64_t cells) const;
+    size_t  reserved_bytes() const;
+    // backs at least the first `cells` cells of every array (zeroed); false with `err` (and *oom when the device lacked
+    // the memory); what was mapped stays
+    bool    map(int64_t cells, std::string & err, bool * oom = nullptr);
+    // gives back every mapping that starts at or past the bytes of `cells` cells (after the device is idle)
+    bool    unmap(int64_t cells, std::string & err);
+    void    recount();
+};
+
+// Basalt's segmented arena (core/expert_cache.cpp: open_segmented, shrink, grow, slots_after_shrink, seg_start_below)
+// over the banks of the fork's MoE cache, mirrored: Basalt's cache gives up its last bytes, the fork's its first slots.
+// A segment is a range of slots, backed in every bank by the granules its slots' bytes start in; the segments mapped
+// are always a suffix [first, n_seg). Granule-sized segments over the first `front` slots (the most the KV can take),
+// segments of about 1 GiB after them; the last one also holds the rows past the slots (zero rows, padding).
+struct llama_elastic_arena {
+    struct bank {
+        ggml_backend_buffer_t buf = nullptr; // owned by the cache
+        size_t row      = 0;                 // bytes of a slot
+        size_t reserved = 0;
+    };
+
+    const llama_elastic_api * api = nullptr;
+    size_t  gran    = 0;
+    int64_t n_slots = 0;
+    std::vector<bank>    banks;
+    std::vector<int64_t> seg_slot; // [n_seg + 1]: segment k holds slots [seg_slot[k], seg_slot[k + 1])
+    int64_t first = 0;             // the first mapped segment (n_seg: none)
+
+    // the segment boundaries: granule-sized segments over the first `front_slots` slots, about `head` bytes after
+    void    layout(int64_t front_slots, size_t head = (size_t) 1 << 30);
+    int64_t n_seg() const { return (int64_t) seg_slot.size() - 1; }
+    // the bytes of bank b before segment k (k == n_seg: the bank's whole range)
+    size_t  bank_at(size_t b, int64_t k) const;
+    size_t  seg_bytes(int64_t k) const;
+    // the bytes of the segments after segment k (Basalt's seg_off_ of the mirrored segment)
+    size_t  after(int64_t k) const;
+    size_t  mapped_bytes() const;
+    size_t  full_bytes() const;
+    // the slots wholly backed now, and those left if the segments kept were those whose bytes after them are below
+    // `keep_bytes` (Basalt's slots_after_shrink)
+    int64_t live() const;
+    int64_t slots_after_shrink(int64_t keep_bytes) const;
+    // the largest `after(k)` below `pos` among the mapped segments, -1 if none (Basalt's seg_start_below)
+    int64_t seg_start_below(int64_t pos) const;
+    // unmaps the segments not kept (Basalt's shrink); false with err when the driver refused one
+    bool    shrink(int64_t keep_bytes, std::string & err);
+    // maps segments below the first mapped one while the mapped bytes stay at most `want_bytes` (Basalt's grow);
+    // false with err (and *oom) when the driver refused one
+    bool    grow(size_t want_bytes, std::string & err, bool * oom = nullptr);
+    // maps segments until at least `slots` slots are live, whatever the room (the cache's floor at load)
+    bool    grow_slots(int64_t slots, std::string & err);
+};
+
+// llama_context asks for an elastic KV around create_memory (one per thread at a time): every llama_kv_cache made
+// meanwhile that can be elastic (offloaded to a device with elastic buffers, one stream, V not transposed, no TurboQuant
+// type, no sliding window, no shared cells) keeps its tensors in elastic buffers with `floor` cells backed, and
+// registers here
+struct llama_elastic_request {
+    int64_t floor = LLAMA_ELASTIC_KV_FLOOR;
+    std::vector<llama_kv_cache *> caches;
+    std::vector<std::string>      refused; // why a cache could not be elastic
+
+    explicit llama_elastic_request(int64_t floor);
+    ~llama_elastic_request();
+    static llama_elastic_request * current();
+
+private:
+    llama_elastic_request * prev = nullptr;
+};
+
+// the manager: Basalt's kv_fit_side / kv_release_side / cache_regrow_side for one card and one solo session's rules
+struct llama_elastic_kv {
+    std::vector<llama_kv_cache *> kvs;  // the KV caches whose cells move together (attention, and an indexer's keys)
+    llama_moe_cache * cache   = nullptr; // the expert cache that gives way, or null
+    ggml_backend_dev_t dev    = nullptr;
+    std::function<void()> drain;       // the context's work in flight lands (llama_context::synchronize)
+    int64_t floor     = LLAMA_ELASTIC_KV_FLOOR;
+    int64_t step      = LLAMA_ELASTIC_KV_GROW;
+    int64_t reserve   = LLAMA_ELASTIC_RESERVE_MIB << 20;
+    int64_t max_cells = 0;
+    size_t  gran      = 0;
+
+    // stats
+    uint64_t n_grows = 0, n_releases = 0, n_short = 0, n_regrows = 0;
+    int64_t  peak_cells = 0;
+    double   ms_moves   = 0.0;
+
+    int64_t cells() const;               // backed now (the least over the caches)
+    int64_t room() const;                // free VRAM above the reserve (signed)
+    size_t  grow_bytes(int64_t cells) const;
+    size_t  bytes_for(int64_t cells) const;
+    size_t  mapped_bytes() const;
+
+    // the cells a batch with `positions` positions after it needs at once: grows when they pass the cells backed
+    // (Basalt's slot_kv_back with the solo session's slot_cells: the positions and a grow step); false with err when
+    // the KV cannot take the cells. It never gives cells back: that is trim's, at the points Basalt trims.
+    bool adjust(int64_t positions, std::string & err);
+    // Basalt's slot_kv_trim (a request's start, a slot dropped, a context rebuilt shorter): keeps the positions (and the
+    // cells in use) and a grow step, the floor at least; the cache maps what that leaves (room_take)
+    bool trim(int64_t positions, std::string & err);
+    // Basalt's kv_fit_side: backs `cells` (at least the floor, at most -c), taking the cache's first slots when the
+    // free VRAM above the reserve is short; down to `min_cells` when `cells` would take the cache below its floor
+    bool fit(int64_t cells, int64_t min_cells, std::string & err);
+    // Basalt's kv_release_side: keeps max(cells, floor), gives back the rest, then the cache maps the room again
+    bool release(int64_t cells, std::string & err);
+    // Basalt's cache_regrow_side: the cache maps the free VRAM above the reserve again and refills those slots
+    bool regrow(std::string & err);
+    // at load, after the compute buffers: the cache takes the VRAM above the reserve (its warm start follows)
+    bool settle(std::string & err);
+    void log_stats() const;
+    // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
+    int64_t ceiling() const;
+};

@@ -8,6 +8,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/src/models/qwen4exp/load/helpers.hpp"
 
+#include "llama-elastic.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -1239,10 +1240,23 @@ struct llama_moe_cache::impl {
     size_t n_loan_refilled   = 0;
     size_t loan_refill_bytes = 0;
 
+    // round B of the Basalt port (llama-elastic.h): the one cached group whose banks give way to the elastic KV, in
+    // elastic buffers backed by the segments of elastic_arena; the slots below its first backed segment are retired
+    int32_t elastic_group = -1;
+    size_t  elastic_front = 0;     // the bytes the KV can take (granule-sized segments over them)
+    llama_elastic_arena elastic_arena;
+    ggml_context_ptr elastic_ctx;                       // the group's banks (their views stay in the device's context)
+    std::vector<ggml_backend_buffer_ptr> elastic_bufs;  // one elastic buffer per bank
+    std::vector<llama_moe_loan::LentEntry> elastic_evicted; // the experts the KV's segments took, and their slots
+    bool   elastic_tier_due    = false; // the link probe and the warm start wait for elastic_settle (the slots' memory)
+    bool   elastic_prefill_due = false;
+    size_t n_elastic_shrinks = 0, n_elastic_grows = 0, n_elastic_evicted = 0, n_elastic_refilled = 0;
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-            const char * profile_path, const char * profile_save_path, bool host_op, bool stream_on) :
+            const char * profile_path, const char * profile_save_path, bool host_op, bool stream_on, size_t elastic_front_bytes) :
             n_expert_used(model.hparams.n_expert_used_max()), n_expert_model((int32_t) model.hparams.n_expert),
             n_layer_main(model.hparams.n_layer()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+        elastic_front = elastic_front_bytes;
         init(model, no_alloc, backends, bufts, size);
         if (no_alloc || groups.empty()) {
             return;
@@ -1251,10 +1265,17 @@ struct llama_moe_cache::impl {
             init_host(model);
         }
         if (host) {
-            init_tier(); // before the warm start: its probe writes into the empty slots
+            if (elastic_group >= 0) {
+                elastic_tier_due = true; // its probe needs backed slots: at elastic_settle
+            } else {
+                init_tier(); // before the warm start: its probe writes into the empty slots
+            }
         }
         if (stream_on) {
             init_stream();
+        }
+        if (elastic_group >= 0) {
+            elastic_init_floor(); // the ring's slots and a layer's experts, backed whatever the room
         }
         for (const group & g : groups) {
             if (g.n_slots > 0) {
@@ -1274,7 +1295,11 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("%s: the MoE cache profile %s is a ranking; saving to the same file replaces it with learned "
                         "frequencies at exit\n", __func__, profile_path);
             }
-            prefill();
+            if (elastic_group >= 0) {
+                elastic_prefill_due = true; // into the slots elastic_settle backs
+            } else {
+                prefill();
+            }
         }
     }
 
@@ -1481,6 +1506,26 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
         }
 
+        // round B: the one cached group whose banks give way to the elastic KV, on a device with elastic buffers
+        if (elastic_front > 0 && !no_alloc) {
+            int32_t ig_e = -1;
+            size_t  n_cached = 0;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                if (groups[ig].n_slots > 0) {
+                    n_cached++;
+                    ig_e = (int32_t) ig;
+                }
+            }
+            if (n_cached != 1) {
+                LLAMA_LOG_WARN("%s: elastic MoE cache: %zu cached groups (expert layouts); the cache gives way to the "
+                    "elastic KV with one only, it stays fixed\n", __func__, n_cached);
+            } else if (llama_elastic_api::get(devices[groups[ig_e].id].buft) == nullptr) {
+                LLAMA_LOG_WARN("%s: elastic MoE cache: the device has no elastic buffers, the cache stays fixed\n", __func__);
+            } else {
+                elastic_group = ig_e;
+            }
+        }
+
         auto init_ctx = [](size_t n_tensors) {
             ggml_init_params params = {
                 /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
@@ -1513,14 +1558,19 @@ struct llama_moe_cache::impl {
             }
             ggml_context * ctx = devices[g.id].ctx.get();
             const int64_t n_rows = g.n_slots + n_zero + 1;
+            // round B: the elastic group's storage (the blobs, else the banks) in its own context, for its elastic buffers
+            if ((int32_t) ig == elastic_group) {
+                elastic_ctx = init_ctx(g.ref.size() + 1);
+            }
+            ggml_context * ctx_store = (int32_t) ig == elastic_group ? elastic_ctx.get() : ctx;
             if (g.blob.on) {
                 // the blobs; each bank below is a view of its tensor in every blob, nb[2] the blob stride
-                g.blob_bank = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, (int64_t) g.blob.stride, 1, n_rows);
+                g.blob_bank = ggml_new_tensor_3d(ctx_store, GGML_TYPE_I8, (int64_t) g.blob.stride, 1, n_rows);
                 ggml_format_name(g.blob_bank, "moe_cache.%zu.blobs", ig);
             }
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_tensor * t = g.ref[ip];
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], n_rows);
+                ggml_tensor * bank = ggml_new_tensor_3d(g.blob.on ? ctx : ctx_store, t->type, t->ne[0], t->ne[1], n_rows);
                 if (g.blob.on) {
                     bank->nb[2]     = g.blob.stride;
                     bank->nb[3]     = g.blob.stride*n_rows;
@@ -1593,9 +1643,28 @@ struct llama_moe_cache::impl {
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
         }
 
+        // round B: the elastic group's storage first, so that the views of it below find it allocated
+        if (elastic_group >= 0) {
+            elastic_alloc();
+        }
+
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
         for (device & d : devices) {
             if (!d.ctx) {
+                continue;
+            }
+            bool to_alloc = no_alloc;
+            for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr && !to_alloc; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+                to_alloc = t->data == nullptr && t->view_src == nullptr;
+            }
+            if (!to_alloc) {
+                // round B: the elastic banks hold all of the device's storage, its context only views of them
+                for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+                    if (t->view_src != nullptr && t->buffer == nullptr) {
+                        GGML_ASSERT(ggml_backend_view_init(t) == GGML_STATUS_SUCCESS);
+                    }
+                }
+                d.buf_size = 0;
                 continue;
             }
             d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
@@ -1693,6 +1762,12 @@ struct llama_moe_cache::impl {
             }
             LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
+            if (elastic_group >= 0 && groups[elastic_group].id == (int32_t) id) {
+                LLAMA_LOG_INFO("%s: elastic MoE cache: %.2f MiB reserved for its slots in %lld segments (granule-sized "
+                    "over the first %lld slots, the most the elastic KV can take), %.2f MiB backed so far\n", __func__,
+                    elastic_arena.full_bytes()/1048576.0, (long long) elastic_arena.n_seg(),
+                    (long long) (elastic_arena.n_seg() > 0 ? elastic_front_slots() : 0), elastic_arena.mapped_bytes()/1048576.0);
+            }
             for (const group & g : groups) {
                 if (g.id == (int32_t) id) {
                     LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
@@ -1810,7 +1885,8 @@ struct llama_moe_cache::impl {
     double probe_h2d_gbps(const group & g) const {
         ggml_backend_t backend = devices[g.id].backend;
         ggml_tensor * dst = g.blob.on ? g.blob_bank : g.banks[0];
-        size_t n = std::min<size_t>((size_t) 256 << 20, ggml_nbytes(dst));
+        const size_t off0 = (size_t) g.lru.n_retired*dst->nb[2]; // round B: the first backed slot
+        size_t n = std::min<size_t>((size_t) 256 << 20, (size_t) g.lru.live()*dst->nb[2]); // the slots, not the zero rows
         ggml_backend_buffer_ptr hb;
         const void * h = nullptr;
         if (!host_pinned.empty()) {
@@ -1833,12 +1909,12 @@ struct llama_moe_cache::impl {
         if (n < ((size_t) 16 << 20)) {
             return -1.0;
         }
-        ggml_backend_tensor_set_async(backend, dst, h, 0, n); // warm-up: the copy engine primed
+        ggml_backend_tensor_set_async(backend, dst, h, off0, n); // warm-up: the copy engine primed
         ggml_backend_synchronize(backend);
         double best = -1.0;
         for (int b = 0; b < 4; ++b) {
             const int64_t t0 = ggml_time_us();
-            ggml_backend_tensor_set_async(backend, dst, h, 0, n);
+            ggml_backend_tensor_set_async(backend, dst, h, off0, n);
             ggml_backend_synchronize(backend);
             const int64_t us = ggml_time_us() - t0;
             if (us > 0) {
@@ -1987,7 +2063,7 @@ struct llama_moe_cache::impl {
             std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) {
                 return a.first != b.first ? a.first > b.first : a.second < b.second;
             });
-            cand.resize(std::min(cand.size(), (size_t) g.n_slots));
+            cand.resize(std::min(cand.size(), (size_t) g.lru.live()));
             // place in order of increasing share (the list order), upload in file order: layer, tensor, expert, so an
             // uncached model file is read forwards instead of in the order of the shares
             std::vector<std::array<int32_t, 3>> ups; // layer, expert, slot
@@ -2285,7 +2361,7 @@ struct llama_moe_cache::impl {
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].lru.live()) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
@@ -2501,7 +2577,7 @@ struct llama_moe_cache::impl {
         }
         take_served();
         const group & g = groups[tier_group];
-        if (ahead_ready || tier_stage != 0 || g.lru.n_lent > 0 || g.lru.n_filled < g.n_slots) {
+        if (ahead_ready || tier_stage != 0 || g.lru.n_lent > 0 || g.lru.n_filled < g.lru.live()) {
             return; // made already, no round in the next window, or that window fills empty slots before its round
         }
         ahead_cap   = tier_saturated ? tier_base*kTierSatBoost : tier_base;
@@ -2551,7 +2627,7 @@ struct llama_moe_cache::impl {
         for (const llama_moe_host_served & sv : admit_full || tier ? none : host_served) {
             layer & l = layers[sv.il];
             group & g = groups[l.ig];
-            const uint32_t share_q = g.lru.n_filled == g.lru.n_slots - g.lru.n_lent ? cpu_share_q : 0;
+            const uint32_t share_q = g.lru.n_filled == g.lru.live() - g.lru.n_lent ? cpu_share_q : 0;
             auto n_cpu = [&](size_t n_miss) {
                 const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
                 l.cpu_acc = acc & 0xffff;
@@ -2711,9 +2787,9 @@ struct llama_moe_cache::impl {
         if (admit_full || g.lru.n_lent > 0) {
             return; // the copies would queue behind a full admitter, or the prompt's ring holds slots: a later window
         }
-        if (g.lru.n_filled < g.n_slots) {
+        if (g.lru.n_filled < g.lru.live()) {
             tier_free.clear();
-            for (int32_t s = 0; s < g.n_slots; ++s) {
+            for (int32_t s = g.lru.n_retired; s < g.n_slots; ++s) {
                 if (g.lru.key_of[s] < 0) {
                     tier_free.push_back(s);
                 }
@@ -3273,11 +3349,12 @@ struct llama_moe_cache::impl {
         const size_t  S     = base->nb[2];
         const size_t  bytes = (size_t) width*rows*n_pieces*sizeof(float);
         const int32_t extra = (int32_t) ((bytes + S - 1)/S);
-        // a layer's worth of slots stays in the cache besides the ring and the boundary
-        if (stream_ring0(g) - extra < stream_n_expert(g)) {
+        // a layer's worth of slots stays in the cache besides the ring and the boundary (above the slots the elastic KV
+        // took, round B)
+        if (stream_ring0(g) - extra < g.lru.n_retired + stream_n_expert(g)) {
             LLAMA_LOG_WARN("%s: layer-major prompt order: a boundary of %.1f MiB needs %d slots, the cache has room "
                 "for %d below its ring; the batch runs piece by piece\n", __func__, bytes/1048576.0, extra,
-                stream_ring0(g) - stream_n_expert(g));
+                stream_ring0(g) - g.lru.n_retired - stream_n_expert(g));
             return nullptr;
         }
         bool lent = false;
@@ -3393,7 +3470,7 @@ struct llama_moe_cache::impl {
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots - g.lru.n_lent ? cpu_share_q : 0;
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.live() - g.lru.n_lent ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -3442,7 +3519,7 @@ struct llama_moe_cache::impl {
         int32_t slots = 0, filled = 0, lent = 0;
         size_t experts = 0;
         for (const group & g : groups) {
-            slots  += g.n_slots;
+            slots  += g.lru.live();
             filled += g.lru.n_filled;
             lent   += g.lru.n_lent;
             experts += g.layers.size()*(size_t) g.ref[0]->ne[2];
@@ -3472,7 +3549,234 @@ struct llama_moe_cache::impl {
         fflush(stderr);
     }
 
+    // ---- round B of the Basalt port (llama-elastic.h): the cache that gives way to the elastic KV
+
+    // the slots of the front the KV can take
+    int64_t elastic_front_slots() const {
+        size_t rsum = 0;
+        for (const auto & b : elastic_arena.banks) {
+            rsum += b.row;
+        }
+        return rsum > 0 ? (int64_t) ((elastic_front + rsum - 1)/rsum) : 0;
+    }
+
+    // Basalt's cache_floor_slots: the slots the prompt path's loan takes (the ring, with prefill streaming) and the
+    // experts of one layer, then 128 more
+    int64_t elastic_floor_slots() const {
+        if (elastic_group < 0) {
+            return 0;
+        }
+        const group & g = groups[elastic_group];
+        const int64_t ne = stream_n_expert(g);
+        const bool ring  = stream && stream_group_ok(g, stream_device);
+        return std::min<int64_t>((ring ? (int64_t) (stream_n_buf + 1)*ne : ne) + 128, g.n_slots);
+    }
+
+    // the group's storage in elastic buffers: every slot's address range reserved, the segments laid out, the last
+    // one backed (it holds the rows past the slots and the padding the device's buffer initializes); the slots below
+    // it are retired until elastic_init_floor and elastic_settle back them
+    void elastic_alloc() {
+        group & g = groups[elastic_group];
+        const device & d = devices[g.id];
+        size_t gran = 0;
+        const llama_elastic_api * api = llama_elastic_api::get(d.buft, &gran);
+        GGML_ASSERT(api != nullptr);
+        std::vector<ggml_tensor *> store;
+        if (g.blob.on) {
+            store.push_back(g.blob_bank);
+        } else {
+            store = g.banks;
+        }
+        elastic_arena.api     = api;
+        elastic_arena.gran    = gran;
+        elastic_arena.n_slots = g.n_slots;
+        for (ggml_tensor * t : store) {
+            ggml_backend_buffer_t buf = api->alloc(d.buft, ggml_backend_buft_get_alloc_size(d.buft, t));
+            if (buf == nullptr) {
+                throw std::runtime_error("failed to reserve the address range of the elastic MoE cache");
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            elastic_bufs.emplace_back(buf);
+            elastic_arena.banks.push_back({ buf, t->nb[2], ggml_backend_buffer_get_size(buf) });
+        }
+        elastic_arena.layout(elastic_front_slots());
+        std::string err;
+        if (!elastic_arena.grow(elastic_arena.seg_bytes(elastic_arena.n_seg() - 1), err)) {
+            throw std::runtime_error("elastic MoE cache: " + err);
+        }
+        for (size_t i = 0; i < store.size(); ++i) {
+            ggml_backend_buffer_t buf = elastic_bufs[i].get();
+            if (ggml_backend_tensor_alloc(buf, store[i], ggml_backend_buffer_get_base(buf)) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("failed to place the elastic MoE cache's banks");
+            }
+        }
+        elastic_sync_lru();
+    }
+
+    // the LRU's retired slots follow the backed segments
+    void elastic_sync_lru() {
+        group & g = groups[elastic_group];
+        const int32_t k = (int32_t) (g.n_slots - elastic_arena.live());
+        if (k > g.lru.n_retired) {
+            const size_t n0 = elastic_evicted.size();
+            g.lru.retire(k, elastic_evicted);
+            n_elastic_evicted += elastic_evicted.size() - n0;
+        } else if (k < g.lru.n_retired) {
+            g.lru.restore(k);
+        }
+    }
+
+    // after init_stream, which sets the floor: backed whatever the room (the floor is the least the cache works with)
+    void elastic_init_floor() {
+        std::string err;
+        if (!elastic_arena.grow_slots(elastic_floor_slots(), err)) {
+            throw std::runtime_error("elastic MoE cache: its floor of " + std::to_string(elastic_floor_slots()) +
+                " slots: " + err);
+        }
+        elastic_sync_lru();
+    }
+
+    // Basalt's ExpertCache::shrink with what the engine does around it (kv_fit_side): the cache's own copies in flight
+    // land, a ring loan reaching below the cut comes back (its slots are the last ones), the experts in the slots that
+    // go leave the cache, and the segments go back to the driver
+    bool elastic_shrink(int64_t keep, std::string & err) {
+        group & g = groups[elastic_group];
+        const int64_t live_after = elastic_arena.slots_after_shrink(keep);
+        if (live_after >= elastic_arena.live()) {
+            return true;
+        }
+        const int32_t k = (int32_t) (g.n_slots - live_after);
+        if (stream) {
+            stream->release_all();
+            stream->drain();
+        }
+        if (g.lru.n_lent > 0 && k > g.lru.lent0) {
+            for (group & gg : groups) {
+                if (gg.lru.n_lent > 0) {
+                    gg.lru.give_back();
+                }
+            }
+            lm_ig    = -1;
+            lm_extra = 0;
+        }
+        admit_wait(g);
+        const size_t n0 = elastic_evicted.size();
+        g.lru.retire(k, elastic_evicted);
+        n_elastic_evicted += elastic_evicted.size() - n0;
+        const bool ok = elastic_arena.shrink(keep, err);
+        elastic_sync_lru(); // a refused unmap leaves its slots in the cache, empty
+        n_elastic_shrinks += ok ? 1 : 0;
+        return ok;
+    }
+
+    // Basalt's cache_regrow_side: segments mapped again as far as want_bytes allows (a driver refusal stops the growth,
+    // it is no error), then the slots back are refilled
+    bool elastic_grow(size_t want, std::string & err) {
+        GGML_UNUSED(err);
+        const int64_t before = elastic_arena.live();
+        std::string gerr;
+        if (!elastic_arena.grow(want, gerr)) {
+            LLAMA_LOG_DEBUG("%s: elastic MoE cache: the regrow stopped: %s\n", __func__, gerr.c_str());
+        }
+        if (elastic_arena.live() <= before) {
+            return true;
+        }
+        elastic_sync_lru();
+        n_elastic_grows++;
+        elastic_refill();
+        return true;
+    }
+
+    // each slot back gets the expert it held, or when that one is cached again (or never was routed) the layer's most
+    // routed expert not cached (Basalt's refill: the routing counts of the adaptive tier when it runs, else the decayed
+    // CRF); uploaded by layer and expert, through the admitter when the hosted MoE runs (a slot is readable once its
+    // batch is done), else on the compute stream ahead of the next graph
+    void elastic_refill() {
+        group & g = groups[elastic_group];
+        ggml_backend_t backend = devices[g.id].backend;
+        const int32_t ne = stream_n_expert(g);
+        std::vector<llama_moe_loan::LentEntry> keep_out;
+        std::vector<llama_moe_loan::LentEntry> put;
+        for (const auto & x : elastic_evicted) {
+            const int32_t key  = x.first;
+            const int32_t slot = x.second;
+            if (slot < g.lru.n_retired) {
+                keep_out.push_back(x);
+                continue;
+            }
+            const int32_t il = g.lru.key_layer(key);
+            const int32_t * sm = g.lru.slot_map[il];
+            if (sm == nullptr) {
+                continue;
+            }
+            int32_t pick = sm[g.lru.key_expert(key)] >= g.n_slots ? key : -1;
+            if (pick < 0) {
+                float best = -1.0f;
+                for (int32_t ex = 0; ex < ne; ++ex) {
+                    const int32_t j = g.lru.make_key(il, ex);
+                    if (sm[ex] < g.n_slots || g.lru.crf[j] < 1.0f) {
+                        continue;
+                    }
+                    const float u = tier ? tier_usage[(size_t) j] : g.lru.decayed_crf(il, j);
+                    if (u > best) {
+                        best = u;
+                        pick = j;
+                    }
+                }
+            }
+            if (pick >= 0 && g.lru.put(slot, pick)) {
+                put.push_back({ pick, slot });
+            }
+        }
+        elastic_evicted.swap(keep_out);
+        std::sort(put.begin(), put.end());
+        std::vector<moe_cache_admitter::job> jobs;
+        for (size_t j = 0; j < put.size(); ) {
+            const int32_t il = g.lru.key_layer(put[j].first);
+            fills.clear();
+            for (; j < put.size() && g.lru.key_layer(put[j].first) == il; ++j) {
+                fills.push_back({ g.lru.key_expert(put[j].first), put[j].second });
+            }
+            upload_fills(backend, layers[il], g, admit ? &jobs : nullptr);
+        }
+        fills.clear();
+        if (admit && !jobs.empty()) {
+            const uint64_t b = admit->submit(std::move(jobs));
+            for (const auto & x : put) {
+                g.slot_batch[x.second] = b;
+            }
+            g.pending = b;
+        }
+        n_elastic_refilled += put.size();
+    }
+
+    bool elastic_settle(size_t want, std::string & err) {
+        const int64_t t0 = ggml_time_us();
+        if (!elastic_grow(want, err)) {
+            return false;
+        }
+        if (elastic_tier_due) {
+            elastic_tier_due = false;
+            init_tier();
+        }
+        if (elastic_prefill_due) {
+            elastic_prefill_due = false;
+            prefill();
+        }
+        const group & g = groups[elastic_group];
+        fprintf(stderr, "%s: elastic MoE cache: %lld of %d slots backed (%.2f of %.2f MiB) after the compute buffers, "
+            "the floor %lld, in %.1f ms\n", __func__, (long long) elastic_arena.live(), g.n_slots,
+            elastic_arena.mapped_bytes()/1048576.0, elastic_arena.full_bytes()/1048576.0,
+            (long long) elastic_floor_slots(), (ggml_time_us() - t0)/1e3);
+        return true;
+    }
+
     void log_stats() const {
+        if (elastic_group >= 0) {
+            fprintf(stderr, "llama_moe_cache: elastic: %zu shrinks, %zu regrows, %zu experts evicted by the KV, %zu slots "
+                "refilled, %lld of %d slots backed at exit\n", n_elastic_shrinks, n_elastic_grows, n_elastic_evicted,
+                n_elastic_refilled, (long long) elastic_arena.live(), groups[elastic_group].n_slots);
+        }
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
             if (n == 0) {
@@ -3498,8 +3802,52 @@ struct llama_moe_cache::impl {
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
-        const char * profile, const char * profile_save, bool host_op, bool stream) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, profile, profile_save, host_op, stream)) {
+        const char * profile, const char * profile_save, bool host_op, bool stream, size_t elastic_front) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, profile, profile_save, host_op, stream, elastic_front)) {
+}
+
+bool llama_moe_cache::elastic() const {
+    return pimpl->elastic_group >= 0;
+}
+
+int64_t llama_moe_cache::elastic_live() const {
+    return pimpl->elastic_group >= 0 ? pimpl->elastic_arena.live() : 0;
+}
+
+int64_t llama_moe_cache::elastic_slots() const {
+    return pimpl->elastic_group >= 0 ? pimpl->groups[pimpl->elastic_group].n_slots : 0;
+}
+
+int64_t llama_moe_cache::elastic_floor() const {
+    return pimpl->elastic_floor_slots();
+}
+
+size_t llama_moe_cache::elastic_mapped() const {
+    return pimpl->elastic_group >= 0 ? pimpl->elastic_arena.mapped_bytes() : 0;
+}
+
+size_t llama_moe_cache::elastic_full() const {
+    return pimpl->elastic_group >= 0 ? pimpl->elastic_arena.full_bytes() : 0;
+}
+
+int64_t llama_moe_cache::elastic_slots_after_shrink(int64_t keep_bytes) const {
+    return pimpl->elastic_group >= 0 ? pimpl->elastic_arena.slots_after_shrink(keep_bytes) : 0;
+}
+
+int64_t llama_moe_cache::elastic_seg_start_below(int64_t pos) const {
+    return pimpl->elastic_group >= 0 ? pimpl->elastic_arena.seg_start_below(pos) : -1;
+}
+
+bool llama_moe_cache::elastic_shrink(int64_t keep_bytes, std::string & err) {
+    return pimpl->elastic_group >= 0 && pimpl->elastic_shrink(keep_bytes, err);
+}
+
+bool llama_moe_cache::elastic_grow(size_t want_bytes, std::string & err) {
+    return pimpl->elastic_group < 0 || pimpl->elastic_grow(want_bytes, err);
+}
+
+bool llama_moe_cache::elastic_settle(size_t want_bytes, std::string & err) {
+    return pimpl->elastic_group < 0 || pimpl->elastic_settle(want_bytes, err);
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -3735,6 +4083,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         if (d.buf) {
             res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
         }
+    }
+    if (pimpl->elastic_group >= 0) {
+        res[pimpl->devices[pimpl->groups[pimpl->elastic_group].id].buft] += pimpl->elastic_arena.mapped_bytes();
     }
     if (pimpl->buf_host) {
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;

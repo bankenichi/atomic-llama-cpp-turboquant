@@ -701,6 +701,10 @@ target_include_directories(test-basalt-mmq-prompt PRIVATE ${PROJECT_SOURCE_DIR}/
 # Basalt's loan rules from src/basalt), on the CPU
 llama_build_and_test(test-moe-cache-loan.cpp LABEL "main behavior" LINK ggml llama-basalt-port)
 
+# round B of the Basalt port: the elastic KV's arena and the MoE cache's segmented arena against a fake driver, and the
+# residency table giving its first slots to the KV and taking them back (src/llama-elastic.h), on the CPU
+llama_build_and_test(test-elastic-arena.cpp ${PROJECT_SOURCE_DIR}/src/llama-elastic-arena.cpp LABEL "main behavior" LINK ggml llama-basalt-port)
+
 # the fused hyper-connection read (ggml_hc_mix) against the unfused ops on the CPU, and a GPU backend that takes it
 # (ggml-cuda with GGML_CUDA_BASALT_ON=hcmix) against the CPU op; the GPU part is skipped without one
 llama_build_and_test(test-hc-mix.cpp LABEL "main behavior" LINK ggml)

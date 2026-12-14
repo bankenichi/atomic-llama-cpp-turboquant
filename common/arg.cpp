@@ -2890,6 +2890,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_STREAM"));
     add_opt(common_arg(
+        {"--kv-elastic"},
+        "elastic KV (Basalt's): the attention KV backs 32,768 cells at start and grows by steps of 16,384 up to -c as the "
+        "conversation needs them, taking the VRAM of the MoE cache's first slots (their experts are computed from host "
+        "memory) when the card is short; the cells go back, and the experts with them, when a request starts shorter, a "
+        "slot is erased or the context is rebuilt shorter. With --moe-cache-mib, that size is the cache's ceiling: it "
+        "takes the VRAM left above --vram-reserve-mib after the compute buffers. Needs flash attention, one sequence "
+        "stream (unified KV) and no sliding window or TurboQuant KV type (default: off) [EXPERIMENTAL]",
+        [](common_params & params) {
+            params.kv_elastic = true;
+        }
+    ).set_env("LLAMA_ARG_KV_ELASTIC"));
+    add_opt(common_arg(
+        {"--vram-reserve-mib"}, "N",
+        "with --kv-elastic: VRAM (MiB) that the KV's grows and the MoE cache leave free on the card for other programs "
+        "(default: 1024)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--vram-reserve-mib must be 0 or more");
+            }
+            params.vram_reserve_mib = value;
+        }
+    ).set_env("LLAMA_ARG_VRAM_RESERVE_MIB"));
+    add_opt(common_arg(
         {"--moe-cache-profile"}, "FNAME",
         "warm start: fill the MoE cache before the first token with the experts this profile uses most: a ranking (Basalt's "
         "v1 .prof or Strata's STRP format), or frequencies written by --moe-cache-profile-save (default: none, the cache "

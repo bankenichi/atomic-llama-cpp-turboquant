@@ -3748,6 +3748,9 @@ private:
 
                     slot->prompt_clear();
 
+                    // elastic KV: the erased slot's cells go back to the MoE cache (Basalt's drop_slot)
+                    llama_elastic_trim(ctx_tgt, 0);
+
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
                     res->id_slot  = id_slot;
@@ -4390,6 +4393,9 @@ private:
                     if (ctx_dft) {
                         reprefill_ok = llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1) && reprefill_ok;
                     }
+
+                    // elastic KV: the cells past the retained context and a grow step go back to the MoE cache
+                    llama_elastic_trim(ctx_tgt, (int32_t) retained.size());
 
                     slot.prompt.clear();
                     slot.mbatch.reset();
@@ -5064,6 +5070,10 @@ private:
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                     slot.mem.seq_rm(slot.id, p0, -1);
+
+                    // elastic KV (--kv-elastic): what a longer conversation backed past this prompt and a grow step goes
+                    // back to the MoE cache (Basalt's release_room); a no-op without an elastic KV or when nothing shrank
+                    llama_elastic_trim(ctx_tgt, slot.task->n_tokens());
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
