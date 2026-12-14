@@ -789,6 +789,8 @@ static void llama_sampler_chain_backend_accept(
     }
 }
 
+static bool llama_sampler_chain_greedy_lean(const llama_sampler_chain * chain);
+
 static void llama_sampler_chain_backend_apply(
           struct llama_sampler      * smpl,
           struct ggml_context       * ctx,
@@ -797,6 +799,16 @@ static void llama_sampler_chain_backend_apply(
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
     GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
+
+    // fork (round K3, D3): a greedy chain samples the argmax of the logits and sends back only the token, as Basalt's
+    // verify does (see llama_sampler_chain_greedy_lean)
+    if (llama_sampler_chain_greedy_lean(chain)) {
+        data->candidates = nullptr;
+        chain->samplers.back().ptr->iface->backend_apply(chain->samplers.back().ptr, ctx, gf, data);
+        data->logits = nullptr;
+        data->probs  = nullptr;
+        return;
+    }
 
     for (auto & smpl : chain->samplers) {
         if (!smpl.is_backend) {
@@ -2329,6 +2341,30 @@ struct llama_sampler * llama_sampler_init_temp_ext(float temp, float delta, floa
     );
 
     return res;
+}
+
+// fork (round K3, D3): a chain that runs on the backend and ends in greedy, whose other samplers all keep the largest
+// logit (top-k, top-p, min-p, a temperature, or none), picks the argmax of the logits whatever those samplers do: the
+// backend computes only the argmax and the token is all that comes back (no top-k pass over the vocabulary, no
+// filtered logits or candidates to copy). A tie between equal largest logits takes the lowest token id.
+// LLAMA_SAMPLER_GREEDY_LEAN=0 runs the whole chain.
+static bool llama_sampler_chain_greedy_lean(const llama_sampler_chain * chain) {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SAMPLER_GREEDY_LEAN");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!on || chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_greedy_i) {
+        return false;
+    }
+    for (const auto & s : chain->samplers) {
+        const llama_sampler_i * i = s.ptr->iface;
+        if (!s.is_backend || !(i == &llama_sampler_greedy_i || i == &llama_sampler_top_k_i || i == &llama_sampler_top_p_i ||
+                i == &llama_sampler_min_p_i || i == &llama_sampler_temp_i || i == &llama_sampler_temp_ext_i ||
+                i == &llama_sampler_empty_i)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // xtc

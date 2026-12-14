@@ -470,6 +470,9 @@ moe-host-op	src/llama-moe-cache.cpp	tier_window	ahead_gen == g\.lru\.gen	1	requi
 moe-host-op	src/llama-moe-cache.cpp	hosted_begin	g\.lru\.layer_dirty\[il\]	1	required	the residency of the layers whose slot map changed, or whose held slots landed, only (Basalt port D3, 2026-12-14)
 moe-host-op	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_HOSTED_FAST	1	required	the graph start's skips by bit, all on; 0 is the old start (Basalt port D3, 2026-12-14)
 moe-host-op	src/llama-moe-cache-lru.h	(file)	\btouch\(	7	required	every slot map write marks its layer (Basalt port D3, 2026-12-14)
+greedy-lean	src/llama-sampler.cpp	llama_sampler_chain_backend_apply	llama_sampler_chain_greedy_lean\(chain\)	1	required	a greedy chain on the backend computes only the argmax and sends back only the token (Basalt port D3, 2026-12-14)
+greedy-lean	src/llama-sampler.cpp	(file)	LLAMA_SAMPLER_GREEDY_LEAN	1	required	the lean chain's switch, on by default (Basalt port D3, 2026-12-14)
+greedy-lean	common/sampling.cpp	common_sampler_sample	\bbid = llama_get_sampled_token_ith	1	required	a backend token without logits or probabilities is the answer, before any logits are set (Basalt port D3, 2026-12-14)
 moe-host-op	src/llama-moe-host.cpp	(file)	LLAMA_MOE_HOST_FULL_SPEED	1	required	Basalt's keep_full_speed for the hosted MoE's process, opt-in (no gain on the card; Basalt port D3, 2026-12-14)
 moe-host-op	common/common.h	(file)	\bmoe_host_op\b	1	required	
 host-register	src/llama-model-loader.cpp	llama_model_loader::load_all_data	pinned %\.2f MiB of mapped model memory	1	required	a warning, so that the pinned size shows by default; Task Manager counts it as shared GPU memory

@@ -842,6 +842,19 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    // fork (round K3, D3): a backend chain that sent back only its token (the lean greedy chain, llama-sampler.cpp)
+    // left no logits to set: the token is the answer
+    {
+        const llama_token bid = llama_get_sampled_token_ith(ctx, idx);
+        if (bid != LLAMA_TOKEN_NULL && !llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx)) {
+            GGML_ASSERT(!grmr    && "using grammar in combination with backend sampling is not supported");
+            GGML_ASSERT(!rbudget && "using reasoning budget in combination with backend sampling is not supported");
+            gsmpl->cur.assign(1, llama_token_data{ bid, 0.0f, 1.0f });
+            cur_p = { gsmpl->cur.data(), 1, 0, false };
+            return bid;
+        }
+    }
+
     // top-k directly from the logits when nothing before the top-k sampler reads the full array
     bool fast = gsmpl->fast_topk > 0 &&
         !(grammar_first && grammar_should_apply(gsmpl)) &&
