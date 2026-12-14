@@ -1219,7 +1219,8 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 // buffer's tensors (the nodes' own outputs and the graph inputs placed on the backend) are counted live from their
 // first write (inputs: the start) to their last reader (never read: the end), as ggml-alloc frees them; the peak and
 // the largest tensors live at it are logged. In-place reuse is not modelled, so the peak is an upper bound.
-static void llama_graph_mem_report(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml_backend_t backend, uint32_t n_tokens) {
+static void llama_graph_mem_report(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml_backend_t backend, uint32_t n_tokens,
+                                   bool fallback) {
     const int n = ggml_graph_n_nodes(gf);
     struct span { int birth; int last; size_t bytes; };
     std::unordered_map<const ggml_tensor *, span> spans;
@@ -1232,7 +1233,10 @@ static void llama_graph_mem_report(ggml_cgraph * gf, ggml_backend_sched_t sched,
     };
     for (int i = 0; i < n; ++i) {
         ggml_tensor * node = ggml_graph_node(gf, i);
-        if (ggml_backend_sched_get_tensor_backend(sched, node) != backend) {
+        // a node the scheduler left unassigned (a reserve without a split of its own, as on a CPU-only build) counts
+        // for the last backend, the fallback
+        const ggml_backend_t nb = ggml_backend_sched_get_tensor_backend(sched, node);
+        if (nb != backend && !(nb == nullptr && fallback)) {
             continue;
         }
         const ggml_tensor * b = base_of(node);
@@ -1421,7 +1425,7 @@ void llama_context::sched_reserve() {
 
         if (const char * e = getenv("LLAMA_GRAPH_MEM_REPORT"); e != nullptr && atoi(e) != 0) {
             for (auto * backend : backend_ptrs) {
-                llama_graph_mem_report(gf, sched.get(), backend, n_tokens);
+                llama_graph_mem_report(gf, sched.get(), backend, n_tokens, backend == backend_ptrs.back());
             }
         }
     }
