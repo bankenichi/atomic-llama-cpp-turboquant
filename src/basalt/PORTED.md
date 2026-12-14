@@ -338,6 +338,15 @@ The files under `include/basalt/ggml/` and `src/kernels/cpu/ggml/` are ggml code
 this repository); the `THIRD_PARTY_LICENSES` they mention is Basalt's file. Their functions carry a `basalt_` prefix in
 this port, so they link beside the fork's own ggml.
 
+Round K, design e, the draft-length rules. The header is Basalt's whole implementation (Basalt has no `.cpp` and no
+tests for it). The fork's MTP draft loop calls the cumulative rule (`DraftCumAdapt`) with `--spec-draft-cum`; the
+cost-aware rule in the same file (`DraftRule`, `DraftRuleAdapt`, after NInfer, Apache-2.0) comes with it and has no
+caller yet. `tests/test-draft-cum.cpp` checks both against values computed by hand from the source.
+
+| Fork file | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/core/draft_cum.hpp` | `include/basalt/core/draft_cum.hpp` | the include of `basalt/core/diag.hpp` dropped; Basalt's experiment gate `exp_flag("cum_scale", 1.0)` replaced by its default 1.0 (two places): the fork has no `--exp` gates |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
