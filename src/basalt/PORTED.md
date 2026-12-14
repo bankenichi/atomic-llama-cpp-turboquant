@@ -556,7 +556,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -632,5 +632,6 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/models/qwen4exp.cpp` | `build_layer_attn_linear`, `gdn_basalt_supported`, `qwen4exp_gdn_beta_alpha` | `ggml_gdn_window(`, `cparams.gdn_basalt` | the GDN layer's graph on the commit and the window, the commit before the projections (the window's kernel reads the state before its wait) |
 | `src/llama-moe-cache.cpp`, `ggml/src/ggml-cuda/basalt-experts.cu` | `init_stream`, `init_stream_inplace`, `build_stream`, `stream_begin`; `basalt_experts_find`, `basalt_experts_prompt_two` | `LLAMA_MOE_STREAM_INPLACE`, `init_stream_inplace`, `basalt_slot_map_of`, `gu.blobs` | the ring's slot maps, the products on the whole banks through them, Basalt's pointer table built from the map |
 | `tests/test-backend-ops.cpp` | `struct test_gdn_window`, `make_test_cases_eval` | `new test_gdn_window(` | the window and the commit against the CPU (kept and committed windows of 1 to 300 tokens, two value-head widths) |
+| `src/llama-context.cpp` | `llama_graph_mem_report`, `sched_reserve` | `LLAMA_GRAPH_MEM_REPORT` | a diagnostic: what fills each backend's compute buffer in the reserved prompt graph (live tensors from first write to last reader, the peak and the largest tensors at it), off unless set; it sized the prefill rows' compute buffers |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

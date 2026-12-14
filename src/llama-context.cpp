@@ -984,6 +984,79 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
+// LLAMA_GRAPH_MEM_REPORT=1 (fork diagnostic): what fills a backend's compute buffer in the reserved prompt graph. The
+// buffer's tensors (the nodes' own outputs and the graph inputs placed on the backend) are counted live from their
+// first write (inputs: the start) to their last reader (never read: the end), as ggml-alloc frees them; the peak and
+// the largest tensors live at it are logged. In-place reuse is not modelled, so the peak is an upper bound.
+static void llama_graph_mem_report(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml_backend_t backend, uint32_t n_tokens) {
+    const int n = ggml_graph_n_nodes(gf);
+    struct span { int birth; int last; size_t bytes; };
+    std::unordered_map<const ggml_tensor *, span> spans;
+    const auto base_of = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    const auto counted = [&](const ggml_tensor * t) {
+        if (t->buffer != nullptr && ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return false; // weights, caches and other buffers of their own
+        }
+        return t->op != GGML_OP_NONE || (t->flags & GGML_TENSOR_FLAG_INPUT);
+    };
+    for (int i = 0; i < n; ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        if (ggml_backend_sched_get_tensor_backend(sched, node) != backend) {
+            continue;
+        }
+        const ggml_tensor * b = base_of(node);
+        if (counted(b) && !spans.count(b)) {
+            spans[b] = { b->op == GGML_OP_NONE ? 0 : i, -1, ggml_nbytes(b) };
+        }
+        for (int j = 0; j < GGML_MAX_SRC && node->src[j]; ++j) {
+            const ggml_tensor * s = base_of(node->src[j]);
+            if (!counted(s)) {
+                continue;
+            }
+            auto it = spans.find(s);
+            if (it == spans.end()) {
+                it = spans.emplace(s, span{ s->op == GGML_OP_NONE ? 0 : i, -1, ggml_nbytes(s) }).first;
+            }
+            it->second.last = std::max(it->second.last, i);
+        }
+    }
+    std::vector<int64_t> delta(n + 1, 0);
+    for (auto & [t, s] : spans) {
+        if (s.last < 0) {
+            s.last = n - 1; // never read: a graph output
+        }
+        delta[s.birth] += (int64_t) s.bytes;
+        delta[s.last + 1] -= (int64_t) s.bytes;
+    }
+    int64_t live = 0, peak = 0;
+    int i_peak = 0;
+    for (int i = 0; i < n; ++i) {
+        live += delta[i];
+        if (live > peak) {
+            peak = live;
+            i_peak = i;
+        }
+    }
+    std::vector<std::pair<size_t, const ggml_tensor *>> at_peak;
+    for (const auto & [t, s] : spans) {
+        if (s.birth <= i_peak && i_peak <= s.last) {
+            at_peak.emplace_back(s.bytes, t);
+        }
+    }
+    std::sort(at_peak.begin(), at_peak.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+    const ggml_tensor * pn = ggml_graph_node(gf, i_peak);
+    LLAMA_LOG_WARN("%s: %s, %u tokens: peak %.1f MiB (%.1f KiB a token) at node %d of %d, '%s' (%s); %zu tensors live\n",
+            __func__, ggml_backend_name(backend), n_tokens, peak / 1048576.0, peak / 1024.0 / std::max<uint32_t>(n_tokens, 1),
+            i_peak, n, pn->name, ggml_op_desc(pn), at_peak.size());
+    for (size_t k = 0; k < at_peak.size() && k < 16; ++k) {
+        const ggml_tensor * t = at_peak[k].second;
+        const span & s = spans.at(t);
+        LLAMA_LOG_WARN("%s:   %8.1f MiB  %-32s %-12s %-5s [%" PRId64 ", %" PRId64 ", %" PRId64 ", %" PRId64 "] nodes %d-%d\n",
+                __func__, at_peak[k].first / 1048576.0, t->name, ggml_op_desc(t), ggml_type_name(t->type),
+                t->ne[0], t->ne[1], t->ne[2], t->ne[3], s.birth, s.last);
+    }
+}
+
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
@@ -1095,6 +1168,12 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+
+        if (const char * e = getenv("LLAMA_GRAPH_MEM_REPORT"); e != nullptr && atoi(e) != 0) {
+            for (auto * backend : backend_ptrs) {
+                llama_graph_mem_report(gf, sched.get(), backend, n_tokens);
+            }
+        }
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes

@@ -669,3 +669,5 @@ gdn-basalt-window	src/models/models.h	(file)	gdn_basalt_supported\(const llama_c
 gdn-basalt-window	src/models/qwen4exp.cpp	(file)	\bggml_gdn_window\(	2	required	the graph and the support check
 gdn-basalt-window	src/models/qwen4exp.cpp	(file)	cparams\.gdn_basalt	1	required	
 gdn-basalt-window	tests/test-backend-ops.cpp	(file)	\bnew test_gdn_window\(	9	required	the window and commit against the CPU reference
+graph-mem-report	src/llama-context.cpp	sched_reserve	LLAMA_GRAPH_MEM_REPORT	1	required	diagnostic: the prompt graph's compute buffer peak and what is live at it (off unless set)
+graph-mem-report	src/llama-context.cpp	(file)	\bllama_graph_mem_report\(	2	required	
