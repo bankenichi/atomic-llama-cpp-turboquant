@@ -486,7 +486,7 @@ host-timing	src/llama-context.cpp	(file)	LLAMA_HOST_TIMING	1	required	the switch
 host-timing	src/llama-context.cpp	llama_context::process_ubatch	host_t\.	1	required	the phases of a ubatch of more than one token
 host-timing	src/llama-context.cpp	(file)	host_t\.prep_ms	1	required	the batch's preparation in decode
 host-timing	src/llama-context.cpp	llama_context::~llama_context	host_t\.report\(\);	1	required	the split is logged when the context is freed (review of round K, M4)
-host-timing	src/llama-context.cpp	(file)	batch_inp\.tokens\.size\(\) >= 64\) \{	1	required	the running totals after each prompt-sized batch (the server is ended by TerminateProcess, so the destructor's line never prints)
+host-timing	src/llama-context.cpp	(file)	batch_inp\.tokens\.size\(\) >= 64 \|\|	1	required	the running totals after each prompt-sized batch (the server is ended by TerminateProcess, so the destructor's line never prints)
 host-timing	src/llama-context.h	(file)	struct host_timing	1	required	
 mtp-nextn	src/models/qwen35.cpp	(file)	build_inp_embd_state\(inp\.get\(\), hparams\.n_embd\)	2	required	the single-step graph and the chain take the hidden rows as the state embedding (the chain aborted on every decode while it asserted the input embeddings; fixed 2026-12-13)
 mtp-nextn	src/models/qwen35.cpp	llama_model_qwen35::graph_mtp::build_chain	mtp_chain_top	1	required	each chain step's top logits for the host-side cut (Basalt port design e)
@@ -521,3 +521,4 @@ basalt-hcmix	src/models/qwen4exp.cpp	(file)	\bbuild_hc_mix_fused\(	5	required	th
 basalt-hcmix	src/models/qwen4exp.cpp	(file)	\bhc_flush\(res_hc, pend	4	required	PLE, a control vector, a layer tap and h_nextn apply the pending write first
 basalt-hcmix	tests/CMakeLists.txt	(file)	test-hc-mix	1	required	the op against the unfused ops on the CPU
 moe-cache	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_STATS	1	required	the running totals on stderr every N hosted graphs (Basalt port D1a, 2026-12-13)
+host-timing	src/llama-context.cpp	(file)	host_t\.every	1	required	the split on stderr every N decodes (Basalt port D3, 2026-12-13)

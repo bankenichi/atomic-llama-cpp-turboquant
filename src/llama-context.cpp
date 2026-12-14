@@ -429,6 +429,7 @@ llama_context::llama_context(
 
     if (const char * e = getenv("LLAMA_HOST_TIMING"); e != nullptr && atoi(e) != 0) {
         host_t.on = true;
+        host_t.every = atoi(e) > 1 ? atoi(e) : 0; // N > 1: the running totals every N decodes too (a decode loop)
     }
 
     {
@@ -2143,11 +2144,13 @@ void llama_context::host_timing::report() const {
     const double nd = n_decode > 0 ? n_decode : 1;
     // the buckets as process_ubatch takes them: "graph reset and build" is the result's and the scheduler's reset and
     // the graph build (nothing when the graph is reused); "reuse check or allocation" is can_reuse for a reused graph,
-    // else the scheduler's allocation
-    LLAMA_LOG_INFO("llama_context: host timing (LLAMA_HOST_TIMING): %d ubatches of more than one token in %d decodes; "
-        "per decode: batch preparation %.2f ms; per ubatch: graph reset and build %.2f ms (%d reused), reuse check or "
-        "allocation %.2f ms, inputs %.2f ms, compute call %.2f ms, outputs %.2f ms\n",
+    // else the scheduler's allocation. On stderr: the server's log keeps it at any -lv (the library's info lines go
+    // only at -lv 4)
+    fprintf(stderr, "llama_context: host timing (LLAMA_HOST_TIMING): %d ubatches of more than one token in %d decodes; "
+        "per decode: batch preparation %.3f ms; per ubatch: graph reset and build %.3f ms (%d reused), reuse check or "
+        "allocation %.3f ms, inputs %.3f ms, compute call %.3f ms, outputs %.3f ms\n",
         n_ubatch, n_decode, prep_ms/nd, build_ms/nu, n_reused, alloc_ms/nu, set_ms/nu, compute_ms/nu, out_ms/nu);
+    fflush(stderr);
 }
 
 void llama_context::mtp_chain_reuse_stats::report() {
@@ -3345,8 +3348,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // LLAMA_HOST_TIMING: the running totals after each prompt-sized batch too (64 tokens or more, so drafting's verify
     // batches do not print): a server ended with TerminateProcess never runs the destructor, and the tools' logs stop
-    // at exit before it
-    if (host_on && batch_inp.tokens.size() >= 64) {
+    // at exit before it. LLAMA_HOST_TIMING=N (N > 1): also every N decodes, the decode loop's verify batches included
+    if (host_on && (batch_inp.tokens.size() >= 64 || (host_t.every > 0 && host_t.n_decode % host_t.every == 0))) {
         host_t.report();
     }
 

@@ -562,7 +562,7 @@ private:
     // compute call, and the outputs after it
     struct host_timing {
         bool   on = false;
-        int    n_ubatch = 0, n_decode = 0, n_reused = 0;
+        int    n_ubatch = 0, n_decode = 0, n_reused = 0, every = 0;
         double prep_ms = 0, build_ms = 0, alloc_ms = 0, set_ms = 0, compute_ms = 0, out_ms = 0;
         void report() const;
     };
