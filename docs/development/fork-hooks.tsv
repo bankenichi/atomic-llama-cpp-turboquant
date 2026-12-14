@@ -774,3 +774,5 @@ ubatch-fit	src/llama-context.cpp	lm_prefix	\(width, ub_run, n_pieces\)	2	require
 ubatch-fit	src/llama-ext.h	(file)	\bllama_ubatch_fit_batches\b	1	required	the counter a test or a job asserts
 ubatch-fit	tests/CMakeLists.txt	(file)	test-ubatch-fit	1	required	
 fit-params-outputs	common/arg.cpp	(file)	"--n-outputs-max"	1	required	llama-fit-params estimates a server's compute buffers at its output limit
+fit-params-mtp	tools/fit-params/fit-params.cpp	llama_fit_params	cparams_dft\.ctx_type\s*=\s*LLAMA_CONTEXT_TYPE_MTP	1	required	llama-fit-params --fit-print estimates a --spec-type draft-mtp context after the target's
+fit-params-mtp	common/arg.cpp	(file)	LLAMA_EXAMPLE_FIT_PARAMS\}\)\.set_env\("LLAMA_ARG_SPEC_(TYPE|DRAFT_N_UBATCH)"\)	2	required	--spec-type and --spec-draft-n-ubatch reach llama-fit-params

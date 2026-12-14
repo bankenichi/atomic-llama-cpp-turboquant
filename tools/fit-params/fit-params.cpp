@@ -4,7 +4,9 @@
 #include "common.h"
 #include "fit.h"
 #include "log.h"
+#include "speculative.h"
 
+#include <algorithm>
 #include <cinttypes>
 
 #if defined(_MSC_VER)
@@ -71,6 +73,21 @@ int llama_fit_params(int argc, char ** argv) {
         common_log_flush(common_log_main());
 
         common_fit_print(params.model.get_paths(), &mparams, &cparams);
+
+        // --spec-type draft-mtp: the MTP draft context a server makes from the same parameters (its ubatch, its outputs,
+        // a fit of the ubatch inherited), estimated after the target's; its model column repeats the weights it shares
+        const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        if (spec_mtp) {
+            common_params params_dft = common_base_params_to_speculative(params);
+            auto mparams_dft = common_model_params_to_llama(params_dft);
+            auto cparams_dft = common_context_params_to_llama(params_dft);
+            cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            LOG_INF("%s: the MTP draft context (n_ubatch %u, outputs %u): estimated memory in MiB ...\n", __func__,
+                    cparams_dft.n_ubatch, cparams_dft.n_outputs_max);
+            common_log_flush(common_log_main());
+            common_fit_print(params_dft.model.get_paths(), &mparams_dft, &cparams_dft);
+        }
     }
 
     return 0;

@@ -658,6 +658,7 @@ hooks for the port. A new hook and its row go in the same commit.
 - Engagement: `GGML_CUDA_BASALT_LOG`, the "Basalt mechanism log" (printed through `basalt::log`), `GGML_SCHED_DEBUG=2`.
 - Tests on the branch: `tests/test-basalt-dense.cpp`, `tests/test-basalt-view.cpp`, the `test-backend-ops` cases above; none would fail if a Basalt kernel fell back to the generic path, because the generic path is also correct (`GGML_CUDA_BASALT_OFF` selects it) *(inferred)*.
 - `llama-fit-params --n-outputs-max N` (`common/arg.cpp`, hook row `fit-params-outputs`): the estimate reserves N output rows a batch, as a server does (`n_parallel x (draft tokens + 1)`), instead of `n_batch`; without it the estimate at a large `-ub` counts a logit row per prompt token (3.9 GiB at `-ub 4096` on a 248k vocabulary).
+- `llama-fit-params --fit-print on --spec-type draft-mtp` (`tools/fit-params/fit-params.cpp`, `common/arg.cpp`, hook rows `fit-params-mtp`): after the target's line, a second line for the MTP draft context a server makes from the same parameters (`common_base_params_to_speculative`: its ubatch, `--spec-draft-n-ubatch`, one output a sequence, an inherited `--ubatch-fit-cells`); its model column repeats the weights it shares with the target.
 - Doc: `docs/development/basalt-port.md`.
 
 ---
