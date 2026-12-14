@@ -899,6 +899,165 @@ scheduling, the host's own ops) 113 ms. The chain removes 232 ms of kernels; the
 the copies, which the shorter kernels no longer hide. The launches fall by only 240, about two per chain: the call
 launches several kernels of its own, plus the state transposes in and out and the conv-history copy.
 
+### Round K: the measured rows, one per step (night of 2026-12-13)
+
+The best prefill row as above (ub 4096, `--moe-stream`, `--moe-host-op`, page-locked, q8_0 cache), prefill tok/s on
+the bench fixtures; KLD over two 4,096-token chunks against the default of the same build (the pack's floor, ggml-cuda
+alone at another ubatch, is 0.019). Builds frozen at their commits; the head's default path was f7c200bf9 until the
+hyper-connection op.
+
+**(a) The default, switches that ship only.**
+
+| Row | 16k | 64k | KLD | Card peak |
+|---|---:|---:|---:|---:|
+| Before the GDN chain (K2 steps 1-2) | 4,363 | 4,227 | floor | 14,376 MiB |
+| With the GDN chain (K2 step 4) | 4,756 / 4,839 | 4,536 / 4,598 | floor | 14,250 MiB |
+| 581e02f8c (frozen, the GDN chain's build) against the head, alternating | 4,828 (cold first: 3,839) / 4,411 to 4,544 | 4,329 (5 launches: 4,222 to 4,407) | | 14,576-14,989 MiB |
+| Head f7c200bf9, same job | 4,853 / 4,871 | 4,371 (5 launches: 4,300 to 4,450) | 0 against itself | 14,576-14,989 MiB |
+| `hcmix` on by default (dc478baf1; step 2) | 5,357 / 5,494 | 5,137 / 5,103 | 0.0184 | 14,409-14,659 MiB |
+| `a4x2prompt` on by default too (f326b831b; step 4), against the previous default on the same build, alternating | 5,626 / 5,586 (old 4,681 / 4,721) | 5,386 / 5,553 (old 4,443 / 4,426) | 0.0188 (0.732, 93.9 %) | 14,144-14,770 MiB |
+
+The default after steps 2 and 4: +19.3 % at 16k (5,606 against 4,701) and +23.4 % at 64k (5,470 against 4,434); conv
+decode with drafting 148.5 against 142.7 tok/s (step 17.3 against 18.9 ms; 1,200 and 971 tokens, the texts differ),
+one launch each.
+
+Step 1 (the 64k default 2-3 % lower on one evening): not reproduced. Alternating five launches each at 64k, the head
+is 1 % above the old build, and both drift down over the job (the first launches are the fastest in both); the lower
+evening figure was that drift and the run-to-run spread, not a change in the default path.
+
+**(b) Basalt's numerics, stacked.** Each opt-in whose only reason to be off is that it takes Basalt's precision rather
+than the fork's. Basalt's own figures are measured with these numerics, so this is the like-for-like column.
+
+| Row (head f7c200bf9) | 16k | 64k | KLD (99.9 %, same top) | Card peak |
+|---|---:|---:|---|---:|
+| Default | ~4,862 | ~4,371 | 0 | |
+| + `i8prompt` (Basalt's int8 GEMM, a token's row under one scale) | 4,890 / 4,988 | 4,690 / 4,679 | 0.0236 (0.498, 92.8 %) | 14,434 MiB |
+| + `a4prompt` (Basalt's W4A4 routed experts) | 5,603 / 5,502 | 5,307 / 5,181 | 0.0616 (1.777, 89.6 %) | 14,427-14,835 MiB |
+| Basalt v0.7.2 | 19,481 | 16,852 | | 14,995 MiB |
+
+Measured before the GDN chain, the same stack gave 5,310-5,523 / 5,058-5,125 with KLD 0.025 and 0.060; the GDN chain
+adds about the same to both columns.
+
+Re-measured on the new default (f326b831b: `hcmix` and `a4x2prompt` on; KLD against the old default, the floor's
+reference; `a4prompt` takes one FP4 term where the default takes two):
+
+| Row (f326b831b) | 16k | 64k | KLD (99.9 %, same top) | Card peak |
+|---|---:|---:|---|---:|
+| Default | 5,626 / 5,586 | 5,386 / 5,553 | 0.0188 (0.732, 93.9 %) | 14,144-14,770 MiB |
+| + `i8prompt` | 5,662 / 5,772 | 5,766 / 5,816 | 0.0236 (0.511, 93.0 %) | 14,099 MiB |
+| + `a4prompt` | 5,795 / 5,773 | 5,858 / 5,722 | 0.0618 (2.005, 89.3 %) | 14,099-14,597 MiB |
+| Basalt v0.7.2 | 19,481 | 16,852 | | 14,995 MiB |
+
+Basalt's numerics now add 3 % at 16k and 6 % at 64k to the default (5,784 / 5,790 against 5,606 / 5,470): the
+default's two-term experts cost almost what Basalt's one-term ones do.
+
+**Step 2: the hyper-connection read as one op (design f, `hcmix`).** Build 62531a539, one job, alternating; decode on
+the best decode row with the MTP experts on the card (3 drafts, conv at temperature 0, 1,200 tokens; the texts end at
+different lengths because the numerics differ):
+
+| Row | 16k | 64k | Decode | Step | KLD (99.9 %, same top) | Card peak |
+|---|---:|---:|---:|---:|---|---:|
+| Default | 4,697 / 4,513 | 4,526 / 4,402 | 143.34 / 145.53 tok/s | 18.38 / 18.54 ms | 0 | 14,116-14,866 MiB |
+| `GGML_CUDA_BASALT_ON=hcmix` | 5,357 / 5,494 | 5,137 / 5,103 | 151.95 / 150.15 tok/s | 17.10 / 18.33 ms | 0.0184 | 14,409-14,659 MiB |
+
++17.8 % at 16k (5,426 against 4,605), +14.7 % at 64k (5,120 against 4,464), +4.6 % decode (151.1 against 144.4), KLD
+at the floor (0.0184 against 0.019), card peak within the default's spread. The op's test on the card: the CUDA read
+against the CPU op within Basalt's bounds for windows of 1 to 520 tokens (mixed rows 0.0092 of the token's largest
+value, streams 1.2e-7, inject 6.4e-6), but token 15 of a 16-token window differs from the same token alone (tokens 0
+to 14 agree bit for bit), where Basalt's header says a token's bits do not depend on its window (its own parity test
+covers widths 1 to 8). Diagnosed on the next run: every lone token then differed, in the mixed rows only (the streams
+and the inject equal), by up to 0.27. The glue's BF16 copies of the row scales were keyed by the matrix's address, and
+the test frees and allocates a buffer per window, so a lone token read another problem's scales at a reused address.
+A model loaded once never hits it; a model reloaded in the same process would have. Fixed: a freed CUDA buffer drops
+the copies of the matrices inside it (`ggml_cuda_basalt_hc_forget`).
+
+**Step 4: the routed experts at the fork's precision (P1).** Why Basalt's expert time is a fifth of the fork's: its
+Qwen4 prompt takes `fp4::tma::kernel` (W4A4: the tokens and H rounded to one FP4 term each, the NVFP4 weights read in
+place, 128-token tiles per expert, all experts of a layer in one launch) for every chunk from 1,024 tokens, at 4,096
+and at 16k alike (the K2 trace: 88 ms of GEMM, 63 ms of combine and 14 ms of quantizers per 16k). That is `a4prompt`,
+ported and measured: it is Basalt's cost (46 ms a ubatch) at Basalt's numerics (KLD 0.06 against the floor 0.019).
+The fork's default asks 8-bit activations, which ggml-cuda serves with its MMQ (W4A8 through int8 dot products) at
+about three times the time; `mmqprompt` (Basalt's copy of the same MMQ) is slower still. So the port was doing what
+Basalt does, but Basalt's precision. The gap at the fork's precision closes with a form Basalt already has: its FP4
+products with each activation row as **two FP4 terms** under one token scale (the rounding and the rounding of what is
+left, about 8 bits; `fp4::Product::two`), which Basalt's prompt path uses for its other models' experts (inkling2,
+hy4flash, gemma4) at twice the FP4 MMA work. Glue only, opt-in as `a4x2prompt`: the layer's experts in one launch per
+product, gate/up as the tail-scaled SwiGLU into FP16 rows of H, H rounded to two terms per expert tile, the down
+product into ggml's (token, slot) rows. Build e2a631c4c, one job, alternating, both rows with `hcmix`:
+
+| Row | 16k | 64k | KLD (99.9 %, same top) | Card peak |
+|---|---:|---:|---|---:|
+| `hcmix` | 5,552 / 5,211 | 5,181 / 4,874 | 0.0184 | 14,154-14,410 MiB |
+| `hcmix` + `a4x2prompt` | 5,962 / 5,741 | 5,757 / 5,714 | 0.0188 (0.732, 93.9 %) | 14,116-14,553 MiB |
+| `a4x2prompt` alone | | | 0.0171 (0.556, 94.2 %) | |
+
++8.7 % at 16k (5,851 against 5,382), +14.1 % at 64k (5,735 against 5,027), at the floor: on by default (next row).
+The first KLD run with `a4x2prompt` took 56 s for its first pass where the others take 5 s, and every later run on the
+same build took 4.7 s: a one-time cost on the first launch of the build (not seen again).
+
+**Decode with drafting: the MTP block's routed experts on the card.** The draft context is created without a MoE
+cache (`common/speculative.cpp` sets its `moe_cache_size` to 0, so `--moe-host-op` is ignored there), and the best
+decode row's `-ot blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight=CPU` also matches `blk.40`, the MTP block. Each draft
+therefore ran its routed experts (Q2_0, 216 MiB) on the CPU backend in a graph split of its own. Basalt keeps all 512
+of its drafter's experts in VRAM (708 MB, `decode/mtp.hpp`) and runs them on its grouped hit kernels. The same row
+with the pattern narrowed to the 40 trunk layers (`blk\.([0-9]|[1-3][0-9])\.ffn_...=CPU`), cache 7,750 MiB in both,
+3 drafts without a stop, 1,200 tokens of the conv fixture at temperature 0, alternating:
+
+| Row | tok/s | Tokens a step | Step | A draft |
+|---|---:|---:|---:|---:|
+| MTP experts on the host (today's command line) | 130.99 / 126.66 | 2.75 / 2.63 | 21.0 / 20.7 ms | 1.94 / 1.99 ms |
+| MTP experts on the card | 140.59 / 140.11 | 2.57 / 2.63 | 18.3 / 18.8 ms | 1.18 ms |
+
++9 % (140.4 against 128.8), a command-line change only: drafts never change the output (the verify step decides every
+token), so the target's KLD is unchanged; the texts differ between runs because the hosted op's reductions are not
+deterministic. The daily driver's command line should narrow its pattern the same way.
+
+**Step 5: the two-engine decode trace with drafting.** Basalt v0.7.2's bench on conv (its defaults: temperature 0.6,
+sampled on the GPU, MTP drafts of adaptive length) and the fork's best decode row on the new default (MTP experts on
+the card, 3 drafts a step, 1,200 tokens; conv at temperature 0.6 / top_k 0 as Basalt's bench, then again greedy), both
+under nsys with CUDA graphs traced node by node. Kernel times under the trace are the result; host times under it are
+inflated (the fork's step is 25.8 ms traced against 17.0 ms measured), so the medians below are used and the host parts
+are sized again by the unprofiled runs.
+
+| Per verify step | Fork, greedy (median) | Basalt (temperature 0.6) |
+|---|---:|---:|
+| Steps, tokens a step | 430, 2.79 | 374, 2.65 |
+| Verify graph on the GPU | 10.5 ms (busy 10.0) | ~8.6 ms (its log, sampling included) |
+| of it: the GPU waiting for the host's share of the missed experts (`moe_host_wait_kernel`, 41 a step) | 3.0 ms | none (one 0.13 ms flag wait a step) |
+| Host time after the verify (sampling, the speculative bookkeeping, the draft's inputs) | 1.5 ms | |
+| Drafts (3; Basalt 2.47 on average in one graph) | 2.0 ms in the trace; 3.3-3.4 ms on the server's own timer (1.09-1.15 ms a draft: 0.45-0.75 ms of host-side `llama_decode` and a 0.28 ms GPU wait) | 1.29 ms for the chain |
+| Host time before the next verify | 1.8 ms | |
+| Kernel sum / GPU busy | 15.4 / ~12 ms | 14.9 / 8.3 ms (its kernels run on ~30 streams) |
+| Host-to-device copies | 31 MiB a token (the cache admitting what the last graph missed, ~420 KiB pieces at ~12 GB/s) | 17.9 MB a step (13 copies), expert cache hit rate 97.2 % |
+
+Equal in both engines: the experts on the card (`native_gu_multi` + `native_down_sub8`: 1.97 against 1.96 ms a step)
+and the LM head of the verify (0.60 against 0.62 ms). The fork's hyper-connection read costs 1.87 ms a step (Basalt
+3.88 ms, run beside other kernels). The fork-only parts are the GPU's wait for the host-computed experts (3.0 ms), about
+3.3 ms of ggml's generic kernels (`mul_mat_vec_q/f`, `mul_mat_f`, `quantize_q8_1`, `get_rows`, `bin_bcast`, norms and
+unary ops), `dense_sk` launched 216 times a step against Basalt's 71 (2.75 against 1.0 ms; Basalt runs its linear
+attention layers' projections in `k_mid`, 1.26 ms), and the host time around the verify and between the drafts. The
+draft context's kernels are 0.39 ms a draft. At the trace's temperature 0.6 / top_k 0 the host time after the verify
+is 5.4 ms, not 1.5: every sampled position is a softmax over the 248k vocabulary on the CPU (1.3-1.7 ms each, accepted
+drafts + 1 a step); at top_k 1 (and any top_k up to 128) the fork's top-k path takes about 70 us a position.
+
+Measured on the largest parts (unprofiled, same row, alternating; texts differ where sampling differs):
+
+| Row | tok/s | Tokens a step | Step |
+|---|---:|---:|---:|
+| Greedy (the measured row's settings) | 148.5 | 2.53 | 17.0 ms |
+| Temperature 0.6, top_k 0, top_p 1, min_p 0 (Basalt's bench settings), CPU sampling | 131.9 / 128.6 | 2.70 / 2.65 | 20.5 / 20.6 ms |
+| The same with backend sampling (request field `backend_sampling`, `-bs`) | 146.3 / 137.5 | 2.66 / 2.56 | 18.2 / 18.6 ms |
+| `LLAMA_MTP_CHAIN=1` (chained drafts, one decode a chain) | 143.3 / 138.7 | 2.50 / 2.47 | 17.4 / 17.8 ms: **not engaged** |
+| The draft loop, same job | 150.5 / 149.3 | 2.59 / 2.59 | 17.2 / 17.3 ms |
+
+Backend sampling takes 2.1 ms off a step at Basalt's sampling settings (+8.6 %); it stays a request choice (upstream
+marks it experimental, grammar and pre-sampling probabilities turn it off, and with a top-k up to 128 the CPU path is
+already short): it is the like-for-like setting against Basalt's bench. Chained drafts would be Basalt's one graph a
+chain, but the fork's chain graph exists only for the qwen35 graph (`graph_mtp::build_chain`); on the qwen4exp pack
+the speculative code reports "not supported by this context" and runs the loop (both arms above are the loop). Porting
+the chain to the qwen4exp MTP graph (its hyper-connection streams included) is more than two hours: a ledger row (D2).
+A host-timing split of the verify (`LLAMA_HOST_TIMING`) did not print through the server's log and is not counted.
+
 ### Round K: the avenues ledger
 
 Targets (owner): prefill at 85 % of Basalt, decode at 90 %, and as close to Basalt as the avenues allow, with every
@@ -913,11 +1072,11 @@ trace at the start of K2 unless the row says otherwise:
 
 | # | Component | Fork | Basalt | State |
 |---|---|---:|---:|---|
-| P1 | Routed NVFP4 experts (kernels) | ~820 ms | ~165 ms | **done, opt-in** (`a4prompt`, Basalt's `moe_fp4`: 147 → 46 ms a ubatch with both opt-ins); the default stays on ggml-cuda's MMQ, as Basalt's FP4 activations sit at KLD 0.055 against a floor of 0.019. The 8-bit-activation NVFP4 path is **coded, opt-in, not measured** (`mmqprompt`, design c below) |
+| P1 | Routed NVFP4 experts (kernels) | ~820 ms | ~165 ms | **done, on by default at the fork's precision** (`a4x2prompt`, Basalt's two-term FP4 products, about 8 bits: +8.7 % / +14.1 % prefill at 16k / 64k, KLD 0.0188 at the floor; step 4 above). Basalt's own figure is its W4A4 `fp4::tma::kernel` (`a4prompt`, opt-in, KLD 0.06: 147 → 46 ms a ubatch). `mmqprompt` (Basalt's MMQ, design c) measured slower than ggml-cuda's MMQ and stays opt-in |
 | P2 | Dense int8 projections | 310 ms | 125 ms | **done, opt-in** (`i8prompt`, Basalt's `i8::gemm`: 96 → 51 ms a ubatch); default **blocked** on numerics: Basalt rounds a token's activations under one scale (KLD 0.025 against the floor 0.019; `src/prefill/i8_gemm.cu`) |
 | P3 | Dense FP8 projections | ~245 ms | 19 ms | **done** (`fp8prompt` default, at the floor); the FP8 activation quantization (amax and quantize passes, ~180 ms in the trace) that Basalt fuses into `hc_read` is **not tried yet** (Qwen4 chain step) |
 | P4 | Gated DeltaNet | ~360 ms | ~70 ms | **done** (step 4, Basalt's `gdn_recurrence`, default: kernels -232 ms, wall -172 ms per 16k, prefill +7 % / +6 % at 16k / 64k, KLD at the floor) |
-| P5 | Attention (QSA) | ~340 ms | ~190 ms | **not tried yet** (Qwen4 chain step, with the KV layout comparison below; design b) |
+| P5 | Attention (QSA) | ~340 ms | ~190 ms | **assessed, more than two hours, deferred behind P1 and decode** (2026-12-13). Basalt's prompt path for 16 query heads is `qsa_prompt_attn_union` (NInfer's block union, 1,002 lines): eight queries share a CTA that walks the union of their selected 4-cell blocks, reading per-query selected cell ids and the pools as INT8 codes with FP16 scales per 64 in separate arrays, or as FP16; it refuses Q8_0, Q4_0 and K8V5 pools. The best row's cache is q8_0 and the fork's selection is a mask (`top_k_mask`), so the shortest path is the kernel ported, a Q8_0 staging variant of its loads (fork-written: one F16 scale per 32 inside each 34-byte block, and `page_size` 1 maps the fork's `[cell][kv_head][256]` rows), the ids from `indexer_top_k` and the tail passed beside the mask, and a FlashAttention dispatch hook for the QSA node; design b's KV table after the first row runs |
 | P6 | Dense BF16 and its input converts | ~130 ms | ~8 ms | **not tried yet** (Qwen4 chain step: the converts, 74 ms) |
 | P7 | Hyper-connections and norms | ~410 ms | ~165 ms | **not tried yet** (Qwen4 chain step) |
 | P8 | Expert copies per 16k prompt (after step 4): 44.8 GB against 10.5 GB. Bus time at the fork's measured rate of 34.7 GB/s (44.8 GB in 1,292 ms of copies, of which 1,069 ms run under kernels and 223 ms do not; this row gave only the 223 ms before) | 1,292 ms | ~300 ms at the fork's rate (Basalt's own trace: 9.1 GiB in 413 ms, 23.7 GB/s) | **critical path** (design d): the copies alone are above the ~990 ms target, so once the kernels fall below ~1.3 s they bound the prompt. Cache side coded (the loan rules, opt-in `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the ring's lend, not measured); the chunk's buffers in lent slots (design d steps 2 and 3) not tried yet |
@@ -933,13 +1092,23 @@ records): the blocking waits after the input uploads (P14), the checkpoint copie
 copies (75 ms) make up most of the time inside CUDA calls; the time outside them is graph build, the scheduler and the
 host's own work.
 
-Decode (conv fixture; Basalt 294.7 tok/s at about 2.6 tokens a verify step):
+Decode (conv fixture), rewritten around the step (2026-12-13). Tokens a step are already equal: the fork's best row
+gives 2.61 (three drafts a step, no stop) against Basalt's ~2.6, so the whole gap is the step's time. Basalt: 294.7
+tok/s = 8.8 ms a step, its drafts included. The fork: 129.6 tok/s = 20.2 ms a step on the row of record, 18.5 ms
+(140.4 tok/s) with the MTP block's experts on the card (the measured rows above), 17.0 ms (148.5 tok/s) on the new
+default with `hcmix` (step 5). Basalt's bench samples at temperature 0.6 on the GPU; the fork's rows are greedy. The
+90 % target at equal tokens a step is a step of about 9.8 ms.
 
-| # | Component | Fork | Basalt | State |
+| # | Part of the step | Fork | Basalt | State |
 |---|---|---:|---:|---|
-| D1 | Verify step at ~3.5 rows | ~9.0 ms | ~8.8 ms with its drafting | **done** (K1: window GEMMs, grouped experts, int8 rows) |
-| D2 | Tokens gained a step (the draft window and rule) | | ~2.6 | **not tried yet** (design e; the device-side stop is round C) |
-| D3 | Drafting cost per step | | | **not tried yet** on the pack (not measured apart from the step). The chain (one graph per draft, kept across drafts) is `qwen35`-only; it now runs again (it aborted since a merge), takes p_min and the cumulative rule by a host-side cut, and is checked on the CPU (design e, "Status of (1)"). The pack's head needs a `qwen4exp` chain graph, sized by the D3 run |
+| D1 | The verify graph on the GPU (the step 5 trace, greedy, median) | 10.5 ms, of it **3.0 ms the GPU waiting for the host-computed missed experts** and ~7.5 ms of kernels | ~8.6 ms with its sampling; kernels spread over ~30 streams (kernel sum 14.9 ms, busy 8.3 ms) | measured (step 5). Equal parts: the experts on the card, the LM head. Fork-only: the host-expert wait (D1a, 3.0 ms), ggml's generic kernels (~3.3 ms), `dense_sk` launched 216 times a step against 71 (+1.75 ms) |
+| D1a | The host's share of the missed experts (`--moe-host-op`) | 3.0 ms a step of GPU wait; 31 MiB a token admitted afterwards | none: misses uploaded (17.9 MB a step), hit rate 97.2 % | waiting: the miss rate and the host op's latency per layer (73 us on average over 41 layers) |
+| D2 | Three drafts (one MTP layer and the head each) | 3.3-3.4 ms on the server's timer (1.09-1.15 ms a draft: 0.45-0.75 ms of host-side `llama_decode`, 0.28 ms GPU wait; kernels 0.39 ms a draft) | 1.29 ms for its whole chain (2.47 drafts on average), one CUDA graph a chain | MTP experts on the card: measured, +9 %. The fork's chained drafts (`LLAMA_MTP_CHAIN=1`) are built for the qwen35 graph only and do not engage on the qwen4exp pack (measured: both arms ran the loop). **Waiting, more than two hours**: the chain graph for qwen4exp (hyper-connection streams included); about 2 ms a step |
+| D3 | Host time around the verify (sampling, the speculative bookkeeping, the next batch's inputs) | 1.5 + 1.8 ms a step (greedy, traced medians); at temperature 0.6 / top_k 0 the first part is 5.4 ms (full-vocabulary CPU sampling) | ~0.9 ms (its step's wall minus its two parts) | sampling measured: backend sampling takes 2.1 ms a step off at Basalt's settings (+8.6 %, a request choice). The rest waiting: the host-timing split did not print through the server's log |
+| D4 | Tokens a step | 2.5-2.8 | ~2.65 | equal: nothing to take here; the draft rule (`--spec-draft-cum`) stays opt-in (13 % slower) |
+
+Sizes against the 9.8 ms target (unprofiled greedy step 17.0 ms on the new default): the step must lose about 7.2 ms;
+D1a (3.0), D2's excess over Basalt's chain (~2.0) and D3 (~2.4 over Basalt's) hold about 7.4 ms between them.
 
 Owed comparisons:
 
@@ -1459,6 +1628,15 @@ look-ahead, the boundary buffer, the server's batch size; any streamed MoE model
 the hyper-connections; a plain residual model has one n_embd row a token, 8 KiB at n_embd 2,048); PLE-like per-layer
 inputs (gathered per piece where used); cell reuse inside a call (SWA, the exact tail) excludes a model or a cache
 setting.
+
+**The owner's correction (2026-12-13): d and d2 are one design.** Lending and layer-major order go together: every
+buffer that exists only for a prompt comes from lent MoE cache slots, the prompt's compute buffer (1,557 MiB at 4,096
+tokens on the best row) included, as well as d2's boundary (512 MiB at 16k) and the stream ring. What stays committed
+through decode: the weights on the card, the KV cache, the decode graph's compute buffer and the cache's slots; the
+prompt-only buffers are taken from the slots when a prompt starts and returned when it ends, so during decode the cache
+holds their bytes as experts (about 2 GiB, some 1,150 NVFP4 experts of this pack, at the 4,096-token width). The piece
+width is decided by measurement, not by this assessment. Order: the kernel work first, then d2 with lent buffers, then
+the width measurement.
 
 #### e. The drafter
 
