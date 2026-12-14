@@ -3265,7 +3265,10 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il) const;
 
         // the read with the pending write folded in: res_hc becomes the streams after the write, the pending write
-        // is taken; the returned inject is raw
+        // is taken; the returned inject is raw. A prompt's read of more than 512 tokens with an inject matrix takes
+        // the BF16 form when the context's probe found it (ggml_hc_mix_bf16, cparams.fused_hc_mix_bf16): res_hc is
+        // then the result's BF16 plane, and the next read runs in place on it, so the returned planes hold only until
+        // the next read (hc_plane_in_place)
         hc_mix build_hc_mix_fused(
                     ggml_tensor *& res_hc,
                     hc_pending   & pend,
@@ -3275,8 +3278,11 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor *  w_inject,
                             int    il);
 
-        // apply the pending write to res_hc with the unfused combine
+        // apply the pending write to res_hc with the unfused combine; res_hc leaves it in F32 (a BF16 chain ends here)
         void hc_flush(ggml_tensor *& res_hc, hc_pending & pend, int il);
+
+        // whether t is a plane of the BF16 chain's shared result, which the chain's next read overwrites
+        static bool hc_plane_in_place(const ggml_tensor * t);
 
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,

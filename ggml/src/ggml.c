@@ -7264,7 +7264,12 @@ struct ggml_tensor * ggml_hc_mix(
 
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, T*(hc_dim + n_embd + hc));
 
+    // eps, then the geometry and the form (0: f32 residual) that ggml_hc_mix_res and the backends read
     ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_embd);
+    ggml_set_op_params_i32(result, 2, (int32_t) hc);
+    ggml_set_op_params_i32(result, 3, (int32_t) T);
+    ggml_set_op_params_i32(result, 4, 0);
 
     result->op     = GGML_OP_HC_MIX;
     result->src[0] = r;
@@ -7278,6 +7283,126 @@ struct ggml_tensor * ggml_hc_mix(
     result->src[8] = w_inj;
 
     return result;
+}
+
+// ggml_hc_mix_bf16 (fork, round L of the Basalt port: the prompt's read with the residual in BF16)
+
+struct ggml_tensor * ggml_hc_mix_bf16(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * bo,
+        struct ggml_tensor  * inj,
+        struct ggml_tensor  * w_norm,
+        struct ggml_tensor  * w_down,
+        struct ggml_tensor  * s_down,
+        struct ggml_tensor  * w_up,
+        struct ggml_tensor  * s_up,
+        struct ggml_tensor  * w_inj,
+        float                 eps) {
+    const int64_t n_embd = r->ne[0];
+    const int64_t hc     = r->ne[1];
+    const int64_t T      = r->ne[2];
+    const int64_t hc_dim = hc*n_embd;
+    const int64_t rank   = w_down->ne[1];
+    // f32 values of the result: R' bf16 (two values in one f32 slot), then mixed and inject
+    const int64_t n_out  = T*(hc_dim/2 + n_embd + hc);
+
+    GGML_ASSERT((r->type == GGML_TYPE_F32 || r->type == GGML_TYPE_BF16) && ggml_is_contiguous(r) && r->ne[3] == 1);
+    GGML_ASSERT((bo == NULL) == (inj == NULL));
+    if (bo) {
+        GGML_ASSERT(bo->type == GGML_TYPE_BF16 && ggml_is_contiguous(bo));
+        GGML_ASSERT(bo->ne[0] == n_embd && ggml_nelements(bo) == n_embd*T);
+        GGML_ASSERT(inj->type == GGML_TYPE_F32 && ggml_is_contiguous(inj));
+        GGML_ASSERT(inj->ne[0] == hc && ggml_nelements(inj) == hc*T);
+    }
+    GGML_ASSERT(w_norm->type == GGML_TYPE_F32 && ggml_nelements(w_norm) == hc_dim && ggml_is_contiguous(w_norm));
+    GGML_ASSERT(w_down->type == GGML_TYPE_F8_E4M3 && w_down->ne[0] == hc_dim && ggml_is_contiguous(w_down));
+    GGML_ASSERT(w_up->type == GGML_TYPE_F8_E4M3 && w_up->ne[0] == rank && w_up->ne[1] == hc_dim && ggml_is_contiguous(w_up));
+    GGML_ASSERT(s_down->type == GGML_TYPE_F32 && ggml_nelements(s_down) == rank && ggml_is_contiguous(s_down));
+    GGML_ASSERT(s_up->type == GGML_TYPE_F32 && ggml_nelements(s_up) == hc_dim && ggml_is_contiguous(s_up));
+    GGML_ASSERT(w_inj != NULL);
+    GGML_ASSERT(w_inj->type == GGML_TYPE_BF16 && w_inj->ne[0] == hc_dim && w_inj->ne[1] == hc && ggml_is_contiguous(w_inj));
+    GGML_ASSERT(hc_dim % 2 == 0);
+
+    struct ggml_tensor * result;
+    if (r->type == GGML_TYPE_BF16) {
+        // in place: r is the residual plane at the start of an earlier result of this shape
+        struct ggml_tensor * base = r->view_src;
+        GGML_ASSERT(base != NULL && r->view_offs == 0 && "ggml_hc_mix_bf16: a bf16 r is ggml_hc_mix_res of an earlier result");
+        GGML_ASSERT(base->type == GGML_TYPE_F32 && ggml_nelements(base) == n_out && ggml_is_contiguous(base));
+        result = ggml_view_tensor(ctx, base);
+    } else {
+        result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_out);
+    }
+
+    ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_embd);
+    ggml_set_op_params_i32(result, 2, (int32_t) hc);
+    ggml_set_op_params_i32(result, 3, (int32_t) T);
+    ggml_set_op_params_i32(result, 4, 1);
+
+    result->op     = GGML_OP_HC_MIX;
+    result->src[0] = r;
+    result->src[1] = bo;
+    result->src[2] = inj;
+    result->src[3] = w_norm;
+    result->src[4] = w_down;
+    result->src[5] = s_down;
+    result->src[6] = w_up;
+    result->src[7] = s_up;
+    result->src[8] = w_inj;
+
+    return result;
+}
+
+// a typed view of a plane of a ggml_hc_mix result (the residual plane of the bf16 form is bf16 inside the f32 result)
+static struct ggml_tensor * ggml_hc_mix_plane(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * out,
+        enum ggml_type        type,
+        int                   n_dims,
+        const int64_t       * ne,
+        size_t                offset) {
+    GGML_ASSERT(out->op == GGML_OP_HC_MIX);
+    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, type, n_dims, ne, NULL, out, offset);
+    ggml_format_name(result, "%s (view)", out->name);
+    ggml_set_op_params(result, &offset, sizeof(offset));
+    result->op     = GGML_OP_VIEW;
+    result->src[0] = out;
+    return result;
+}
+
+static void ggml_hc_mix_geom(const struct ggml_tensor * out, int64_t * n_embd, int64_t * hc, int64_t * T, size_t * r_bytes) {
+    GGML_ASSERT(out->op == GGML_OP_HC_MIX);
+    *n_embd = ggml_get_op_params_i32(out, 1);
+    *hc     = ggml_get_op_params_i32(out, 2);
+    *T      = ggml_get_op_params_i32(out, 3);
+    const size_t es = ggml_get_op_params_i32(out, 4) == 1 ? sizeof(ggml_bf16_t) : sizeof(float);
+    *r_bytes = (size_t) (*T)*(*hc)*(*n_embd)*es;
+}
+
+struct ggml_tensor * ggml_hc_mix_res(struct ggml_context * ctx, struct ggml_tensor * out) {
+    int64_t n_embd, hc, T;
+    size_t r_bytes;
+    ggml_hc_mix_geom(out, &n_embd, &hc, &T, &r_bytes);
+    const int64_t ne[3] = { n_embd, hc, T };
+    return ggml_hc_mix_plane(ctx, out, ggml_get_op_params_i32(out, 4) == 1 ? GGML_TYPE_BF16 : GGML_TYPE_F32, 3, ne, 0);
+}
+
+struct ggml_tensor * ggml_hc_mix_mixed(struct ggml_context * ctx, struct ggml_tensor * out) {
+    int64_t n_embd, hc, T;
+    size_t r_bytes;
+    ggml_hc_mix_geom(out, &n_embd, &hc, &T, &r_bytes);
+    const int64_t ne[2] = { n_embd, T };
+    return ggml_hc_mix_plane(ctx, out, GGML_TYPE_F32, 2, ne, r_bytes);
+}
+
+struct ggml_tensor * ggml_hc_mix_inject(struct ggml_context * ctx, struct ggml_tensor * out) {
+    int64_t n_embd, hc, T;
+    size_t r_bytes;
+    ggml_hc_mix_geom(out, &n_embd, &hc, &T, &r_bytes);
+    const int64_t ne[2] = { hc, T };
+    return ggml_hc_mix_plane(ctx, out, GGML_TYPE_F32, 2, ne, r_bytes + (size_t) T*n_embd*sizeof(float));
 }
 
 // ggml_gdn_commit

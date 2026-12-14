@@ -399,6 +399,10 @@ llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
 
+    if (x->type != GGML_TYPE_F32) {
+        x = ggml_cast(ctx0, x, GGML_TYPE_F32); // the BF16 chain's residual (build_hc_mix_fused)
+    }
+
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
@@ -463,6 +467,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         int           il) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
+
+    if (residual->type != GGML_TYPE_F32) {
+        residual = ggml_cast(ctx0, residual, GGML_TYPE_F32); // the BF16 chain's residual (build_hc_mix_fused)
+    }
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, inject);
@@ -541,15 +549,42 @@ llama_model_qwen4exp::graph::build_hc_mix_fused(
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = res_hc->ne[2];
 
+    // fork (round L, row 3): a prompt's read takes Basalt's prompt-chunk form, the residual in BF16 between reads and
+    // each read in place on the result of the one before (the BF16 plane of a chain's first result); the decode
+    // window (512 tokens or fewer) and the head keep the F32 form
+    const bool bf16 = cparams.fused_hc_mix_bf16 && il >= 0 && w_inject != nullptr && nt > 512;
+
     ggml_tensor * bo = pend.bo;
-    if (bo != nullptr && !ggml_is_contiguous(bo)) {
+    if (bo != nullptr && bf16 && bo->type != GGML_TYPE_BF16) {
+        bo = ggml_cast(ctx0, bo, GGML_TYPE_BF16);
+    } else if (bo != nullptr && !ggml_is_contiguous(bo)) {
         bo = ggml_cont(ctx0, bo);
     }
     ggml_tensor * inj = pend.inject;
     if (inj != nullptr && !ggml_is_contiguous(inj)) {
         inj = ggml_cont(ctx0, inj);
     }
-    ggml_tensor * r = ggml_is_contiguous(res_hc) ? res_hc : ggml_cont(ctx0, res_hc);
+    ggml_tensor * r = res_hc;
+    if (r->type != GGML_TYPE_F32 && !(bf16 && r->type == GGML_TYPE_BF16 && r->view_offs == 0 && hc_plane_in_place(r))) {
+        r = ggml_cast(ctx0, r, GGML_TYPE_F32); // a chain's plane read by the F32 form starts over from F32
+    } else if (!ggml_is_contiguous(r)) {
+        r = ggml_cont(ctx0, r);
+    }
+
+    if (bf16) {
+        ggml_tensor * out = ggml_hc_mix_bf16(ctx0, r, bo, inj, w_norm,
+                w_down, get_weight_scale(w_down), w_up, get_weight_scale(w_up), w_inject, hparams.f_norm_rms_eps);
+        res->add_fused_node({LLM_FUSED_OP_HC_MIX_BF16, out, il});
+        cb(out, "hc_read", il);
+
+        res_hc = ggml_hc_mix_res(ctx0, out);
+        ggml_tensor * mixed  = ggml_hc_mix_mixed(ctx0, out);
+        ggml_tensor * inject = ggml_hc_mix_inject(ctx0, out);
+        cb(mixed, "hc_mixed", il);
+
+        pend = {};
+        return { mixed, inject };
+    }
 
     ggml_tensor * out = ggml_hc_mix(ctx0, r, bo, inj, w_norm,
             w_down, get_weight_scale(w_down), w_up, get_weight_scale(w_up), w_inject, hparams.f_norm_rms_eps);
@@ -570,7 +605,17 @@ llama_model_qwen4exp::graph::build_hc_mix_fused(
     return { mixed, inject };
 }
 
+bool llama_model_qwen4exp::graph::hc_plane_in_place(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src;
+    // op param 4 of GGML_OP_HC_MIX: 1 for the BF16 form (ggml_hc_mix_bf16)
+    return base != nullptr && base->op == GGML_OP_HC_MIX && base->op_params[4] == 1;
+}
+
 void llama_model_qwen4exp::graph::hc_flush(ggml_tensor *& res_hc, hc_pending & pend, int il) {
+    if (res_hc->type != GGML_TYPE_F32) {
+        // the BF16 chain ends: whatever reads the streams next reads F32
+        res_hc = ggml_cast(ctx0, res_hc, GGML_TYPE_F32);
+    }
     if (pend.bo == nullptr) {
         return;
     }
@@ -690,8 +735,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_tensor * cur = attn_mix.cur;
 
         if (tap_layer && cparams.embeddings_layer_inp_block) {
-            // block input: what the layer's attention reads (the RadixArk / SGLang DFlash2 tap of target layer il - 1)
-            res->t_layer_inp[il] = cur;
+            // block input: what the layer's attention reads (the RadixArk / SGLang DFlash2 tap of target layer il - 1);
+            // a plane of the BF16 chain is overwritten by the next read, so the tap copies it first
+            ggml_tensor * tap = cur;
+            if (hc_plane_in_place(tap)) {
+                tap = ggml_cont(ctx0, tap);
+                ggml_build_forward_expand(gf, tap);
+            }
+            res->t_layer_inp[il] = tap;
             cb(res->t_layer_inp[il], "layer_inp", il);
         }
 

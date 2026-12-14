@@ -69,6 +69,8 @@ struct llama_cparams {
     bool auto_fkvr;
     bool fused_hc_mix;       // hyper-connection read with the previous half's write folded in (ggml_hc_mix)
     bool auto_fhcm;
+    bool fused_hc_mix_bf16;  // fork: a prompt's reads (more than 512 tokens) with the residual in BF16 (ggml_hc_mix_bf16)
+    bool auto_fhcmb;
 
     uint32_t kv_tail;        // exact KV tail: newest positions read exact (0 = off)
     uint32_t kv_head;        // exact KV tail: first positions read exact

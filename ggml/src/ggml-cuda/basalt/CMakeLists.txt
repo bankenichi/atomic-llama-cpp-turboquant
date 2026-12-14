@@ -148,10 +148,25 @@ target_link_libraries(ggml-basalt-hc-fp8-mix PUBLIC ggml-basalt-fp8-tma ggml-bas
 # FLASH_ATTN_EXT node behind the opt-in qsaunion (basalt-qsa.cu)
 ggml_basalt_target(ggml-basalt-prompt-union "${_basalt_arch}" src/models/qwen4exp/kernels/qsa_prompt_union.cu)
 
+# Round L, row 3: Basalt's prompt-chunk kernels (models/qwen4exp/prefill/kernels.cu, its three shape copies of
+# kernels_body.inc; Basalt builds it in model_qwen4exp_prefill, the plain capability) with the files they call into:
+# the router's top 10 (router_top10.cu), the rope tables (native_rope.cu) and the indexer's warm-up
+# (native_qsa_indexer.cu), the last two with fast math as Basalt builds them, and the fork's glue/qwen4exp_shape.cu (the
+# shape table for the C++17 glue). The CUDA form of the hyper-connection
+# read with the residual in BF16 (GGML_OP_HC_MIX, basalt-hc.cu, opt-in hcprompt).
+set(_basalt_q4p src/models/qwen4exp)
+ggml_basalt_target(ggml-basalt-prefill-kernels "${_basalt_arch}" ${_basalt_q4p}/prefill/kernels.cu
+    ${_basalt_q4p}/kernels/router_top10.cu ${_basalt_q4p}/kernels/native_rope.cu
+    ${_basalt_q4p}/kernels/native_qsa_indexer.cu glue/qwen4exp_shape.cu)
+set_source_files_properties(${_basalt_q4p}/kernels/native_rope.cu ${_basalt_q4p}/kernels/native_qsa_indexer.cu
+    PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+target_link_libraries(ggml-basalt-prefill-kernels PUBLIC ggml-basalt-kernels ggml-basalt-prompt-union
+    ggml-basalt-prefill-fp4 ggml-basalt-prefill-i8)
+
 set(_basalt_targets ggml-basalt-core-glue ggml-basalt-kernels ggml-basalt-kernels-tile ggml-basalt-mmq
     ggml-basalt-prefill-fp8 ggml-basalt-fp8-tma ggml-basalt-window-gemm ggml-basalt-prefill-fp4
     ggml-basalt-prefill-mxfp8 ggml-basalt-prefill-i8 ggml-basalt-prefill-q8 ggml-basalt-hc-fp8-mix
-    ggml-basalt-prompt-union)
+    ggml-basalt-prefill-kernels ggml-basalt-prompt-union)
 
 # Round K, design b, compiled only until its glue and its run on the card: Basalt's QSA prompt attention, whose KV_MODE 4
 # reads q4_0 K and V blocks as exact int8 codes with each block's scale applied in FP32 (Basalt builds it for the

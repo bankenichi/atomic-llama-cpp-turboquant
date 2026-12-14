@@ -85,6 +85,9 @@ static const basalt_sw_def k_basalt_sw[GGML_CUDA_BASALT_SW_COUNT] = {
                   "dense_sk otherwise", "columns" },
     { "qsaunion", "the QSA attention of 17 queries or more on Basalt's block-union prompt kernel with its split-D "
                   "fallback (qsa_prompt_union.cu), FlashAttention otherwise", "queries" },
+    { "hcprompt", "the hyper-connection reads of a prompt (more than 512 tokens) with the residual in BF16 between "
+                  "reads, on Basalt's prompt-chunk kernels (hc_read_f8, fp8_a8_gemm_f32, gr_up_mix_f8; "
+                  "prefill/kernels.cu); the graph takes it where the context's probe finds it", "tokens" },
 };
 
 static std::atomic<uint64_t> g_basalt_sw_uses[GGML_CUDA_BASALT_SW_COUNT];

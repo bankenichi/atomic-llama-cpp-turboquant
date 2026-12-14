@@ -58,6 +58,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_HC_MIX,
+    LLM_FUSED_OP_HC_MIX_BF16, // fork: the prompt's read with the residual in BF16 (ggml_hc_mix_bf16)
 };
 
 enum llm_ffn_op_type : int {

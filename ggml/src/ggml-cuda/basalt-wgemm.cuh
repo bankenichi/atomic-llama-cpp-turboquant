@@ -30,6 +30,7 @@ void ggml_cuda_basalt_log_once(const char * name, const char * fmt, ...);
 enum ggml_cuda_basalt_sw {
     GGML_CUDA_BASALT_SW_Q8PROMPT, // row 1: the int8 projections of a prompt on Basalt's per-32 Q8 GEMM
     GGML_CUDA_BASALT_SW_QSAUNION, // row 2: QSA prompt attention on Basalt's block-union kernel (basalt-qsa.cu)
+    GGML_CUDA_BASALT_SW_HCPROMPT, // row 3: the prompt's hyper-connection reads with the residual in BF16 (basalt-hc.cu)
     GGML_CUDA_BASALT_SW_COUNT,
 };
 

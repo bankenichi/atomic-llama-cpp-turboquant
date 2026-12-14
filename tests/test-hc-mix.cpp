@@ -10,6 +10,12 @@
 // the GPU result is compared with the CPU op's under Basalt's bounds (inject 1e-5), for windows of 1 to 520 tokens
 // (two of the read's 512-token slices), with and without the write and the inject matrix, and every token of a
 // 16-token window has to come out bit for bit as it does alone. Without such a backend that part is skipped.
+//
+// The prompt's form (ggml_hc_mix_bf16, round L row 3: the residual in BF16 between reads, Basalt's prompt-chunk
+// kernels) on the CPU against the same unfused ops with the residual and the block output rounded to BF16 (mixed 3e-2
+// and 1e-2 RMS, streams 4e-3, inject 4e-3), and a chain of two reads, the second in place on the first's result,
+// against the two reads run apart, bit for bit. With GGML_CUDA_BASALT_ON=hcprompt the GPU's form is compared with the
+// CPU's (inject 1e-4) for 1 to 2,051 tokens, and its in-place chain with the CPU's.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -327,6 +333,219 @@ void report_diff(const problem & p, int64_t T, const std::vector<float> & a, con
     }
 }
 
+// ---- the read with the residual in BF16 (ggml_hc_mix_bf16) ----
+
+// r and bo rounded to BF16 values, so that the f32 references read the same inputs as the BF16 form
+problem make_problem_bf16(int64_t H, int64_t hc, int64_t LR, int64_t T, uint32_t seed) {
+    problem p = make_problem(H, hc, LR, T, seed);
+    for (auto * v : { &p.r, &p.bo }) {
+        for (auto & x : *v) {
+            x = ggml_bf16_to_fp32(ggml_fp32_to_bf16(x));
+        }
+    }
+    return p;
+}
+
+// the BF16 form's result widened to the f32 form's three planes
+std::vector<float> widen_bf16_result(const problem & p, int64_t T, const std::vector<uint8_t> & raw) {
+    const int64_t H = p.H, hc = p.hc, D = hc*H;
+    std::vector<float> res(T*(D + H + hc));
+    const ggml_bf16_t * rb = (const ggml_bf16_t *) raw.data();
+    for (int64_t i = 0; i < T*D; ++i) {
+        res[i] = ggml_bf16_to_fp32(rb[i]);
+    }
+    memcpy(res.data() + T*D, raw.data() + T*D*sizeof(ggml_bf16_t), T*(H + hc)*sizeof(float));
+    return res;
+}
+
+// one BF16 read over tokens [0, T) (chain false), or two in a chain (chain true: the first with the write of bo and inj,
+// the second in place on the first's result with a second block output and the first's inject plane); the result of
+// the last read in the f32 form's planes, and (chain) the first read's result in `first`. Empty when the backend does
+// not take the op.
+std::vector<float> run_bf16(ggml_backend_t be, const problem & p, int64_t T, bool write, bool chain,
+        std::vector<float> * first = nullptr, const std::vector<float> * r_in = nullptr,
+        const std::vector<float> * inj_in = nullptr, const std::vector<float> * bo_in = nullptr) {
+    const int64_t H = p.H, hc = p.hc, D = hc*H;
+    ggml_init_params ip = { 64*ggml_tensor_overhead() + ggml_graph_overhead_custom(256, false), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * r   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, hc, T);
+    ggml_tensor * bo  = write ? ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, T) : nullptr;
+    ggml_tensor * inj = write ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, T) : nullptr;
+    ggml_tensor * bo2 = chain ? ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, T) : nullptr;
+    ggml_tensor * wn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, hc);
+    ggml_tensor * wd = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, D, p.LR);
+    ggml_tensor * sd = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, p.LR);
+    ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, p.LR, D);
+    ggml_tensor * su = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+    ggml_tensor * wi = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, D, hc);
+
+    ggml_tensor * out1 = ggml_hc_mix_bf16(ctx, r, bo, inj, wn, wd, sd, wu, su, wi, 1e-6f);
+    ggml_tensor * out = out1;
+    if (chain) {
+        out = ggml_hc_mix_bf16(ctx, ggml_hc_mix_res(ctx, out1), bo2, ggml_hc_mix_inject(ctx, out1), wn, wd, sd, wu, su,
+                wi, 1e-6f);
+    }
+    // the first read's planes, copied out before the second read overwrites them in place
+    ggml_tensor * keep = chain && first ? ggml_cont(ctx, ggml_view_1d(ctx, out1, ggml_nelements(out1), 0)) : nullptr;
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 256, false);
+    if (keep) {
+        ggml_build_forward_expand(gf, keep);
+    }
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    std::vector<ggml_bf16_t> b16(T*H);
+    const std::vector<float> & rv = r_in ? *r_in : p.r;
+    ggml_backend_tensor_set(r, rv.data(), 0, ggml_nbytes(r));
+    if (write) {
+        const std::vector<float> & bv = bo_in ? *bo_in : p.bo;
+        for (int64_t i = 0; i < T*H; ++i) {
+            b16[i] = ggml_fp32_to_bf16(bv[i]);
+        }
+        ggml_backend_tensor_set(bo, b16.data(), 0, ggml_nbytes(bo));
+        const std::vector<float> & iv = inj_in ? *inj_in : p.inj;
+        ggml_backend_tensor_set(inj, iv.data(), 0, ggml_nbytes(inj));
+    }
+    if (chain) {
+        // the second block output: the first one reversed
+        for (int64_t i = 0; i < T*H; ++i) {
+            b16[i] = ggml_fp32_to_bf16(p.bo[T*H - 1 - i]);
+        }
+        ggml_backend_tensor_set(bo2, b16.data(), 0, ggml_nbytes(bo2));
+    }
+    ggml_backend_tensor_set(wn, p.wn.data(), 0, ggml_nbytes(wn));
+    ggml_backend_tensor_set(wd, p.wd.data(), 0, ggml_nbytes(wd));
+    ggml_backend_tensor_set(sd, p.sd.data(), 0, ggml_nbytes(sd));
+    ggml_backend_tensor_set(wu, p.wu.data(), 0, ggml_nbytes(wu));
+    ggml_backend_tensor_set(su, p.su.data(), 0, ggml_nbytes(su));
+    ggml_backend_tensor_set(wi, p.wi.data(), 0, ggml_nbytes(wi));
+
+    std::vector<float> res;
+    if (ggml_backend_supports_op(be, out1) && (!chain || ggml_backend_supports_op(be, out))) {
+        if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "bf16 graph compute failed\n");
+            exit(1);
+        }
+        std::vector<uint8_t> raw(ggml_nbytes(out));
+        ggml_backend_tensor_get(out, raw.data(), 0, raw.size());
+        res = widen_bf16_result(p, T, raw);
+        if (keep) {
+            ggml_backend_tensor_get(keep, raw.data(), 0, raw.size());
+            *first = widen_bf16_result(p, T, raw);
+        }
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return res;
+}
+
+// the BF16 form: against the unfused ops on the CPU, its in-place chain against two separate reads, and a GPU backend
+// that takes it (ggml-cuda with GGML_CUDA_BASALT_ON=hcprompt) against the CPU form
+bool test_bf16(ggml_backend_t cpu, ggml_backend_t gpu) {
+    bool ok = true;
+    // the streams are rounded to BF16 after the write (half a BF16 step of the largest value: 2e-3 of it), the
+    // activations quantized under one scale a token, the inject product read from the rounded streams
+    const bounds lim = { 3e-2, 1e-2, 4e-3, 4e-3 };
+    {
+        worst wst;
+        struct cpu_case { int64_t H, hc, LR, T; bool write; };
+        const cpu_case cases[] = {
+            {  64, 4,  16, 5, true  },
+            {  64, 4,  16, 3, false },
+            { 128, 2,  32, 4, true  },
+            {2048, 4, 256, 3, true  },
+            {2048, 4, 256, 2, false },
+        };
+        int seed = 300;
+        for (const auto & c : cases) {
+            const problem p = make_problem_bf16(c.H, c.hc, c.LR, c.T, seed++);
+            const std::vector<float> a = run_bf16(cpu, p, c.T, c.write, false);
+            const std::vector<float> b = run_unfused(cpu, p, c.write, true);
+            if (a.empty()) {
+                fprintf(stderr, "the CPU backend does not take the bf16 form\n");
+                return false;
+            }
+            char what[96];
+            snprintf(what, sizeof(what), "bf16 cpu op vs unfused (H %lld, hc %lld, rank %lld, %s)", (long long) c.H,
+                    (long long) c.hc, (long long) c.LR, c.write ? "write" : "no write");
+            ok = compare(what, p, c.T, true, a, b, lim, wst) && ok;
+            if (!c.write && memcmp(a.data(), p.r.data(), c.T*c.hc*c.H*sizeof(float)) != 0) {
+                // BF16 values in, no write: the streams come back as given
+                fprintf(stderr, "%s: the streams changed without a write\n", what);
+                ok = false;
+            }
+        }
+        printf("bf16 cpu op vs unfused ops: mixed max %.3g rms %.3g (bounds 3e-2, 1e-2), streams %.3g (4e-3), inject %.3g (4e-3)\n",
+                wst.mixed_max, wst.mixed_rms, wst.r_max, wst.inj_max);
+    }
+    // the in-place chain gives the bits of two separate reads
+    auto chain_check = [&](ggml_backend_t be, const char * name, int64_t H, int64_t LR, int64_t T) {
+        const problem p = make_problem_bf16(H, 4, LR, T, 400);
+        std::vector<float> first;
+        const std::vector<float> chained = run_bf16(be, p, T, true, true, &first);
+        if (chained.empty()) {
+            return false;
+        }
+        const int64_t D = 4*H;
+        const std::vector<float> one = run_bf16(be, p, T, true, false);
+        if (one != first) {
+            fprintf(stderr, "%s: the chain's first read differs from the read alone\n", name);
+            report_diff(p, T, first, one);
+            ok = false;
+        }
+        std::vector<float> r2(first.begin(), first.begin() + T*D);
+        std::vector<float> inj2(first.begin() + T*(D + H), first.begin() + T*(D + H + 4));
+        std::vector<float> bo2(T*H);
+        for (int64_t i = 0; i < T*H; ++i) {
+            bo2[i] = p.bo[T*H - 1 - i];
+        }
+        const std::vector<float> two = run_bf16(be, p, T, true, false, nullptr, &r2, &inj2, &bo2);
+        if (two != chained) {
+            fprintf(stderr, "%s: the in-place second read differs from the same read alone\n", name);
+            report_diff(p, T, chained, two);
+            ok = false;
+        }
+        printf("%s: the in-place chain of two reads (T %lld) matches two separate reads: %s\n", name, (long long) T,
+                one == first && two == chained ? "yes" : "NO");
+        return true;
+    };
+    chain_check(cpu, "bf16 cpu", 64, 16, 5);
+    chain_check(cpu, "bf16 cpu", 2048, 256, 3);
+
+    if (gpu != nullptr) {
+        // the kernels' fast exp and rsqrt against the reference's: a written value may land one BF16 step apart
+        const bounds glim = { 3e-2, 1e-2, 8e-3, 1e-4 };
+        worst wst;
+        struct gpu_case { int64_t T; bool write; };
+        const gpu_case cases[] = { {1, true}, {17, false}, {513, true}, {1100, true}, {2051, true} };
+        bool taken = true;
+        int seed = 500;
+        for (const auto & c : cases) {
+            const problem p = make_problem_bf16(2048, 4, 256, c.T, seed++);
+            const std::vector<float> g = run_bf16(gpu, p, c.T, c.write, false);
+            if (g.empty()) {
+                taken = false;
+                break;
+            }
+            const std::vector<float> ref = run_bf16(cpu, p, c.T, c.write, false);
+            char what[64];
+            snprintf(what, sizeof(what), "bf16 gpu vs cpu op (%s)", c.write ? "write" : "no write");
+            ok = compare(what, p, c.T, true, g, ref, glim, wst) && ok;
+        }
+        if (!taken) {
+            printf("bf16 gpu: skipped (the GPU backend does not take the bf16 form; ggml-cuda takes it with "
+                    "GGML_CUDA_BASALT_ON=hcprompt)\n");
+        } else {
+            printf("bf16 gpu vs cpu op: mixed max %.3g rms %.3g (bounds 3e-2, 1e-2), streams %.3g (8e-3), inject %.3g (1e-4)\n",
+                    wst.mixed_max, wst.mixed_rms, wst.r_max, wst.inj_max);
+            chain_check(gpu, "bf16 gpu", 2048, 256, 600);
+        }
+    } else {
+        printf("bf16 gpu: skipped (no GPU backend)\n");
+    }
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -385,6 +604,7 @@ int main() {
     ggml_backend_t gpu = gdev ? ggml_backend_dev_init(gdev, nullptr) : nullptr;
     if (gpu == nullptr) {
         printf("gpu: skipped (no GPU backend)\n");
+        ok = test_bf16(cpu, nullptr) && ok;
     } else {
         const bounds lim = { 3e-2, 1e-2, 2e-6, 1e-5 };
         worst wst;
@@ -447,6 +667,7 @@ int main() {
             printf("gpu vs cpu op: mixed max %.3g rms %.3g (bounds 3e-2, 1e-2), streams %.3g (2e-6), inject %.3g (1e-5)\n",
                     wst.mixed_max, wst.mixed_rms, wst.r_max, wst.inj_max);
         }
+        ok = test_bf16(cpu, gpu) && ok;
         ggml_backend_free(gpu);
     }
 

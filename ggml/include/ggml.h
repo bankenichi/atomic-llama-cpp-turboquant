@@ -2818,6 +2818,50 @@ extern "C" {
             struct ggml_tensor  * w_inj,
             float                 eps);
 
+    // the same read with the residual in BF16 between reads, for prompt widths: the arithmetic of Basalt's prompt chunk
+    // (hc_read_f8, fp8_a8_gemm_f32 and gr_up_mix_f8 in its prefill kernels)
+    //   r f32 [n_embd, hc, T]: the result is a new tensor; its residual plane starts as r rounded to BF16
+    //   r bf16 [n_embd, hc, T]: the residual plane of an earlier ggml_hc_mix_bf16 result of the same T (ggml_hc_mix_res
+    //   of it); the read runs in place and its result is that tensor again: its mixed and inject planes are overwritten,
+    //   so everything that reads them is in the graph before this read
+    //   bo [n_embd, T] bf16 and inj [hc, T] f32 (raw), or both NULL; w_inj is required; the weights as ggml_hc_mix's
+    //
+    //   R'[:, c, t]  = bf16(R[:, c, t] + bo[:, t]*2*sigmoid(inj[c, t]/hc))      (R when bo is NULL)
+    //   rs[c, t]     = rsqrt(mean(R'[:, c, t]^2) + eps); z[:, c, t] = R'[:, c, t]*rs[c, t]*w_norm[:, c]   (f32)
+    //   inject[c, t] = w_inj[:, c] . z[:, :, t]                                   (raw)
+    //   xq           = z in E4M3 under one scale (amax/448) per token over its hc*n_embd values
+    //   lo[k, t]     = silu((xq . w_down[k])*scale_z*bf16(s_down[k])/hc)
+    //   lq           = lo in E4M3 under one scale (amax/448) per token
+    //   g[n, t]      = (lq . w_up[n])*scale_lo*bf16(s_up[n])
+    //   mixed[:, t]  = sum_c z[:, c, t]*sigmoid(g[c*n_embd + :, t]) / hc
+    //
+    // result: f32 [T*(hc*n_embd/2 + n_embd + hc)]: R' bf16 [n_embd, hc, T] in its first T*hc*n_embd*2 bytes, then
+    // mixed f32 [n_embd, T], then inject f32 [hc, T]
+    GGML_API struct ggml_tensor * ggml_hc_mix_bf16(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * bo,
+            struct ggml_tensor  * inj,
+            struct ggml_tensor  * w_norm,
+            struct ggml_tensor  * w_down,
+            struct ggml_tensor  * s_down,
+            struct ggml_tensor  * w_up,
+            struct ggml_tensor  * s_up,
+            struct ggml_tensor  * w_inj,
+            float                 eps);
+
+    // the planes of a ggml_hc_mix or ggml_hc_mix_bf16 result: R' [n_embd, hc, T] (f32, or bf16 for ggml_hc_mix_bf16),
+    // mixed [n_embd, T] and inject [hc, T] (f32)
+    GGML_API struct ggml_tensor * ggml_hc_mix_res(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * out);
+    GGML_API struct ggml_tensor * ggml_hc_mix_mixed(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * out);
+    GGML_API struct ggml_tensor * ggml_hc_mix_inject(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * out);
+
     // A gated delta-net (GDN) layer between its projections on states in Basalt's layout (Basalt's decode window and
     // its commit, gdn_window.hpp): the window never writes the state of the tokens it keeps pending, the next window's
     // commit replays the ones that were accepted.

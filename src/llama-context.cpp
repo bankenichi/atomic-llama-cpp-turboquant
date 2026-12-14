@@ -129,6 +129,7 @@ struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
     uint32_t n_tokens_per_seq;
+    bool quiet = false; // fork: a refusal is the default (an opt-in device switch), logged at INFO
 };
 
 static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
@@ -165,6 +166,15 @@ static const llm_fused_op_probe llm_fused_op_hc_mix_probe = {
     /*.op               =*/ LLM_FUSED_OP_HC_MIX,
     /*.name             =*/ "fused hyper-connection read",
     /*.n_tokens_per_seq =*/ 1,
+};
+
+// fork: the graph builds the BF16 form only for reads of more than 512 tokens, so the probe reserves 513 a sequence; the
+// device takes it only with its switch on (ggml-cuda: GGML_CUDA_BASALT_ON=hcprompt), so a refusal is the default
+static const llm_fused_op_probe llm_fused_op_hc_mix_bf16_probe = {
+    /*.op               =*/ LLM_FUSED_OP_HC_MIX_BF16,
+    /*.name             =*/ "fused hyper-connection read of a prompt with a BF16 residual",
+    /*.n_tokens_per_seq =*/ 513,
+    /*.quiet            =*/ true,
 };
 
 static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
@@ -354,6 +364,11 @@ llama_context::llama_context(
     // only the hyper-connection models build the fused read (and only on GPU layers), skip the probe for the others
     cparams.fused_hc_mix = true;
     cparams.auto_fhcm    = hparams.dsv4_hc_mult > 0;
+
+    // fork: a prompt's reads with the residual in BF16; only the main context builds prompts of that size, and a
+    // context that does not probe never builds the form
+    cparams.auto_fhcmb        = hparams.dsv4_hc_mult > 0 && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    cparams.fused_hc_mix_bf16 = cparams.auto_fhcmb;
 
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
@@ -1093,7 +1108,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
             if (device_fused != device_layer) {
-                LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
+                llama_log_internal(probe.quiet ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_WARN, "%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
                         device_layer ? ggml_backend_dev_name(device_layer) : "none",
@@ -1113,7 +1128,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         if (device_mismatch) {
             enabled = false;
-            LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
+            llama_log_internal(probe.quiet ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_WARN, "%s: %s not supported, set to disabled\n",
+                    func, probe.name);
         } else {
             enabled = true;
             LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
@@ -1136,6 +1152,21 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fhcm) {
         resolve(llm_fused_op_hc_mix_probe, cparams.fused_hc_mix);
         cparams.auto_fhcm = false;
+    }
+
+    // fork: the BF16 form is a form of the fused read, built only for reads of more than 512 tokens a ubatch can hold
+    if (cparams.auto_fhcmb) {
+        const uint32_t n_probe = llm_fused_op_hc_mix_bf16_probe.n_tokens_per_seq*n_seqs;
+        if (!cparams.fused_hc_mix) {
+            cparams.fused_hc_mix_bf16 = false;
+        } else if (n_probe > cparams.n_ubatch) {
+            cparams.fused_hc_mix_bf16 = false;
+            LLAMA_LOG_INFO("%s: %s off: a ubatch of %u tokens takes the decode form\n", func,
+                    llm_fused_op_hc_mix_bf16_probe.name, cparams.n_ubatch);
+        } else {
+            resolve(llm_fused_op_hc_mix_bf16_probe, cparams.fused_hc_mix_bf16);
+        }
+        cparams.auto_fhcmb = false;
     }
 
     if (cparams.auto_fhc) {

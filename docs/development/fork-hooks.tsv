@@ -789,3 +789,24 @@ qsaunion	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml_cuda_bas
 qsaunion	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml-basalt-prompt-union\)	1	required	the union kernel's target linked into ggml-cuda
 qsaunion	ggml/src/ggml-cuda/basalt-qsa.cu	ggml_cuda_basalt_qsa_attn	bk::qsa_prompt_attn_union\(	1	required	the kernel
 qsaunion	ggml/src/ggml-cuda/basalt-qsa.cu	ggml_cuda_basalt_qsa_attn	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_QSAUNION	1	required	the use counter
+hcprompt	ggml/src/ggml-cuda/basalt-wgemm.cu	k_basalt_sw	"hcprompt"	1	required	the switch's name
+hcprompt	ggml/include/ggml.h	(file)	\bggml_hc_mix_bf16\(	1	required	the prompt's form of the fused read (round L, row 3)
+hcprompt	ggml/src/ggml.c	ggml_hc_mix_bf16	ggml_set_op_params_i32\(result, 4, 1\)	1	required	the form's op parameter
+hcprompt	ggml/src/ggml.c	ggml_hc_mix_bf16	ggml_view_tensor\(ctx, base\)	1	required	a read after the chain's first runs in place on its result
+hcprompt	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_hc_mix	ggml_compute_forward_hc_mix_bf16\(params, dst\)	1	required	the CPU reference of the form
+hcprompt	ggml/src/ggml-cuda/basalt-hc.cu	ggml_cuda_basalt_hc_mix_supported	hc_prompt_supported\(op, cc\)	1	required	CUDA takes the form only with the switch on
+hcprompt	ggml/src/ggml-cuda/basalt-hc.cu	ggml_cuda_basalt_hc_mix	hc_prompt_run\(ctx, dst\)	1	required	the form on Basalt's prompt-chunk kernels
+hcprompt	ggml/src/ggml-cuda/basalt-hc.cu	hc_prompt_run	basalt::prefill::hc_read_f8\(	1	required	the write, the norms, the inject dots and the E4M3 image
+hcprompt	ggml/src/ggml-cuda/basalt-hc.cu	hc_prompt_run	bk::fp8_a8_gemm_f32\(	1	required	the down product
+hcprompt	ggml/src/ggml-cuda/basalt-hc.cu	hc_prompt_run	basalt::prefill::gr_up_mix_f8\(	1	required	the up product with the gate and the mean
+hcprompt	ggml/src/ggml-cuda/basalt-hc.cu	hc_prompt_run	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_HCPROMPT	1	required	the use counter
+hcprompt	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml-basalt-prefill-kernels ggml-basalt-prompt-union\)	1	required	the prompt-chunk kernels' target, in the targets linked into ggml-cuda
+hcprompt	ggml/src/ggml-cuda/basalt-hc.cu	hc_prompt_run	ggml_basalt_glue::qwen4exp_set_shape\(	1	required	the kernels launch with the shape of the op's widths
+hcprompt	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	native_qsa_indexer\.cu glue/qwen4exp_shape\.cu\)	1	required	the shape table glue (C++20) is built with the prompt-chunk kernels
+hcprompt	src/llama-graph.h	(file)	\bLLM_FUSED_OP_HC_MIX_BF16\b	1	required	
+hcprompt	src/llama-cparams.h	(file)	\bfused_hc_mix_bf16\b	1	required	
+hcprompt	src/llama-context.cpp	(file)	\bllm_fused_op_hc_mix_bf16_probe\b	4	required	the form is probed at 513 tokens a sequence
+hcprompt	src/models/qwen4exp.cpp	llama_model_qwen4exp::graph::build_hc_mix_fused	ggml_hc_mix_bf16\(	1	required	a prompt's read takes the form
+hcprompt	src/models/qwen4exp.cpp	llama_model_qwen4exp::graph::hc_flush	ggml_cast\(ctx0, res_hc, GGML_TYPE_F32\)	1	required	the chain ends in F32 before anything reads the streams
+hcprompt	src/models/qwen4exp.cpp	(file)	hc_plane_in_place\(tap\)	1	required	the block tap copies a plane the next read overwrites
+hcprompt	tests/test-hc-mix.cpp	(file)	\btest_bf16\(	2	required	the form against the unfused ops and its in-place chain

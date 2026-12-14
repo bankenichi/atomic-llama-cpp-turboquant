@@ -620,6 +620,47 @@ decision of each switch the variable names (ON, or OFF with the reason), and eac
 |---|---|---|
 | `src/models/qwen4exp/kernels/qsa_prompt_union.cu` | `src/models/qwen4exp/kernels/qsa_prompt_union.cu` | none |
 
+- Row 3, the hyper-connection reads (`hcprompt`): Basalt's prompt path keeps the hc-wide residual in BF16 between reads
+  and runs each read of a prompt chunk as three launches (`models/qwen4exp/prefill/kernels.cu` and
+  `kernels_body.inc`; `prefill/layer.cpp`): `hc_read_f8` applies the previous half's write in place on the BF16
+  residual (scale `2*sigmoid(inject/hc)`, rounded to BF16 as stored), takes the stream norms, the inject logits from
+  the F32 normed rows and their E4M3 image under one scale a token (amax/448); `fp8_a8_gemm_f32` is the down product
+  (`kernels/fp8_gemm.hpp`, BF16 row scales); `gr_up_mix_f8` takes the SiLU of the rank vector into E4M3 under one
+  scale a token and runs the up product with the sigmoid gate and the stream mean in its epilogue. Ported unchanged
+  as target `ggml-basalt-prefill-kernels` with the files its link needs (table below). The kernels hold n_embd and the
+  rank as constants of the pack shapes in `shape.hpp`, chosen before each launch through `active_shape_index_ref()`
+  (from the fork's `glue/qwen4exp_shape.cu`, compiled in the C++20 target: `shape.hpp` does not build as C++17).
+  The glue: a second form of the fork's fused read, `ggml_hc_mix_bf16` (op param 4 = 1): its F32 result holds R' in
+  BF16 (two values a slot), then mixed and inject in F32; a chain's first read takes the F32 residual (Basalt's
+  `to_bf16` narrows it into the result), each later read is a view of that result and runs in place on its BF16
+  plane, as Basalt's does on its residual buffer (`ggml/src/ggml-cuda/basalt-hc.cu`, `hc_prompt_run`). The block
+  output goes to BF16 with a cast (Basalt's projections write it in BF16). The graph (`src/models/qwen4exp.cpp`)
+  takes the form for a read of more than 512 tokens with an inject matrix when the context's probe found the device
+  takes it (`fused_hc_mix_bf16`, probed at 513 tokens a sequence; the device takes it only with the switch on); the
+  decode window and the head keep the F32 form. Whatever reads the streams themselves (a control vector, PLE, a
+  layer tap, the layer-major boundary, h_nextn, the head) reads them after `hc_flush`, which ends a chain in F32;
+  the DFlash2 block tap copies its plane, which the next read overwrites. The CPU reference
+  (`ggml_compute_forward_hc_mix_bf16`) follows the same roundings; `test-hc-mix` checks it against the unfused ops,
+  the in-place chain against separate reads, and with the switch on the card against the CPU.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/models/qwen4exp/prefill/kernels.hpp` | `include/basalt/models/qwen4exp/prefill/kernels.hpp` | none |
+| `src/models/qwen4exp/prefill/kernels.cu` | `src/models/qwen4exp/prefill/kernels.cu` | none |
+| `src/models/qwen4exp/prefill/kernels_body.inc` | `src/models/qwen4exp/prefill/kernels_body.inc` | none |
+| `include/basalt/models/qwen4exp/kernels/mrope.hpp` | `include/basalt/models/qwen4exp/kernels/mrope.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/router_top10.hpp` | `include/basalt/models/qwen4exp/kernels/router_top10.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp` | `include/basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/rope_scaling.hpp` | `include/basalt/models/qwen4exp/kernels/rope_scaling.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/native_rope.hpp` | `include/basalt/models/qwen4exp/kernels/native_rope.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/qsa_seg.hpp` | `include/basalt/models/qwen4exp/kernels/qsa_seg.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp` | `include/basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp` | none |
+| `src/models/qwen4exp/kernels/native_rope.cu` | `src/models/qwen4exp/kernels/native_rope.cu` | none |
+| `src/models/qwen4exp/kernels/router_top10.cu` | `src/models/qwen4exp/kernels/router_top10.cu` | none |
+| `src/models/qwen4exp/kernels/smem_opt_in.cuh` | `src/models/qwen4exp/kernels/smem_opt_in.cuh` | none |
+| `src/models/qwen4exp/kernels/native_qsa_indexer.cu` | `src/models/qwen4exp/kernels/native_qsa_indexer.cu` | none |
+| `src/models/qwen4exp/kernels/native_qsa_indexer_body.inc` | `src/models/qwen4exp/kernels/native_qsa_indexer_body.inc` | none |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -627,7 +668,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -727,5 +768,6 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_init` | `ggml_cuda_basalt_sw_announce(device)` | round L's switches print their decision at load |
 | `ggml/src/ggml-cuda/basalt-dense.cu` | `ggml_cuda_basalt_dense` | `basalt_q8_prompt(ctx` | row 1: a prompt's I8 projections on Basalt's per-32 Q8 GEMM (`q8prompt`, opt-in) |
 | `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | `ggml_cuda_compute_forward` (`GGML_OP_FLASH_ATTN_EXT`), the targets | `ggml_cuda_basalt_qsa_attn(ctx, dst)`, `ggml-basalt-prompt-union` | row 2: a QSA selection's prompt attention on Basalt's block-union kernel (`qsaunion`, opt-in) |
+| `ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cpu/ops.cpp`, `ggml/src/ggml-cuda/basalt/CMakeLists.txt`, `src/llama-graph.h`, `src/llama-cparams.h`, `src/llama-context.cpp`, `src/models/qwen4exp.cpp` | `ggml_hc_mix_bf16`, `ggml_compute_forward_hc_mix`, the targets, the fused op ids, the cparams, `resolve_fused_ops`, `build_hc_mix_fused` and `hc_flush` | `ggml_hc_mix_bf16(`, `ggml-basalt-prefill-kernels`, `LLM_FUSED_OP_HC_MIX_BF16`, `fused_hc_mix_bf16`, `llm_fused_op_hc_mix_bf16_probe` | row 3: a prompt's hyper-connection reads with the residual in BF16 on Basalt's prompt-chunk kernels (`hcprompt`, opt-in) |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.

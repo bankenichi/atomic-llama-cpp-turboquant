@@ -12570,10 +12570,135 @@ static void ggml_compute_forward_hc_mix_f32(
     }
 }
 
+// The read with the residual in BF16 (ggml_hc_mix_bf16): the arithmetic of Basalt's prompt chunk, written from its
+// kernels (src/models/qwen4exp/prefill/kernels_body.inc: hc_read_kernel<F8>, gr_silu_q_kernel<true>,
+// gr_up_mix_q_kernel<true>; src/kernels/cuda/fp8_gemm.cu: fp8_a8_gemm_f32; Basalt v0.7.2, MIT): the write and the norm
+// in f32 rounded where the kernels round (the residual to BF16 after the write), the sums in double, the row scales in
+// BF16 as the CUDA form reads them. In place when r is the residual plane of dst (each token's rows are read before
+// they are written, by the same thread).
+static void ggml_compute_forward_hc_mix_bf16(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * r      = dst->src[0];
+    const ggml_tensor * bo     = dst->src[1];
+    const ggml_tensor * inj    = dst->src[2];
+    const ggml_tensor * w_norm = dst->src[3];
+    const ggml_tensor * w_down = dst->src[4];
+    const ggml_tensor * s_down = dst->src[5];
+    const ggml_tensor * w_up   = dst->src[6];
+    const ggml_tensor * s_up   = dst->src[7];
+    const ggml_tensor * w_inj  = dst->src[8];
+
+    const int64_t H   = ggml_get_op_params_i32(dst, 1);
+    const int64_t hc  = ggml_get_op_params_i32(dst, 2);
+    const int64_t T   = ggml_get_op_params_i32(dst, 3);
+    const int64_t D   = hc*H;
+    const int64_t LR  = w_down->ne[1];
+    const float   eps = ggml_get_op_params_f32(dst, 0);
+
+    static const hc_mix_e4m3 e4m3;
+
+    ggml_bf16_t * out_r   = (ggml_bf16_t *) dst->data;
+    float       * out_mix = (float *) ((char *) dst->data + (size_t) T*D*sizeof(ggml_bf16_t));
+    float       * out_inj = out_mix + T*H;
+
+    const bool          r_f32 = r->type == GGML_TYPE_F32;
+    const float       * RF    = r_f32 ? (const float *) r->data : nullptr;
+    GGML_ASSERT(r_f32 || r->data == dst->data);
+    const ggml_bf16_t * BO    = bo  ? (const ggml_bf16_t *) bo->data : nullptr;
+    const float       * INJ   = inj ? (const float *) inj->data : nullptr;
+    const float       * WN    = (const float   *) w_norm->data;
+    const uint8_t     * WD    = (const uint8_t *) w_down->data;
+    const float       * SD    = (const float   *) s_down->data;
+    const uint8_t     * WU    = (const uint8_t *) w_up->data;
+    const float       * SU    = (const float   *) s_up->data;
+    const ggml_bf16_t * WI    = (const ggml_bf16_t *) w_inj->data;
+
+    const auto bf16r = [](float x) { return GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(x)); };
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    std::vector<float>  z(D), rs(hc);
+    std::vector<double> xq(D), lo(LR);
+
+    for (int64_t t = ith; t < T; t += nth) {
+        // the previous half's write, rounded to BF16 and stored, and the stream norms
+        for (int64_t c = 0; c < hc; ++c) {
+            const float sc = BO ? 2.0f/(1.0f + expf(-INJ[t*hc + c] / (float) hc)) : 0.0f;
+            double ss = 0;
+            for (int64_t d = 0; d < H; ++d) {
+                const int64_t i = (t*hc + c)*H + d;
+                float v = r_f32 ? bf16r(RF[i]) : GGML_BF16_TO_FP32(out_r[i]);
+                if (BO) {
+                    v = bf16r(fmaf(GGML_BF16_TO_FP32(BO[t*H + d]), sc, v));
+                }
+                out_r[i] = GGML_FP32_TO_BF16(v);
+                z[c*H + d] = v;
+                ss += (double) v*v;
+            }
+            rs[c] = 1.0f / sqrtf((float) (ss / H) + eps);
+        }
+        // the normed rows (f32), their amax and the inject logits (raw)
+        float amax = 0.0f;
+        for (int64_t c = 0; c < hc; ++c) {
+            for (int64_t d = 0; d < H; ++d) {
+                z[c*H + d] = z[c*H + d] * rs[c] * WN[c*H + d];
+                amax = std::max(amax, fabsf(z[c*H + d]));
+            }
+        }
+        for (int64_t j = 0; j < hc; ++j) {
+            double a = 0;
+            for (int64_t k = 0; k < D; ++k) {
+                a += (double) z[k] * (double) GGML_BF16_TO_FP32(WI[j*D + k]);
+            }
+            out_inj[t*hc + j] = (float) a;
+        }
+        // the normed rows in E4M3 under one scale a token, the down product, its SiLU, the rank vector in E4M3
+        const double xs = amax > 0.0f ? (double) (amax / 448.0f) : 0.0;
+        for (int64_t k = 0; k < D; ++k) {
+            xq[k] = xs > 0 ? e4m3.round(z[k] / xs) : 0;
+        }
+        double lmax = 0;
+        for (int64_t row = 0; row < LR; ++row) {
+            double acc = 0;
+            for (int64_t k = 0; k < D; ++k) {
+                acc += xq[k] * (double) ggml_f8_e4m3_to_fp32(WD[row*D + k]);
+            }
+            const double x = acc * xs * (double) bf16r(SD[row]) / (double) hc;
+            lo[row] = x / (1.0 + std::exp(-x));
+            lmax = std::max(lmax, std::fabs(lo[row]));
+        }
+        const double ls = lmax / 448;
+        for (int64_t k = 0; k < LR; ++k) {
+            lo[k] = ls > 0 ? e4m3.round(lo[k] / ls) : 0;
+        }
+        // the up product, the gate and the stream mean over the normed rows
+        for (int64_t d = 0; d < H; ++d) {
+            double m = 0;
+            for (int64_t c = 0; c < hc; ++c) {
+                const int64_t n = c*H + d;
+                double g = 0;
+                for (int64_t k = 0; k < LR; ++k) {
+                    g += lo[k] * (double) ggml_f8_e4m3_to_fp32(WU[n*LR + k]);
+                }
+                g *= ls * (double) bf16r(SU[n]);
+                m += (double) z[n] * hc_mix_sigmoid(g);
+            }
+            out_mix[t*H + d] = (float) (m / (double) hc);
+        }
+    }
+}
+
 void ggml_compute_forward_hc_mix(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
+
+    if (ggml_get_op_params_i32(dst, 4) == 1) {
+        ggml_compute_forward_hc_mix_bf16(params, dst);
+        return;
+    }
 
     switch (src0->type) {
         case GGML_TYPE_F32:
