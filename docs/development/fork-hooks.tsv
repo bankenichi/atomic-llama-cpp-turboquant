@@ -784,3 +784,8 @@ q8prompt	ggml/src/ggml-cuda/basalt-wgemm.cu	k_basalt_sw	"q8prompt"	1	required	th
 q8prompt	ggml/src/ggml-cuda/basalt-dense.cu	ggml_cuda_basalt_dense	basalt_q8_prompt\(ctx	1	required	a prompt's I8 projections on Basalt's per-32 Q8 GEMM
 q8prompt	ggml/src/ggml-cuda/basalt-dense.cu	basalt_q8_prompt	q8p::gemm\(	1	required	the product
 q8prompt	ggml/src/ggml-cuda/basalt-dense.cu	basalt_q8_prompt	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_Q8PROMPT	1	required	the use counter
+qsaunion	ggml/src/ggml-cuda/basalt-wgemm.cu	k_basalt_sw	"qsaunion"	1	required	the switch's name
+qsaunion	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml_cuda_basalt_qsa_attn\(ctx, dst\)	1	required	a QSA selection's prompt attention on Basalt's block-union kernel
+qsaunion	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml-basalt-prompt-union\)	1	required	the union kernel's target linked into ggml-cuda
+qsaunion	ggml/src/ggml-cuda/basalt-qsa.cu	ggml_cuda_basalt_qsa_attn	bk::qsa_prompt_attn_union\(	1	required	the kernel
+qsaunion	ggml/src/ggml-cuda/basalt-qsa.cu	ggml_cuda_basalt_qsa_attn	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_QSAUNION	1	required	the use counter

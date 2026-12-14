@@ -29,8 +29,14 @@ void ggml_cuda_basalt_log_once(const char * name, const char * fmt, ...);
 // 1st, 2nd, 4th, 8th ... use (a server's log shows the count without a clean exit) and the totals at exit.
 enum ggml_cuda_basalt_sw {
     GGML_CUDA_BASALT_SW_Q8PROMPT, // row 1: the int8 projections of a prompt on Basalt's per-32 Q8 GEMM
+    GGML_CUDA_BASALT_SW_QSAUNION, // row 2: QSA prompt attention on Basalt's block-union kernel (basalt-qsa.cu)
     GGML_CUDA_BASALT_SW_COUNT,
 };
+
+// Round L, row 2 (basalt-qsa.cu): a FLASH_ATTN_EXT whose mask is a QSA selection (a TOP_K_MASK over a zero mask) on
+// Basalt's block-union prompt attention, when qsaunion is on and the node has the kernel's shapes. False: the node is
+// not taken (nothing launched) and ggml-cuda's FlashAttention runs it.
+bool ggml_cuda_basalt_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_basalt_sw_on(int cc, ggml_cuda_basalt_sw sw);
 

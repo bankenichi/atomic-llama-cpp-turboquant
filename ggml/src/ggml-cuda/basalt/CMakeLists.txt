@@ -143,9 +143,15 @@ ggml_basalt_target(ggml-basalt-prefill-q8 "${_basalt_arch_a}" src/prefill/q8_gem
 ggml_basalt_target(ggml-basalt-hc-fp8-mix "${_basalt_arch_a}" src/models/qwen4exp/kernels/hc_fp8_mix.cu)
 target_link_libraries(ggml-basalt-hc-fp8-mix PUBLIC ggml-basalt-fp8-tma ggml-basalt-kernels)
 
+# Round L, row 2: Basalt's QSA prompt attention for 16 query heads over 2 KV heads, the block-union kernel with its
+# split-D fallback (Basalt builds it in model_qwen4exp_kernels, the plain capability); the CUDA form of the QSA
+# FLASH_ATTN_EXT node behind the opt-in qsaunion (basalt-qsa.cu)
+ggml_basalt_target(ggml-basalt-prompt-union "${_basalt_arch}" src/models/qwen4exp/kernels/qsa_prompt_union.cu)
+
 set(_basalt_targets ggml-basalt-core-glue ggml-basalt-kernels ggml-basalt-kernels-tile ggml-basalt-mmq
     ggml-basalt-prefill-fp8 ggml-basalt-fp8-tma ggml-basalt-window-gemm ggml-basalt-prefill-fp4
-    ggml-basalt-prefill-mxfp8 ggml-basalt-prefill-i8 ggml-basalt-prefill-q8 ggml-basalt-hc-fp8-mix)
+    ggml-basalt-prefill-mxfp8 ggml-basalt-prefill-i8 ggml-basalt-prefill-q8 ggml-basalt-hc-fp8-mix
+    ggml-basalt-prompt-union)
 
 # Round K, design b, compiled only until its glue and its run on the card: Basalt's QSA prompt attention, whose KV_MODE 4
 # reads q4_0 K and V blocks as exact int8 codes with each block's scale applied in FP32 (Basalt builds it for the

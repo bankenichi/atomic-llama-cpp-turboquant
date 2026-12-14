@@ -3132,6 +3132,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_argsort(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
+            // round L row 2: a QSA selection's prompt attention on Basalt's block-union kernel (opt-in qsaunion)
+            if (ggml_cuda_basalt_qsa_attn(ctx, dst)) {
+                break;
+            }
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS:

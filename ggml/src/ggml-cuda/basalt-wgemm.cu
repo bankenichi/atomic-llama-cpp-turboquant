@@ -83,6 +83,8 @@ struct basalt_sw_def {
 static const basalt_sw_def k_basalt_sw[GGML_CUDA_BASALT_SW_COUNT] = {
     { "q8prompt", "the I8 projections of 17 columns or more on Basalt's per-32 Q8 prompt GEMM (prefill/q8_gemm.cu), "
                   "dense_sk otherwise", "columns" },
+    { "qsaunion", "the QSA attention of 17 queries or more on Basalt's block-union prompt kernel with its split-D "
+                  "fallback (qsa_prompt_union.cu), FlashAttention otherwise", "queries" },
 };
 
 static std::atomic<uint64_t> g_basalt_sw_uses[GGML_CUDA_BASALT_SW_COUNT];

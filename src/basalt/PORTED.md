@@ -603,6 +603,22 @@ decision of each switch the variable names (ON, or OFF with the reason), and eac
   `q8::quantize`, the codes read in place, the weight's block scales written per call as the row's scale. The FP16
   plane holds the scale times 2^12 and the activation scales carry 2^-12, so FP16's 11 bits cover row scales from
   1.5e-8 to 16.
+- Row 2, the attention (`qsaunion`): Basalt's prompt path runs a QSA layer of 16 query heads over 2 KV heads on its
+  block-union kernel (`src/models/qwen4exp/kernels/qsa_prompt_union.cu`, adapted by Basalt from NInfer, Apache-2.0,
+  credited in Basalt's THIRD_PARTY_LICENSES; `models/qwen4exp/prefill/qsa.cpp`): eight adjacent queries share one CTA
+  per KV head that walks the union of their selected 4-cell blocks once, and a tile whose union passes 1,280 blocks
+  takes the split-D kernel per query. Ported unchanged as target `ggml-basalt-prompt-union` (table below). The glue
+  (`ggml/src/ggml-cuda/basalt-qsa.cu`) takes a `FLASH_ATTN_EXT` whose mask is a `TOP_K_MASK` over a zero mask (the
+  fork's QSA selection) at Basalt's shapes, builds each query's cells in ascending order from `TOP_K_MASK`'s own
+  inputs with its rules (Basalt's `ids` and `steps`), maps a cell to its K/V row with the identity page table at page
+  size 1, and gives the kernel FP16 rows: an F16 cache in place, a quantized cache through ggml-cuda's FP16 converter
+  (the pass ggml-cuda's FlashAttention makes for it today). Basalt's INT8 mode reads its own int8 layout (an FP16
+  scale per 64 values), not q8_0's 34-byte blocks, so it is not used; the kernel writes FLASH_ATTN_EXT's FP32 rows
+  (its ungated form), and the gate and the o-projection stay ggml nodes.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `src/models/qwen4exp/kernels/qsa_prompt_union.cu` | `src/models/qwen4exp/kernels/qsa_prompt_union.cu` | none |
 
 ## Hooks in upstream-owned files
 
@@ -611,7 +627,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -710,5 +726,6 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `common/arg.cpp`, `common/common.cpp`, `common/common.h`, `tests/CMakeLists.txt` | the options, the cparams, the test list | `--ubatch-fit-cells`, `test-ubatch-fit` | the switch and its CPU test |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_backend_cuda_init` | `ggml_cuda_basalt_sw_announce(device)` | round L's switches print their decision at load |
 | `ggml/src/ggml-cuda/basalt-dense.cu` | `ggml_cuda_basalt_dense` | `basalt_q8_prompt(ctx` | row 1: a prompt's I8 projections on Basalt's per-32 Q8 GEMM (`q8prompt`, opt-in) |
+| `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | `ggml_cuda_compute_forward` (`GGML_OP_FLASH_ATTN_EXT`), the targets | `ggml_cuda_basalt_qsa_attn(ctx, dst)`, `ggml-basalt-prompt-union` | row 2: a QSA selection's prompt attention on Basalt's block-union kernel (`qsaunion`, opt-in) |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.
