@@ -1176,7 +1176,52 @@ layers' uncached experts again; row 4b is the layer-major order with one upload 
 
 Basalt runs every piece of a prompt chunk through one layer before the next (`stream_all`), so each layer's experts cross the link once a chunk. The fork ran each 4,096-token piece through all 40 layers and uploaded a layer's uncached experts again for every piece (307 ms a 16k prompt after row 4a). With `LLAMA_PROMPT_LAYER_MAJOR=g` a batch of P pieces runs the layers in groups of g over every piece: group 0 applies each piece's memory slot and saves the placement, the later groups return to it, the residual rows cross groups in a boundary tensor of [width, n_ubatch, P] F32 lent from the cache slots below the ring (32 KiB a token on the pack, 4 x 2,048 F32), and the last group runs in `decode`'s loop with the outputs. The ring holds 2g entries; a group's experts are uploaded once and the later pieces reuse its tickets. The server's checkpoint cuts split a 16k prompt into calls of 12,313 + 4,096 + 4 tokens, so the row uses `-b 16384` (the first call in 4 pieces).
 
-Status: coded, opt-in, built; its run on the card is owed (the card is in use, 2026-12-14). The job measures the KLD against the piece order (expected 0) and 16k first, 16k warm and 64k for g = 2 and 4 against the piece order, twice each.
+Status (2026-12-14): **UNMEASURED on the pack.** The first card job (build 313fa906e, `k3_rows`) never ran the order.
+The context's gate took the order only for a qwen4exp model without per-layer embeddings (`ple_n_heads == 0`); the
+Swift pack has them, so the context left it off without a word. The MoE cache read `LLAMA_PROMPT_LAYER_MAJOR` itself
+and widened its ring to 2g entries for every batch. So the lm2 and lm4 arms ran the piece order with a ring of 4 and
+8 entries, and their KLD of 0 compared the piece order with itself. Their numbers are the cost of a wider ring in the
+piece order, not the order's: against the default ring of 2 (16k warm 7,795 / 7,743 tok/s, 64k 5,896 / 5,868), a ring
+of 4 gave 7,387 / 7,422 and 5,700 / 5,700 (-5 % and -3 %), a ring of 8 7,040 and 5,528 (-9.5 % and -6 %); the first
+16k request was within noise (5,578 / 5,475 against 5,548 / 5,551).
+
+The fix (f8fed32c6):
+
+- **Per-layer embeddings.** The block's input is built in the group whose range holds its layer. Its n-gram ids are
+  read from the cells by position, and group 0 places every piece before a later group runs; the conv history is in
+  each piece's replayed recurrent state. The whole-stack assert is gone.
+- **A structural gate.** `llama_model::supports_layer_range()` (qwen4exp, qwen35moe) and
+  `llama_memory_i::supports_replay()` (a KV cache without the exact tail, the recurrent memory, the hybrids with and
+  without the indexer cache), not the architecture.
+- **One owner.** The context decides at load (a target context, the two capabilities, a MoE cache with prefill
+  streaming, g below the layer count) and passes g to the cache. The cache makes its streamer and slot maps for 2g
+  ring entries, lends 2g only inside a layer-major batch, and the default 2 for every other batch, a batch that falls
+  back to the piece order included. It reads no environment variable for it.
+- **Engagement on stderr.** At load, `layer-major prompt order ON` or `OFF (...)` with the test that turned it off.
+  Each layer-major batch prints `layer-major batch N: P pieces ...`, the first piece-order fallback of each reason is
+  logged, and the counters print at exit. With `LLAMA_HOST_TIMING=1`, the prefill streaming's GiB uploaded and copied
+  from cached slots print after every prompt, so a killed server still shows them. The bench harness fails an `lm*`
+  arm without a `layer-major batch` line.
+- **Found in review.** A boundary made again for a later batch could sit at the earlier tensor's address with other
+  slots, and a graph built for the earlier one would have been reused with views of the old rows. The boundary now
+  carries a generation in the graph parameters, and the cache keeps the same tensor while its slots and shape hold.
+  Also, inside a layer-major batch a graph without streamed layers (a GGUF model with some experts on the device) no
+  longer gives the lent slots, which hold the boundary, back.
+
+What g = 2 lends against the default: the piece order lends a ring of 2 layers, one being computed and one being
+uploaded. A layer-major group runs all P pieces over its g layers before the next group starts, so the group's experts
+stay resident for the whole group while the next group's uploads overlap it: two groups, 2g entries. At g = 2 that is
+4 x 256 = 1,024 slots against 512, plus the boundary below the ring (32 KiB a token, 512 MiB for a 16k batch).
+
+CPU check (the card hidden, 2026-12-14): `test-llama-archs --layer-major` (ctest `test-layer-major`) runs the order in
+its check mode (`LLAMA_PROMPT_LAYER_MAJOR_CHECK=1`: no streamed cache, the boundary a buffer of the context's) against
+the piece order. Models: the toy qwen4exp with its PLE block on layer 0 (the first group) and on layer 2 (a later
+group), and the toy qwen35moe; g = 1, 2, 3. Prompts of 128 and 96 tokens in pieces of 32, then one token. Every logit
+is equal (max |diff| 0) and both prompt batches count as layer-major: 9 of 9, on seeds 42 and 7.
+
+Owed on the card (pending list): KLD of g = 2 against the piece order's base with the engagement lines asserted, then
+one server each for the piece order and g = 2 on 16k, 16k and 64k with the card peak and the GiB uploaded per 16k
+prompt (the claim: 44.8 GB down to about 11 GB); g = 4 only if g = 2 gains.
 
 ### Round K3, prefill row 5: the prompt path warmed at load
 
@@ -1189,9 +1234,22 @@ shrinks by 256 (down to 1,024) until its cells fit beside the cache as it is and
 (Basalt's `slot_room_wanted`, here `llama_elastic_room_wanted`); then the slot's prompt is cleared, the elastic KV
 trimmed to its floor, the usage counts restored (`llama_moe_usage_save` / `_restore`) and the metrics reset.
 
-Status: coded, opt-in, built; its run on the card is owed (the card is in use, 2026-12-14). The job measures the best
-prefill row's 16k first and warm requests and 64k with and without the warm-up (ABAB, the load time it adds from the
-server's ready time), and the daily driver's conv row at 512k first against warm with and without it.
+Status (2026-12-14): measured, opt-in. Its first run crashed at load: the warm-up queued its prompts through
+`yield_to_queue`, which needs the server loop's worker thread, and the warm-up runs before `start_loop()`. Fixed in
+e31938efe (the queue runs the work in place while the warm-up runs). On the best prefill row (one server, `k3_one`,
+build e31938efe; engaged: `srv warm_prompt_: prompt path warmed by two internal prompts of 16385 and 8449 tokens (both
+read) in 5.4 s`):
+
+| Arm | 16k first | 16k warm | 64k | Ready |
+|---|---:|---:|---:|---:|
+| piece order, no warm-up (the layer-major job's pp arm, build 313fa906e, two servers) | 5,548 / 5,551 | 7,795 / 7,743 | 5,896 / 5,868 | 10.6 s |
+| `--prompt-warmup` | 6,355 | 7,659 | 5,829 | 16.6 s |
+
+The first 16k prompt gains 14.5 % (the 0.6 s of first-use costs above, paid at load); the warm requests are within
+2 %; the load takes 6 s more. The baseline is the morning's job on the build before (the warm-up fix touched only the
+server's queue), reused because the first-prompt difference is far above the 0.1 % spread of its two servers.
+Decision (2026-12-14): opt-in stays (6 s more load for the first prompt only); the single configuration's job reports
+it as its own column beside the row without it.
 
 Decision (2026-12-14): the warm-up's sizes follow the server's `n_batch` (Basalt's chunk), not Basalt's fixed 11,086 and
 8,705 tokens, so the second prompt exercises a partial batch on any configuration.
@@ -1219,7 +1277,7 @@ trace at the start of K2 unless the row says otherwise:
 | P5 | Attention (QSA) | ~340 ms | ~190 ms | **assessed, more than two hours, deferred behind P1 and decode** (2026-12-13). Basalt's prompt path for 16 query heads is `qsa_prompt_attn_union` (NInfer's block union, 1,002 lines): eight queries share a CTA that walks the union of their selected 4-cell blocks, reading per-query selected cell ids and the pools as INT8 codes with FP16 scales per 64 in separate arrays, or as FP16; it refuses Q8_0, Q4_0 and K8V5 pools. The best row's cache is q8_0 and the fork's selection is a mask (`top_k_mask`), so the shortest path is the kernel ported, a Q8_0 staging variant of its loads (fork-written: one F16 scale per 32 inside each 34-byte block, and `page_size` 1 maps the fork's `[cell][kv_head][256]` rows), the ids from `indexer_top_k` and the tail passed beside the mask, and a FlashAttention dispatch hook for the QSA node; design b's KV table after the first row runs |
 | P6 | Dense BF16 and its input converts | ~130 ms | ~8 ms | **not tried yet** (Qwen4 chain step: the converts, 74 ms) |
 | P7 | Hyper-connections and norms | ~410 ms | ~165 ms | **not tried yet** (Qwen4 chain step) |
-| P8 | Expert copies per 16k prompt (after step 4): 44.8 GB against 10.5 GB. Bus time at the fork's measured rate of 34.7 GB/s (44.8 GB in 1,292 ms of copies, of which 1,069 ms run under kernels and 223 ms do not; this row gave only the 223 ms before) | 1,292 ms | ~300 ms at the fork's rate (Basalt's own trace: 9.1 GiB in 413 ms, 23.7 GB/s) | **critical path** (design d): the copies alone are above the ~990 ms target, so once the kernels fall below ~1.3 s they bound the prompt. Cache side coded (the loan rules, opt-in `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the ring's lend, not measured); the chunk's buffers in lent slots (design d steps 2 and 3) not tried yet. **Row 4a done, default** (2026-12-14): the cached experts read in place, no D2D gather (-96 ms a warm 16k prompt, +4.5 %); the layer-major order (one upload an expert a prompt) is row 4b |
+| P8 | Expert copies per 16k prompt (after step 4): 44.8 GB against 10.5 GB. Bus time at the fork's measured rate of 34.7 GB/s (44.8 GB in 1,292 ms of copies, of which 1,069 ms run under kernels and 223 ms do not; this row gave only the 223 ms before) | 1,292 ms | ~300 ms at the fork's rate (Basalt's own trace: 9.1 GiB in 413 ms, 23.7 GB/s) | **critical path** (design d): the copies alone are above the ~990 ms target, so once the kernels fall below ~1.3 s they bound the prompt. Cache side coded (the loan rules, opt-in `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the ring's lend, not measured); the chunk's buffers in lent slots (design d steps 2 and 3) not tried yet. **Row 4a done, default** (2026-12-14): the cached experts read in place, no D2D gather (-96 ms a warm 16k prompt, +4.5 %); the layer-major order (one upload an expert a prompt) is row 4b, **UNMEASURED** (2026-12-14): its first job never engaged it (the context's gate excluded models with per-layer embeddings; the "lm" arms were the piece order with a wider ring, -5 % / -9.5 %); fixed in f8fed32c6 and checked bit for bit on the CPU, the card run is pending |
 | P9 | GPU idle after step 4: host work outside CUDA calls 113, waits on the ring's copies 75, stream synchronizations 53, host registration inside the prompt 24, launch calls 20, copy calls 12 | 279 ms | ~0 | **not tried yet** (the scheduler step; design a: step 2 is P14 and the 53 ms of synchronizations). The 113 ms are split by phase with `LLAMA_HOST_TIMING=1` (coded, opt-in, not measured: batch preparation, graph build, the scheduler's reset and allocation, inputs, compute call, outputs; "P9's host work, split by phase" in design a); the change goes to the largest part once measured |
 | P10 | Launches (after step 4) | 19,850 | 6,643 | tracked per step (fused chains remove launches) |
 | P11 | Kernel concurrency | none | ~20 ms of 866 | measured: Basalt runs its prompt kernels on one stream; only small expert and commit kernels of other streams run beside them. Its overlap is the expert copies on their own stream (9.1 GiB, 413 ms), which the fork's stream ring already does |
@@ -2267,6 +2325,61 @@ The daily configuration's prompts (`-b 2048 -ub 512`) never stream (the stream-a
 takes 84.7 s against Basalt's 3.77 s. Measured on build 313fa906e (job outputs `rb_rows2`; the hit rates re-parsed
 from the servers' logs, the run's parser read the admissions line, which the adaptive tier leaves at 0).
 
+**The MTP head's KV did not join the manager (fixed in 72706e486).** The join looked up the target through
+`cparams.ctx_other`, which an MTP context drops. The head's KV then had a manager of its own with no cache to take VRAM
+from. On every long prompt its grow was refused, the draft was turned off for that request, and the next request
+rebuilt its whole prompt to resynchronize the two contexts. The growth row above ran with that fault. The peer now
+comes from the caller's `ctx_other`. Second run, build e31938efe, the daily configuration at 512k, the same
+conversation: ready in 12.6 s, peak 15,487 MiB with 772 MiB desktop; the draft is never turned off (0 in every turn),
+the prompt is rebuilt once (the first request only), and no grow is refused.
+
+| Turn (prompt tokens) | Decode tok/s | Time to first token | Hit rate | Draft tokens a step | Before the fix |
+|---|---:|---:|---:|---:|---:|
+| 0k (38) | 166.2 | 0.88 s | 93.1 % | 2.50 | 170.1 |
+| 16k (16,447) | 169.2 | 21.5 s | 96.4 % | 2.49 | 159.0 |
+| 40k (25,092) | 160.6 | 32.0 s | 94.6 % | 2.43 | 112.4 (25k) |
+| 64k (25,092) | 141.6 | 34.2 s | 97.1 % | 2.20 | 103.7 |
+| 96k (33,284) | 131.4 | 47.8 s | 96.1 % | 2.27 | 98.6 |
+| 128k (33,284) | 113.5 | 50.9 s | 93.9 % | 2.18 | 91.5 |
+| 160k (33,284) | 112.8 | 54.0 s | 88.4 % | 2.43 | 89.1 |
+| after compression, two requests | 191.7 / 194.4 | 1.10 / 0.09 s | 92.7 / 93.7 % | 2.67 / 2.57 | 192.4 / 201.6 |
+
+Decode gains 6 to 43 % from 16k on (the most at 40k to 64k, where the draft used to be off). A turn's new prompt runs
+at about 615 to 780 tok/s, as before: the daily configuration's prompts do not stream.
+
+### Round B: the single configuration, and what blocks it
+
+The owner's target is one command line: the daily configuration's decode and the prefill row's prompts, with the
+elastic KV at 512k. Run on the card (2026-12-14, build e31938efe): the daily configuration plus `-b 16384 -ub 4096
+--moe-stream` (`one4096`), and the same with `-ub 2048` (`one2048`).
+
+| Arm | conv first / warm | 16k first / warm | 64k | Card peak | Cache slots after load |
+|---|---:|---:|---|---:|---:|
+| daily configuration (above) | 202.2 / 211.9 tok/s | about 780 tok/s | 84.7 s | 15,128 MiB | 5,031 of 7,109 |
+| `one4096` | 108.7 / 117.0 tok/s | 2,673 / 3,442 tok/s | refused (34 grows refused) | 15,837 MiB | 1,212 |
+| `one2048` | 105.5 / 115.4 tok/s | 3,282 / 3,672 tok/s | refused (30 grows refused) | 14,948 MiB | 4,067, then 1,212 after the draft |
+
+Neither arm is usable: decode halves (the cache holds 1,212 slots, about 17 %, against 5,031), and a 64k prompt cannot
+grow the KV. Three blockers, read from the load and the refusals:
+
+1. **The target's compute buffers are sized for the whole `-c`.** The graph is reserved at load with every cell of
+   the 512k context (`llama_kv_cache_context(kv)` sets `n_kv = get_size()`), and the buffer grows with
+   `n_ctx x n_ubatch`: the F16 attention mask alone is 524,288 x 4,096 x 2 bytes = 4 GiB at ub 4096 (computed from the
+   code; the server log hides the buffer sizes). The elastic KV backs 32,768 cells at load. Removal: reserve the prompt graph for the backed cells and re-reserve when
+   the KV grows (the elastic manager already calls back on every grow), and lend the prompt-sized part from the MoE
+   cache's slots only while a prompt runs, as the layer-major boundary is lent.
+2. **The MTP head reserves its graph at the target's ubatch.** About 1.2 GB at ub 512 (5,739 to 5,031 slots) and
+   4.8 GB at ub 2048 (4,067 to 1,212). The head drafts at most `n_draft + 1` tokens a step and replays the prompt's
+   hidden states in the target's ubatches. Removal: cap the head's ubatch for the reserve and split the prompt replay
+   into ubatches of that size.
+3. **The stream floor stops the KV from growing.** With `-b 16384` a prompt chunk needs 896 slots for streaming. With
+   the cache at 1,212 slots and the reserve spent, every grow of the KV past 34,560 cells would take the cache below
+   that floor, so it is refused. This blocker goes away once 1 and 2 return their VRAM to the cache: at the daily
+   configuration's 5,031 slots, the grow to 64k (about 300 MiB of KV) leaves the cache far above 896.
+
+Next: blockers 1 and 2 in code, checked on the CPU backend (the reserved sizes at the backed cells, the logits equal
+before and after a re-reserve). The card job measures the single-configuration row first, then the split rows.
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see
@@ -2296,6 +2409,31 @@ Rules for the agent's runs, recorded as they were set (2026-12-14):
   when the expected difference is far above the build-to-build spread, and ABAB runs only for gains within a few %.
 - One job serves several rows: one baseline arm, then one arm per change (a second pass only for arms within 5 % of
   it), KLD bases kept on disk under a name of their settings and build, and the free figures recorded in every run.
+- Every opt-in switch says on stderr that it ran, since a server's log hides the library's info lines. It prints its
+  decision at load (ON, or OFF with the test that turned it off) and a line per use where a batch can still fall back.
+  The job asserts the line for every arm that sets the switch and fails the arm without it (`k3_bench --engaged`;
+  `lm*` arms need `layer-major batch N:`). A number from an arm whose switch is not shown engaged is not reported. One
+  owner per switch: the component that decides tells the others, and no second reader of the same variable
+  reconfigures anything (2026-12-14).
+- While the card is the owner's: builds and CPU tests on the E-cores only (logical CPUs 16-31, below-normal priority,
+  `-j 6`), the CUDA devices hidden and `nvidia-smi` polled during each test (2026-12-14).
+
+Opt-in rows recorded before the rule, checked for the same fault (2026-12-14):
+
+- P14 (`GGML_SCHED_HOST_UPLOAD_BATCH=3`, "measured, no gain"): **not shown**. The level printed nothing, and its KLD of
+  0 and its gap under 1 % cannot tell whether it ran. Now the level and its first use print on stderr
+  (`ggml_backend_sched: host upload level 3 engaged: ...`, 9b8116752); its arm is in the pending job against the same
+  baseline, with that line asserted. Its state is unverified until then.
+- Row 4a (the in-place read, a gain, now the default): **engaged in its KLD run**
+  (`ggml_cuda_basalt: a4x2prompt-in-place: moe_fp4 reads the NVFP4 experts in place from 4739 slots of a bank through
+  the slot map of 256 experts, 4096 tokens`), **not shown in its four server arms** (the cache's decision was an info
+  line and the kernels' once-lines were off). Its decision is now on stderr; the pending job's baseline arm asserts it
+  and the kernel's line.
+- V1 (`LLAMA_GDN_BASALT=1`, opt-in for its KLD): **engaged** in every "on" arm and in no "off" arm, in the ABBA
+  servers and the KLD runs (`ggml_cuda_basalt: gdnwindow: dec_gdn_rec runs gdn_window-0: 2 tokens a row, 1 rows, 32
+  value heads, sigmoid gate, kept pending`). Its decision line is now on stderr too.
+- `--prompt-warmup`: **engaged** (`srv warm_prompt_: prompt path warmed by two internal prompts of 16385 and 8449
+  tokens (both read) in 5.4 s`).
 
 Slips, with their count:
 
@@ -2303,8 +2441,14 @@ Slips, with their count:
   cudart and cuBLAS (four runs the first time, one the second); on 2026-12-14 a CUDA-linked test was started twice
   under ctest without the toolkit's bin folder on PATH, and four "System Error ... was not found" dialogs reached the
   desktop. Fixed by the launcher above.
-- Python read from standard input against the rule (`python -`): 3, none ran anything (the third had an empty
-  script).
+- Python read from standard input against the rule (`python -`): 4, none ran anything (the third had an empty
+  script; the fourth, 2026-12-14, also empty, hung on its interpreter and was stopped).
+- An opt-in switch measured while it never ran: 1. Row 4b's first job (its lm2 and lm4 arms and their KLD of 0) ran
+  the piece order. The context's gate excluded models with per-layer embeddings without a line, and the MoE cache read
+  the switch's variable on its own and widened its ring, so the arms measured the piece order with a wider ring and the
+  KLD compared the piece order with itself. The switch had two owners and no engagement line. Fixed by one owner (the
+  context), the stderr lines and the harness assertion above (f8fed32c6); the rows before it were checked for the same
+  fault (the list above).
 
 ## Reviews
 
