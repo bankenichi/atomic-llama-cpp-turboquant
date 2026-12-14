@@ -16,6 +16,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -159,6 +160,19 @@ public:
         }
         act_stride = (act_stride + 63)/64*64;
         act = (uint8_t *) basalt::platform::alloc_aligned(act_stride*max_tokens, 64);
+
+        // Basalt's startup (program/cli/startup.cpp): the CPU expert pool keeps its speed while the window is in the
+        // background; Windows otherwise lowers the process's quality of service and a hybrid CPU keeps the workers on
+        // its efficiency cores. Off unless LLAMA_MOE_HOST_FULL_SPEED=1: on the card (round K3, ledger row D3) it changed
+        // nothing (ABBA 13.65 and 13.77 ms a step on, 13.55 and 13.21 off), and Basalt's own serve mode does not call it.
+        static const bool full_speed = [] {
+            const char * e = getenv("LLAMA_MOE_HOST_FULL_SPEED");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (full_speed && !basalt::platform::keep_full_speed()) {
+            LLAMA_LOG_WARN("%s: hosted MoE: full-speed scheduling refused: decode slows while the window is in the "
+                "background\n", __func__);
+        }
 
         const bkc::PoolAffinity affinity = bkc::PoolAffinity::All;
         pool = std::make_unique<bkc::ExpertPool>(bkc::start_pool_workers(0, false, affinity), affinity);
