@@ -383,6 +383,19 @@ includes that K0 did not bring. Compiled only, as target `ggml-basalt-prompt-att
 | `include/basalt/models/qwen4exp/kernels/kv_stream.hpp` | `include/basalt/models/qwen4exp/kernels/kv_stream.hpp` | none |
 | `include/basalt/models/qwen4exp/shape.hpp` | `include/basalt/models/qwen4exp/shape.hpp` | none |
 
+Round K, design f, Basalt's hyper-connection read of verify windows (`hc_fp8_mix_read`: NInfer's FP8 gated-residual
+chain at the 2048-wide shape, R and the block output in FP32, a separate `R_out`, the inject coefficients raw), with the
+headers it includes that earlier rounds did not bring. Compiled as target `ggml-basalt-hc-fp8-mix` (Basalt's
+`model_qwen4exp_hc_fp8_mix`: the arch-specific architecture, linking the FP8 TMA target and, for
+`native_quantize_q8_1`, the kernels target); the link check takes it.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `src/models/qwen4exp/kernels/hc_fp8_mix.cu` | `src/models/qwen4exp/kernels/hc_fp8_mix.cu` | none |
+| `src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp` | `src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp` | `include/basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/hc_fused.hpp` | `include/basalt/models/qwen4exp/kernels/hc_fused.hpp` | none |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call

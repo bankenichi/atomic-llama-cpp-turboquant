@@ -1596,6 +1596,71 @@ Order: (1) first, since it alone removes the per-draft launches; (2) once (1) is
   against the verify step. If the per-draft host cost is a small part of the cycle, the next step is (2), the
   device-side stop, on the `qwen35` chain first.
 
+#### f. The hyper-connection read (P7, P3's activation quantization, P6)
+
+**What runs today.** The 16k prompt after step 4 (the P13 trace, build ecad17894 with `fp8prompt` the default): per
+half-layer the hyper-connection read is `dsv4_hc_post` (the previous half's write), `rms_norm` with the gain, the FP8
+products of `hc_*_down` (8,192 into 256) and `hc_*_up` (256 into 8,192), each with its activation pass, the BF16
+product of `hc_*_inject` (8,192 into 4) after an F32-to-BF16 convert of the normalized rows, then `dsv4_hc_pre`
+(gate and mean). In kernels: `dsv4_hc_post` 124 ms, `dsv4_hc_pre` 114, `rms_norm` 109, `convert_unary_cont_vec4`
+107, Basalt's FP8 product (`gemm_kernel`) 99 and its activation pass (`quantize_kernel`) 68, cuBLAS BF16 (`Kernel2`)
+55: about 650 ms of the prompt's 2,566 ms of kernels (all 790 FP8 products of the prompt are the hc down and up; the
+converts and the BF16 GEMM are mostly the inject product). Every pass reads or writes the [8,192 x T] F32 rows (128 MiB
+a pass at 4,096 tokens), about ten passes a half.
+
+**Basalt.** Two forms of the same read. (1) The prompt chunk (`src/models/qwen4exp/prefill/kernels_body.inc`,
+`hc_read_f8`, then `fp8_a8_gemm_f32` and `gr_up_mix_f8`): one CTA a token does the previous half's write, the stream
+norms, the inject dots and the E4M3 image in one pass, with the residual R in **BF16** inside a chunk (`state.hpp`:
+FP32 only between chunks) and the block output in BF16. (2) Verify windows of up to 512 tokens
+(`src/models/qwen4exp/kernels/hc_fp8_mix.cu`, NInfer's FP8 gated-residual chain): the combine with the norms, the E4M3
+codes (one scale per 512 values of a stream row) and the inject dots in one kernel, the down product on TMA, its
+reduction with the SiLU and the rank vector's E4M3 codes, the up product with the sigmoid gate and the stream mean in
+its epilogue: four kernels, with R, the block output and the mixed rows in **FP32**, a separate `R_out`, and the inject
+coefficients carried raw. Its header states that a token's bits do not depend on the window it is in.
+
+**The choice: form (2), as one ggml op.** Its data are the fork's: R is the graph's F32 `[n_embd, hc, T]` residual, the
+block output F32, the result a new tensor. Form (1) would need the residual in BF16 through the whole prompt graph
+(Basalt's prompt numerics: R rounded at every write) and changes where the PLE block, the control vectors, the layer
+taps and the MTP head read it. So: a new op `GGML_OP_HC_MIX` (`ggml_hc_mix`): inputs R, the previous half's block output
+and raw inject (or none), the gain, `hc_*_down` and `hc_*_up` (E4M3 with F32 row scales), `hc_*_inject` (BF16, or none);
+the result one F32 tensor of three planes, R' `[n_embd, hc, T]`, the mixed rows `[n_embd, T]` and the raw inject
+`[hc, T]`, taken by views (the `ssm_scan` layout). Its arithmetic is form (2)'s, written down in the op's comment and in
+its CPU reference (the normalized rows rounded to BF16, the E4M3 segment codes, the rank vector's codes, the gate and
+mean in that order), so the CPU and CUDA results agree to rounding. On CUDA the op runs Basalt's `hc_fp8_mix_read`,
+ported unchanged, in slices of 512 tokens (a token's bits do not depend on the slice), behind
+`GGML_CUDA_BASALT_ON=hcmix` and selected by the op, its types and its shape (the compiled 2048-wide shape: n_embd
+2,048, hc 4, rank 256). The graph builds the op when the context's `fused_hc_mix` resolves on: off on a CPU-only
+model, otherwise probed like the other fused ops (the op on the layer's device), so it is on only where ggml-cuda takes
+it, which today means the opt-in name. Form (1) stays the alternative if form (2) is slower at prompt widths: the same
+op with a BF16 R would select it by type.
+
+**The graph.** `build_hc_combine` returns the combine undone (R, block output, raw inject) and the next `build_hc_mix`
+folds it in (`apply`); where something else reads R first (the PLE block of layer 1, a control vector over the layer,
+a layer tap, the MTP head's `h_nextn` before the head's own read), the combine is done as today. The head's read has no
+inject matrix; its R' is the residual `h_nextn` takes. The MTP block's own graph keeps today's ops in this step.
+
+**Decode.** The same op at 1 to 8 tokens takes form (2)'s stream route (two kernels a half against about a dozen
+ggml launches today), so the decode graph loses about 800 launches a token. Basalt's own decode read is one kernel
+(`hc_fused`, a queue of CTA items); that is a later step if this one shows the read in decode's cost.
+
+**What P3, P6 and P7 become.** P3's FP8 activation passes of the hc products (68 ms) move into the combine kernel; P6's
+inject product and its convert become dot products in the same kernel; P7's write, norm, gate and mean fold into the
+combine and the up product's epilogue. Expected: the ~650 ms toward Basalt's ~185 ms (`hc_read` 100, `gr_up_mix_q` 56,
+its FP8 down product and the rest), less if form (2)'s TMA down product is slower at prompt widths than form (1)'s.
+
+**For a non-Qwen4 model.** The op is the gated low-rank hyper-connection (hc streams, a per-stream norm with a gain,
+a down product to a rank, SiLU, an up product back to hc x n_embd, a sigmoid gate and the stream mean, the scatter
+2 sigmoid(inject / hc)). A model takes the CUDA form when it has that read at a compiled shape (n_embd 2,048, hc 4,
+rank 256; another width needs its own instantiation of `hc_fp8_mix.cu`'s geometry, which Basalt has only for 2,048)
+with E4M3 down and up matrices whose row scales are BF16 values (the CUDA form rounds them to BF16) and a BF16 inject
+matrix. A GGUF of this family with BF16 hc matrices would need their E4M3 copies (Basalt's `hc_fp8` section is made
+by its converter). DeepSeek-V4's hyper-connections are another read (the Sinkhorn mixing): Basalt's shared `mhc.cu`
+(in the port tree, compiled, not wired) is that path. Models without hyper-connections are untouched.
+
+**Measurements owed (card).** `test-backend-ops -o HC_MIX` (CPU against CUDA, every route: 1, 2, 3, 16, 512 and 4,096
+tokens, with and without the previous write and the inject); KLD against the floor; prefill at 16k and 64k and decode
+tok/s, one column for `hcmix`; the trace's hc kernels.
+
 ### Round K: P12 to P14, the prompt's host-side costs
 
 **P13, done (opt-in): the checkpoint copies through a staging buffer.** Basalt has no counterpart (its engine keeps no
