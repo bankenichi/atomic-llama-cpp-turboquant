@@ -1079,6 +1079,16 @@ memory's batch, an allocation for a changed graph can allocate device memory), s
 each part is taken off all six (review M3). The streamer thread's own issue time is in its exit log line ("ms per
 layer issuing"). The change goes to the largest part once the run gives it.
 
+*Measured (2026-12-13, build f7c200bf9, best prefill row, one 16k prompt through llama-server, the running totals
+differenced across the prompt's four ubatches of more than 64 tokens):* per ubatch, graph reset and build 1.4 ms (the
+graph was rebuilt, not reused), reuse check or allocation 3.0 ms, inputs 10.3 ms, outputs under 0.1 ms; batch
+preparation 1.6 ms per decode call. The compute call takes about 595 ms a ubatch: it returns only when the graph is
+done, because the scheduler synchronizes inside it (split inputs, the streamer's and the hosted MoE's waits). So the
+main thread's own parts around the compute call are about 16 ms a ubatch, some 65 ms per 16k prompt, and the largest
+is the inputs (41 ms per 16k): P14's uploads with their blocking waits. The rest of the trace's 113 ms of host work
+outside CUDA calls runs inside the compute call (the scheduler's split loop, the streamer's issue). Both point at the
+scheduler step: P14 first.
+
 **Measurements** (deferred rows): `GGML_CUDA_GRAPH_OPT=1` alone on the pack; the plan on and off: wall, kernel sum,
 launches per ubatch, the idle breakdown of P9, prefill at 16k and 64k, KLD identical. CPU test: plan construction and
 the overlap check on synthetic graphs (a listed overlap must be refused or edged; disjoint branches must stay parallel).
@@ -1303,6 +1313,24 @@ copies alone are above it. Basalt's one chunk copies each expert once (10.5 GB, 
 - *Risks.* The trades cost up to two layers' worth of small device copies per lend (one per tensor or blob and per
   scale bank); the refill's batches fill the admitter's queue, so the first decode graphs after a prompt skip their own
   admissions (their misses stay on the host) until the refill lands.
+- *On the card (2026-12-13, build f7c200bf9).* Best prefill row, the 16k fixture then greedy tokens streamed,
+  alternating, two launches each: prefill 4,870 / 4,884 tok/s with `LLAMA_MOE_CACHE_LOAN_REFILL=1` against 4,775 /
+  4,930 without; decode 64.8 / 68.0 against 64.5 / 67.2 tok/s; tokens 2 to 17 after the prompt 47.2 / 50.3 against
+  46.4 / 48.9 tok/s. The trades cost nothing visible and the refill shows no gain in the first tokens. The texts ended
+  early (46 tokens with the switch, 51 without, the same in both launches of each), so the window after token 17 was
+  not measured; the different text is the hosted op's host numerics meeting another cache residency, and it shows
+  the switch acted (the loan's line is printed at exit, which the terminated server never reaches). It stays opt-in:
+  nothing measured for it yet, and the loan of design d's step 2 is where the refill would matter (gigabytes lent,
+  not the ring's two layers).
+- *The width alone, on the card (2026-12-13, build f7c200bf9).* The best prefill row with the cache at 2,000 MiB (so
+  that a 16k compute buffer fits without a loan) and `--ctx-checkpoints 0`, two launches each, alternating:
+  `-ub 16384 -b 16384` gives 5,135 / 5,073 tok/s at 16k against 4,915 / 5,022 at `-ub 4096` (+2.7 %), and 4,611 /
+  4,623 against 4,603 / 4,607 at 64k (+0.3 %); the card's peak is 14,017 MiB against 8,395. The 16k ubatch is the
+  upper bound of design d's gain on today's kernels: it has the width, a quarter of the copies and a quarter of the
+  per-ubatch host work (about 16 ms a ubatch, P9) together, and pays no refill. That bound is 2.7 % at 16k and
+  nothing at 64k, where the copies already run under attention's kernels. `mmqprompt` at the 16k width (one launch):
+  4,935 tok/s at 16k and 4,462 at 64k, still 3-4 % behind ggml-cuda's MMQ, so the width does not close design c's gap.
+  Steps 2 and 3 wait: on today's kernels they buy at most those 2.7 %.
 
 #### d2. Layer-major prompt order (assessment, no code; owner's question on P8, 2026-12-13)
 
@@ -1383,11 +1411,13 @@ layer, layer 1):
 
 **(3) Against Basalt's 16k chunk.** d2 keeps today's 4,096-wide kernels: an expert gets 128 rows on average (8 of 256
 experts a token) against 512 in a 16k chunk, so the routed products run more, smaller tiles; the same holds for the
-dense GEMMs at a quarter of the width. How much that costs is not known on this card: the `mmqprompt` run above shows
-Basalt's walk 5 % slower than ggml-cuda's MMQ at 4,096, which suggests width matters to it; one prefill run at
-`-ub 16384` with a smaller cache (no loan) would measure the width alone. d2 saves: the copies (once per call instead
-of per ubatch), the loan of a 16k compute buffer (about four times 1,557 MiB) and its refill before decode (about 6 GiB
-at 34.7 GB/s, 180 ms of bus time at the first decode tokens), and the second scheduler of design d's step 3. Its card
+dense GEMMs at a quarter of the width. Measured since (design d, "The width alone"): the 16k ubatch, which has the
+width and a quarter of the copies together, is 2.7 % faster at 16k and 0.3 % at 64k on today's kernels, so the width
+alone is worth at most that, and part of it is the per-ubatch host work; `mmqprompt` stays 3-4 % behind ggml-cuda's
+MMQ at the 16k width too. d2 saves: the copies (once per call instead
+of per ubatch), the loan of a 16k compute buffer (about four times 1,557 MiB for the fork's graph; Basalt's leaner
+chunk lends 2.76 GiB) and its refill before decode (about 6 GiB at 34.7 GB/s, 180 ms of bus time at the first decode
+tokens), and the second scheduler of design d's step 3. Its card
 peak grows by the boundary (512 MiB at 16k, 2 GiB at 64k, lent).
 
 **(4) Expert copies per prompt** (host to device, at the fork's measured 34.7 GB/s; a ubatch's copy is 11.2 GB, the
@@ -1411,9 +1441,15 @@ layer's 8 ms.
 the checkpoint split) where d leaves sixteen-to-four at 64k; (b) it is exact: the same kernels at the same width, so it
 needs a bit-exactness test, not a KLD gate; (c) its card cost is the boundary (512 MiB at 16k) instead of a lent 16k
 compute buffer and its refill. Its costs are the per-architecture layer range, the per-piece memory selection, the
-ring's look-ahead and the per-piece inputs. d's remaining value is the kernel width; measure it first (one `-ub 16384`
-run without the loan); if the width gain is large, d follows on top of d2 (16k pieces, layer-major), sharing the
-loan that funds the boundary. Order of the code: the layer range on `qwen4exp` with a CPU bit-exactness test on a toy
+ring's look-ahead and the per-piece inputs. d's remaining value was the kernel width, and the width run (design d)
+puts it at 2.7 % at most at 16k and nothing at 64k, so d does not go on top of d2 for the width.
+
+The same run changes when, not which: with a quarter of the copies the 16k prompt gains 2.7 % and the 64k prompt
+nothing, so on today's kernels the copies are mostly hidden, and d2 pays little until the kernels shrink (design b's
+attention, the Qwen4 chains P7/P3/P6, design c). It is the answer for when they do: at the ~990 ms kernel target per
+16k the copies (1,292 ms a 16k prompt, 5.2 s a 64k one) become the bound, and d2 takes them to one copy a call. So the
+kernel work comes first, then d2, measured again then (the same width run and a trace of the exposed copy time).
+Order of the code: the layer range on `qwen4exp` with a CPU bit-exactness test on a toy
 hybrid model (layer-major against ubatch-major logits, the CPU backend), the context loop with `set_cur`, the ring's
 look-ahead, then the server's `-b` and the checkpoint capture.
 
@@ -1630,17 +1666,16 @@ The owner's dinner window (2026-12-13, about 45 minutes) ran these, each result 
 | `--ctx-checkpoints 0` beside the default | under the bench's spread | P13 |
 | `GGML_CUDA_STAGED_COPY_MIB=128` (trace) | the 21 ms of registrations move into host copies: stays opt-in | P13 |
 | `GGML_CUDA_GRAPH_OPT=1` | prompt graphs not captured; no effect on decode: stays off | design a |
-| `LLAMA_HOST_TIMING=1` | printed nothing (the server is terminated, perplexity's log stops before the context is freed); the report now also prints after each prompt-sized batch | design a, P9 |
+| `LLAMA_HOST_TIMING=1` | the first run printed nothing (the server is terminated, perplexity's log stops before the context is freed); the report now also prints after each prompt-sized batch, and the second run gave the split: inputs 10.3 ms a ubatch the largest of the main thread's parts (P14) | design a, P9 |
+| `LLAMA_MOE_CACHE_LOAN_REFILL=1` against unset (build f7c200bf9) | no visible cost in the prompt, no visible gain in the first 16 tokens after it; the texts ended at 46/51 tokens, so later tokens were not measured: stays opt-in | design d |
+| `test-mtp-chain <dir> --gpu` (build f7c200bf9) | the chain with its host-side cut on CUDA0: 26 chain decodes over 13 rounds of 4 drafts identical to one decode per draft, the top probability from the chain's 10 logits equal to the loop's sampler (difference 0, bound 1e-6), the graph reused 7 times as expected | design e, (1) |
+| Kernel width alone: `-ub 16384 -b 16384` against `-ub 4096`, cache 2,000 MiB, `--ctx-checkpoints 0`, default MMQ and `mmqprompt` (build f7c200bf9) | +2.7 % at 16k, +0.3 % at 64k, card peak 14,017 against 8,395 MiB; `mmqprompt` still 3-4 % behind at the 16k width: d's steps 2 and 3 buy little on today's kernels, d2 stays first but after the kernel work | design d, d2 (3) and (5) |
 
 Still waiting, cheapest first among those that unblock a default or a decision (expected minutes, queue time
 excluded):
 
 | Run | Why | Minutes |
 |---|---|---:|
-| `test-mtp-chain <dir> --gpu` (the CPU test's random Qwen3.5 model with every layer on CUDA0): the chain against one decode per draft on the card, with and without the top-k output, drafts and the top probability identical, the graph reused per shape | design e, (1): the chain on the card (it has run only on the CPU since its fix) | 2 |
-| `LLAMA_HOST_TIMING=1` again, on the build with the per-batch report: best prefill row, one 16k prompt (the server, `-lv 4`), the six parts per ubatch; the nsys trace's CUDA-call time per part from the P13 trace of the same row | design a, P9's split: picks the part the scheduler step goes to | 5 |
-| `LLAMA_MOE_CACHE_LOAN_REFILL=1` against unset on the best prefill row (`--moe-stream`, `--moe-host-op`): a 16k prompt then 64 decode tokens streamed, twice; the loan line (now also in the per-batch log if it moves there), decode tok/s of the first 16 tokens after the prompt and of the next 48, the prompt's wall (the trades' cost) | design d, the cache side (P8): the refill's cost decides whether it can be on by default | 10 |
-| Kernel width alone: the best prefill row at `-ub 16384 -b 16384` with a smaller cache so that the 16k compute buffer fits without a loan, default MMQ and `mmqprompt`, 16k and 64k prefill, against `-ub 4096` with the same cache | design d against d2: the width's gain, which decides whether d goes on top of d2 | 10 |
 | The owed KV table on the pack at 16k, one row per cache: F16, q8_0, q4_0 without and with `--kv-tail 1024 --kv-head 128`, turbo4, `-ctk q8_0 -ctv q5_1`: KLD against F16, KV MiB, prefill and decode tok/s; Basalt's `--kv int8` and `--kv q4_0` on its own engine for the same columns | design b, step 1 (P5; decides the q4_0 reader and the turbo4 variant) | 25 |
 | The scheduler step's launch (once written): wall, kernel sum, launches per ubatch, idle breakdown, 16k/64k prefill, KLD identical | design a, step 2 | 25 |
 
@@ -1659,11 +1694,14 @@ synchronizations next; the side-branch launch only if the stream-plan log shows 
 Design e's chain cost (D3) is written ("What a draft costs" in design e) with its
 run in the table above. Its step (1) on the CPU: the `qwen35` chain keeps its graph per shape already, aborted on every
 decode since a merge and now runs again, takes p_min and the cumulative rule by a host-side cut, and is checked against
-one decode per draft (`test-mtp-chain`, with a `--gpu` run in the table above); the pack's `qwen4exp` head has no chain
-graph, and the D3 run decides whether one is written.
-Next, all on the card: the deferred runs above in one batch, then from their results the design d steps 2 and 3
-(the chunk's buffers in the lent slots), design b's glue (q4_0 first), design a's step 2 (P14 and the stream
-synchronizations) and the change for P9's largest part, and design e's chain graph.
+one decode per draft (`test-mtp-chain`, on the CPU and, in the dinner window, on the card); the pack's `qwen4exp` head
+has no chain graph, and the D3 run says not to write one (a draft's cost is its graph's compute).
+The dinner window's runs settled: `mmqprompt`, the staging (P13) and `--spec-draft-cum` stay opt-in, `GGML_CUDA_GRAPH_OPT`
+stays off, the side-branch launch stays unwritten, and P9's split points at P14. Design d2 (layer-major prompt order)
+is assessed next to design d, with the recommendation to write it before d's steps 2 and 3; the width run (a quarter
+of the copies: +2.7 % at 16k, nothing at 64k) puts both behind the kernel work.
+Next: the runs still waiting above; the Qwen4 chains (P7, P3, P6), design b's glue (q4_0 first), design a's step 2
+(P14 and the stream synchronizations), P12; design d2 when the kernels have shrunk, as the orchestrator decides.
 
 ## Not yet ported
 
