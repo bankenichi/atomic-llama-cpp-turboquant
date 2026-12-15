@@ -4166,7 +4166,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -4503,10 +4503,37 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     return n_outputs_max;
 }
 
-bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, const llama_ubatch & ubatch) {
     bool extracted = false;
     if (cparams.embeddings_layer_inp_dev) {
         return extracted;
+    }
+    const size_t n_tokens = ubatch.n_tokens;
+
+    // fork (round L, the DFlash2 drafter's tap rows): the runs of rows to copy, [begin, end) in the ubatch; a row of a
+    // sequence below its floor is left as it was (its reader skips it)
+    std::vector<std::pair<size_t, size_t>> runs;
+    {
+        bool any_floor = false;
+        for (const llama_pos p : layer_inp_pos_min) {
+            any_floor = any_floor || p > 0;
+        }
+        if (!any_floor || ubatch.pos == nullptr || ubatch.seq_id == nullptr) {
+            runs.emplace_back(0, n_tokens);
+        } else {
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const llama_seq_id s = ubatch.seq_id[i][0];
+                const bool keep = s < 0 || (size_t) s >= layer_inp_pos_min.size() || ubatch.pos[i] >= layer_inp_pos_min[s];
+                if (!keep) {
+                    continue;
+                }
+                if (!runs.empty() && runs.back().second == i) {
+                    runs.back().second = i + 1;
+                } else {
+                    runs.emplace_back(i, i + 1);
+                }
+            }
+        }
     }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
@@ -4532,11 +4559,39 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
-        // Tensor-split backends require a zero source offset.
-        ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+        // fork: the runs of rows past their sequences' floors, where a row's bytes can be read at an offset (a
+        // contiguous tensor in the backend's own buffer type; a tensor-split buffer reads from offset zero only)
+        const bool by_rows = !(runs.size() == 1 && runs[0].first == 0 && runs[0].second == n_tokens) &&
+            ggml_is_contiguous(t) && t->buffer != nullptr &&
+            ggml_backend_buffer_get_type(t->buffer) == ggml_backend_get_default_buffer_type(backend);
+        if (by_rows) {
+            const size_t row_bytes = row_floats*sizeof(float);
+            size_t kept = 0;
+            for (const auto & [r0, r1] : runs) {
+                ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset + r0*row_floats,
+                    r0*row_bytes, (r1 - r0)*row_bytes);
+                kept += r1 - r0;
+            }
+            if (!extracted) {
+                layer_inp_rows_skipped += (int64_t) (n_tokens - kept); // rows, counted once over the layers
+            }
+        } else {
+            // Tensor-split backends require a zero source offset.
+            ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+        }
         extracted = true;
     }
     return extracted;
+}
+
+void llama_context::set_embeddings_layer_inp_pos_min(llama_seq_id seq_id, llama_pos pos) {
+    if (seq_id < 0 || seq_id >= (llama_seq_id) cparams.n_seq_max) {
+        return;
+    }
+    if (layer_inp_pos_min.size() < cparams.n_seq_max) {
+        layer_inp_pos_min.resize(cparams.n_seq_max, -1);
+    }
+    layer_inp_pos_min[seq_id] = pos;
 }
 
 void llama_context::output_reorder() {
@@ -6864,6 +6919,14 @@ int32_t llama_draft_ctx_rows_scored(llama_context * ctx, llama_token t) {
 
 int64_t llama_draft_ctx_rows_noted(llama_context * ctx) {
     return ctx->draft_ctx_rows_noted();
+}
+
+void llama_set_embeddings_layer_inp_pos_min(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
+    ctx->set_embeddings_layer_inp_pos_min(seq_id, pos);
+}
+
+int64_t llama_embeddings_layer_inp_rows_skipped(llama_context * ctx) {
+    return ctx->embeddings_layer_inp_rows_skipped();
 }
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {

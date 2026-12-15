@@ -285,6 +285,17 @@ LLAMA_API int32_t llama_draft_ctx_rows_scored     (struct llama_context * ctx, l
 LLAMA_API int64_t llama_draft_ctx_rows_noted      (struct llama_context * ctx);
 
 //
+// fork: a drafter's tap rows (Basalt's DFlash 2 kTapRows)
+//
+// A target context that extracts layer inputs for a drafter skips the rows of seq_id at positions below pos (-1: none
+// skipped): a drafter whose attention window is shorter than a prompt reads only the prompt's last rows. The skipped
+// rows of the host buffers keep stale values. rows_skipped: the rows not copied so far.
+LLAMA_API void    llama_set_embeddings_layer_inp_pos_min(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+LLAMA_API int64_t llama_embeddings_layer_inp_rows_skipped(struct llama_context * ctx);
+// the layers that attend a sliding window of llama_model_n_swa positions (array metadata is not in the meta strings)
+LLAMA_API int32_t llama_model_n_swa_layers(const struct llama_model * model);
+
+//
 // dspark drafter: model-level metadata + auxiliary-head weights
 //
 // The Phase 2 block-draft loop (common/speculative.cpp) needs a handful of

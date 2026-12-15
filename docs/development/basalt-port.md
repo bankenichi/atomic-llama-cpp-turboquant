@@ -2518,6 +2518,29 @@ The fourth arm decides whether the prompt buffers should be lent from the cache 
 does. Every fit arm asserts the ON line from both contexts. Basalt's reference row goes beside the results: conv
 297.8 / 327.7 tok/s; 64k document TTFT 3.77 s, then 275.3 / 296.6 tok/s; card peak 14,844 MiB.
 
+### Round L: the single 512k job, built without the card (2026-12-14)
+
+The owner's benchmark is the 512k daily setup only (the 16k and 64k tables above are retired): a ~150k read and 600+
+tokens, a ~350k read per milestone, a turn of fewer than 100 new tokens at depth, a 13k read on a cached conversation.
+Basalt's reference rows (its long real-use run): 150,775 tokens read in 9.55 s, 297 tok/s at 131-196k; 350k in 24.6 s,
+236 tok/s at 328-393k; a turn's median 82 ms; the 13k read 0.885 s; its DFlash2 drafter accepted 806,063 of 1,149,726
+drafts (70.1 %). Everything is measured in one card job; each piece goes in behind its own switch, default off, with an
+ON/OFF line at load and a use counter the job's arm requires (an arm fails on zero uses). The job's arms build up from
+the default one switch at a time, then stack; every arm carries a DFlash2 column, the stack an MTP one beside it.
+
+| Piece | Switch | Commit | CPU check (card hidden) | The job's arm |
+|---|---|---|---|---|
+| the card budget | (always) | 85c493bfa | | every arm: min free VRAM, the graph memory report |
+| DFlash2 context rows | `--spec-draft-ctx-rows` | 1efdd2e44 | a copy prompt: acceptance 0.247 -> 0.827, the output equal to plain | `df7_rows` |
+| DFlash2 drafter from the pack | `-md PACK#dflash2` | 189aee1c4 | 84 of 84 tensors equal to the converted GGUF; the same tokens and acceptance | `df7_pack_rows` |
+| DFlash2 tap rows | `--spec-draft-tap-rows` | this round | a ~4.8k prompt, then a ~2.2k one on its 512 cached tokens (checkpoints every 512): ON, 2,768 prompt rows neither fed nor copied, both outputs equal to plain, acceptance as without (60 of 243, 60 of 236), no prompt rebuild; the first try read OFF (array metadata is not among the model's meta strings), the gate now counts the sliding-window layers | `df7_pack_rows_tap` |
+| DFlash2 selector | (none) | | Basalt's `candidate_path` and the fork's walk pick the same path (the same scores up to a constant a position) | |
+| DFlash2 adaptive window | `--spec-draft-cum` | a4978512d | Basalt's `DraftCumAdapt` over the DFlash2 bins (its acceptance over 76,100 windows), in the walk since design e | `df7_pack_rows_tap_cum` |
+
+Not CPU-checkable, each with its arm: the CUDA paths of the I8 row gather (the context rows read the target's int8
+head), the pack drafter on the card (the same tensors as the GGUF's), and the tap rows' copies of row runs at an offset
+(`ggml_backend_tensor_get_async` per run; on the CPU backend the same call runs and is checked).
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see

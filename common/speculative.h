@@ -39,6 +39,10 @@ void common_speculative_begin_media(
         int32_t n_pos,
         int32_t n_tokens);
 
+// fork (--spec-draft-tap-rows): a text prompt's last target position, before its batches are decoded; an
+// implementation with a short attention window is then fed only the prompt's last rows. -1: none (a media prompt).
+void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_last);
+
 bool common_speculative_can_speculate(const common_speculative * spec, llama_seq_id seq_id);
 
 // Used by server batching so sequences with different implementation state are

@@ -321,6 +321,9 @@ struct common_speculative_impl {
 
     virtual void begin_request(llama_seq_id /*seq_id*/, bool /*has_media*/) {}
 
+    // fork (--spec-draft-tap-rows): the prompt's last target position, -1 for none (common_speculative_prompt_end)
+    virtual void prompt_end(llama_seq_id /*seq_id*/, llama_pos /*pos_last*/) {}
+
     virtual void begin_media(
             llama_seq_id /*seq_id*/,
             llama_pos /*pos_start*/,
@@ -2177,6 +2180,42 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 (double) cum2_kept / cum2_windows, params.n_max, cum2_cut, (double) cum2_accepted / cum2_windows, th);
     }
 
+    // --spec-draft-tap-rows (Basalt's Dflash2Drafter::kTapRows): of a text prompt, the drafter is fed only the rows at
+    // the last kTapRows positions (its attention window is no longer, so it never reads the others); the target copies
+    // only those rows to the host. tap_from: per sequence, the first position fed during its prompt (-1: all).
+    static constexpr llama_pos kTapRows = 2048;
+    bool tap_rows = false;
+    std::vector<llama_pos> tap_from;
+    int64_t tap_rows_skipped = 0, tap_resets = 0, tap_prompts = 0;
+
+    void tap_rows_report() const {
+        if (tap_rows) {
+            LOG_INF("draft-dflash tap rows: %lld prompts, %lld prompt rows not fed to the drafter, %lld not copied by "
+                    "the target, %lld drafter windows restarted\n", (long long) tap_prompts, (long long) tap_rows_skipped,
+                    (long long) llama_embeddings_layer_inp_rows_skipped(params.ctx_tgt), (long long) tap_resets);
+        }
+    }
+
+    // the sequence's window emptied: the next row fed starts it where the target is
+    void tap_reset_window(llama_seq_id seq_id) {
+        llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, -1, -1);
+        windows[seq_id] = {};
+        verify_local_begin[seq_id] = -1;
+        tap_resets++;
+    }
+
+    void prompt_end(llama_seq_id seq_id, llama_pos pos_last) override {
+        if (!tap_rows || seq_id < 0 || (size_t) seq_id >= tap_from.size()) {
+            return;
+        }
+        const llama_pos from = pos_last < 0 ? -1 : std::max<llama_pos>(0, pos_last + 1 - kTapRows);
+        if (from != tap_from[seq_id] && from > 0) {
+            tap_prompts++;
+        }
+        tap_from[seq_id] = from;
+        llama_set_embeddings_layer_inp_pos_min(params.ctx_tgt, seq_id, from);
+    }
+
     // --spec-draft-ctx-rows on a DFlash2 head: on when the draft context took them; each sequence's last draft (its tokens
     // that are context rows count as accepted in accept()) and the use counters, printed every 256 drafts
     bool dflash2_ctx_rows = false;
@@ -2398,6 +2437,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     dflash2_ctx_rows ? "ON" : this->params.draft_ctx_rows ? "OFF (the drafter cannot take them, see above)" : "OFF");
             ctx_rows_draft.assign(n_seq, {});
         }
+        // --spec-draft-tap-rows (Basalt port): of a text prompt only the last kTapRows rows are fed. Exact only when
+        // every drafter layer attends a sliding window of at most kTapRows positions
+        tap_from.assign(n_seq, -1);
+        if (this->params.draft_tap_rows) {
+            const int32_t n_swa = llama_model_n_swa(model_dft);
+            const bool all_swa = llama_model_n_layer(model_dft) > 0 &&
+                    llama_model_n_swa_layers(model_dft) == llama_model_n_layer(model_dft);
+            tap_rows = n_swa > 0 && n_swa <= kTapRows && all_swa;
+            LOG_INF("%s: draft-dflash: Basalt's tap rows %s\n", __func__, tap_rows ? "ON (a prompt's last 2048 rows)" :
+                    "OFF (the drafter does not attend a window of at most 2048 positions in every layer)");
+        } else {
+            LOG_INF("%s: draft-dflash: Basalt's tap rows OFF\n", __func__);
+        }
         char lilicorr_meta[32] = {};
         lilicorr_top_k = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
                 ? std::atoi(lilicorr_meta) : 0;
@@ -2574,6 +2626,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     ~common_speculative_impl_draft_dflash() override {
         ctx_rows_report(true);
+        tap_rows_report();
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
@@ -2696,6 +2749,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_pos target_begin,
             llama_pos n_positions,
             common_speculative_draft_window_plan & plan) {
+        // --spec-draft-tap-rows: a target that resumes before the window (a rewind past it) restarts the window there,
+        // as Basalt's forget_before starts a copied slot's drafter at the copied position; the target is not re-read
+        if (tap_rows && windows[seq_id].next > 0 && target_begin > 0 && target_begin < windows[seq_id].origin) {
+            tap_reset_window(seq_id);
+        }
         if (!common_speculative_draft_window_plan_make(
                     windows[seq_id], target_begin, n_positions,
                     window_capacity, window_reserve, rollover_chunk, plan, shift_ok ? -1 : rebuild_keep)) {
@@ -2725,6 +2783,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // the context rows learn the request's prompt: its latest 768 tokens the rows lack (Basalt's qfn_slots read);
         // the counters so far first, once a request
         ctx_rows_report(true);
+        // the prompt is read: every row of the sequence is fed and copied again (its generated rows), the counters
+        if (tap_rows && (size_t) seq_id < tap_from.size()) {
+            if (tap_from[seq_id] > 0) {
+                tap_rows_report();
+            }
+            tap_from[seq_id] = -1;
+            llama_set_embeddings_layer_inp_pos_min(params.ctx_tgt, seq_id, -1);
+        }
         if (dflash2_ctx_rows && !prompt.empty()) {
             llama_draft_ctx_rows_note_prompt(params.ctx_dft, prompt.data(), (int64_t) prompt.size());
         }
@@ -2851,7 +2917,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            // --spec-draft-tap-rows: a prompt's rows before its last kTapRows are not fed (the target did not copy
+            // them); the window restarts at the first row fed (Basalt's skip_prompt_gap keeps it contiguous)
+            int32_t offset0 = 0;
+            if (tap_rows && !awaiting_verification[seq_id] && has_tokens && tap_from[seq_id] > 0) {
+                const llama_pos pos0 = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                offset0 = (int32_t) std::clamp<llama_pos>(tap_from[seq_id] - pos0, 0, n_rows);
+                if (offset0 > 0) {
+                    tap_rows_skipped += offset0;
+                    if (windows[seq_id].next > 0) {
+                        tap_reset_window(seq_id);
+                    }
+                }
+            }
+
+            for (int32_t offset = offset0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 // gather target features per extract layer; the fused decode encodes and
@@ -3440,8 +3520,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return false;
         }
         const auto & state = windows[seq_id];
-        // an empty window starts wherever the target resumes (common_speculative_draft_window_plan_make)
-        return target_pos == 0 || state.next == 0 ||
+        // an empty window starts wherever the target resumes (common_speculative_draft_window_plan_make); with tap rows
+        // a resume before the window restarts it there (prepare_window)
+        return tap_rows || target_pos == 0 || state.next == 0 ||
             (target_pos >= state.origin && (int64_t) target_pos <= (int64_t) state.origin + state.next);
     }
 };
@@ -6002,6 +6083,24 @@ bool common_speculative_begin_request(
     }
     spec->impl_last[seq_id] = nullptr;
     return any;
+}
+
+void common_speculative_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_last) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->dparams.size()) {
+        return;
+    }
+    // the target's extraction floor is per sequence and shared: EAGLE3 reads every row it extracts, so beside it no
+    // floor is set
+    for (size_t i = 0; i < spec->impls.size(); ++i) {
+        if (spec->active[i][seq_id] && spec->impls[i]->type == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) {
+            pos_last = -1;
+        }
+    }
+    for (size_t i = 0; i < spec->impls.size(); ++i) {
+        if (spec->active[i][seq_id]) {
+            spec->impls[i]->prompt_end(seq_id, pos_last);
+        }
+    }
 }
 
 void common_speculative_begin_media(

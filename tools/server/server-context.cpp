@@ -5275,6 +5275,13 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // fork: a drafter's tap rows (--spec-draft-tap-rows): the prompt's last position, so that the target
+                    // copies and the drafter takes only its last rows; a prompt with media gives every row
+                    if (spec && slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                        common_speculative_prompt_end(spec.get(), slot.id, input_tokens.has_media() ? -1 :
+                                slot.prompt.tokens.pos_next() + (slot.task->n_tokens() - slot.prompt.n_tokens()) - 1);
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process

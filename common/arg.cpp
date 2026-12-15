@@ -4506,6 +4506,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CTX_ROWS"));
     add_opt(common_arg(
+        {"--spec-draft-tap-rows"},
+        {"--no-spec-draft-tap-rows"},
+        string_format("DFlash drafts: Basalt's tap rows: of a text prompt, only the last 2048 rows of the target's layer "
+                      "inputs are copied and fed to a drafter whose attention window is no longer; a cached prefix "
+                      "before the drafter's rows restarts the drafter's window instead of the prompt (default: %s)",
+                      params.speculative.draft.draft_tap_rows ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.draft_tap_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_TAP_ROWS"));
+    add_opt(common_arg(
         {"--spec-draft-auto"},
         {"--no-spec-draft-auto"},
         string_format("pick the draft length of every verify window from measured acceptance and times, at most "

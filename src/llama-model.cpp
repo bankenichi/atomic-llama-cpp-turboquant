@@ -3977,6 +3977,18 @@ int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
 }
 
+// fork: a drafter's tap rows (llama-ext.h)
+int32_t llama_model_n_swa_layers(const llama_model * model) {
+    if (llama_model_n_swa(model) <= 0) {
+        return 0;
+    }
+    int32_t n = 0;
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        n += model->hparams.is_swa(il) ? 1 : 0;
+    }
+    return n;
+}
+
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;

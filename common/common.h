@@ -366,6 +366,9 @@ struct common_params_speculative_draft {
     // tokens the conversations used that its vocabulary lacks, from the target's head rows (llama_draft_ctx_rows_enable
     // in src/llama-ext.h). Off by default.
     bool    draft_ctx_rows = false;
+    // Basalt's DFlash tap rows (--spec-draft-tap-rows): of a text prompt, the drafter is fed only the last 2,048 rows
+    // (llama_set_embeddings_layer_inp_pos_min in src/llama-ext.h). Off by default.
+    bool    draft_tap_rows = false;
     int32_t auto_max = 6;
 
     // stop drafting once the sequence is this long (0 = never). Measured when a deep verify batch ran on the

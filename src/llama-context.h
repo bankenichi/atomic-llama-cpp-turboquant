@@ -179,6 +179,11 @@ struct llama_context {
     void set_embeddings_layer_inp_dev(bool value);
     void set_embeddings_layer_inp_block(bool value);
 
+    // fork (round L, the DFlash2 drafter's tap rows): a sequence's rows at positions below `pos` are not copied to the
+    // host layer-input buffers (the drafter reads only a prompt's last rows); -1: every row (the default)
+    void set_embeddings_layer_inp_pos_min(llama_seq_id seq_id, llama_pos pos);
+    int64_t embeddings_layer_inp_rows_skipped() const { return layer_inp_rows_skipped; }
+
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
 
@@ -326,7 +331,7 @@ private:
 
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, const llama_ubatch & ubatch);
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
@@ -460,6 +465,8 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+    std::vector<llama_pos> layer_inp_pos_min;  // fork: per sequence, set_embeddings_layer_inp_pos_min
+    int64_t layer_inp_rows_skipped = 0;        // fork: rows not copied for it
 
     // concatenated multi-layer hidden states (2-dimensional array:
     // [n_outputs][n_capture_layers * n_embd]). populated only when

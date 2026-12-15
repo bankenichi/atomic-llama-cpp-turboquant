@@ -379,6 +379,20 @@ whose block input it reads) and the target's tokenizer keys with the mask token.
 checks every tensor and key against the converted drafter (84 of 84 tensors equal; the keys its converter adds about
 its source excepted). The fork's code, no Basalt file.
 
+Round L, the DFlash2 drafter's tap rows (`--spec-draft-tap-rows`, off by default). Basalt commits only the last
+`kTapRows` (2,048) rows of each prompt chunk to its block drafter (`Dflash2Drafter::kTapRows`, `Prefill::dflash2_tap_rows`,
+the read in `src/models/qwen4exp/serve/qfn_read.cpp`, with `skip_prompt_gap` keeping the drafter's history contiguous):
+the drafter attends a window of 2,048 positions, so it never reads the others. The fork's drafter took every prompt row,
+and the target copied every row of its tapped layers to the host for it. With the switch, the server gives the drafters
+a prompt's last position before filling its batch (`common_speculative_prompt_end`); the DFlash drafter sets the
+target's floor for that sequence (`llama_set_embeddings_layer_inp_pos_min`: `extract_layer_inputs` copies the rows at or
+past it, by runs at their offsets) and skips the rows below it, restarting a window that held earlier rows. A cached
+prefix that ends before the drafter's window is reused, and the window restarts there, as Basalt's `forget_before` starts
+a copied slot's drafter at the copied position; before, the server re-read the whole prompt to rebuild the window. The
+switch turns itself off unless every drafter layer attends at most 2,048 positions (then the drafts are those of the
+full feed), and no floor is set beside EAGLE3, which reads every row. A prompt with media gives every row. The fork's
+code, no Basalt file.
+
 Round K, design d, the residency-table side of a prompt's loan of expert-cache slots: which experts trade places
 before a loan takes the cache's last slots, which entries a loan gives back, and the order and batches in which the
 lent slots are refilled after the prompt. Basalt keeps these rules in plain functions over tables (no engine state);
@@ -698,7 +712,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt`, `vram-budget`, `draft-ctx-rows`, `dflash2-pack-load` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt`, `vram-budget`, `draft-ctx-rows`, `dflash2-pack-load`, `draft-tap-rows` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -739,6 +753,9 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-graph.h` / `.cpp`, `src/llama-context.cpp` / `.h`, `src/llama-ext.h` | `llm_graph_params`, `llm_graph_input_draft_ctx_rows`, `llama_context::graph_params`, `draft_ctx_rows_*` | `draft_ctx_rows`, `llama_draft_ctx_rows_*` | the ring (Basalt's `Dflash2CtxRows`) in the draft context, its graph form and the API |
 | `common/speculative.cpp`, `common/common.h`, `common/arg.cpp`, `tests/CMakeLists.txt` | `common_speculative_impl_draft_dflash`, flags | `llama_draft_ctx_rows_note_prompt`, `llama_draft_ctx_rows_note`, `draft_ctx_rows`, `--spec-draft-ctx-rows`, `test-dflash2-vocab` | the prompt and each anchor are noted, the switch with its ON/OFF line and use counters, Basalt's test |
 | `src/llama-model-loader.cpp` | constructor | `new llama_file(basalt->path.c_str()` | a pack part's path (`PACK#dflash2`) opens the pack's file (round L, the DFlash2 drafter from the pack) |
+| `src/llama-context.cpp` / `.h`, `src/llama-ext.h` | `llama_context::decode`, `extract_layer_inputs`, the API | `extract_layer_inputs(res, n_tokens_prev, ubatch)`, `layer_inp_pos_min`, `llama_set_embeddings_layer_inp_pos_min`, `llama_embeddings_layer_inp_rows_skipped` | the target copies a sequence's layer-input rows from its floor only (round L, the DFlash2 tap rows) |
+| `src/llama-model.cpp`, `src/llama-ext.h` | the API | `llama_model_n_swa_layers` | the drafter's sliding-window layers from its hyperparameters (the model's meta strings leave out array keys), the tap rows' gate |
+| `common/speculative.cpp` / `.h`, `common/common.h`, `common/arg.cpp`, `tools/server/server-context.cpp` | `common_speculative_impl_draft_dflash` (`prompt_end`, `process`, `begin`, `can_reuse_prefix`), `common_speculative_prompt_end`, flags, the prompt's batch | `tap_from[seq_id] - pos0`, `draft-dflash tap rows: `, `draft_tap_rows`, `--spec-draft-tap-rows`, `common_speculative_prompt_end(` | the drafter takes a prompt's last 2,048 rows, a rewind past its window restarts it, the switch with its ON/OFF line and counters |
 | `src/models/qwen35.cpp`, `src/llama-context.cpp`, `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-ext.h` | `graph_mtp::build_chain`, the chain's readback, `allow_reuse`, the API | `mtp_chain_top`, `mtp_chain_top_k`, `llama_set_mtp_chain_top_k` | the chained draft also outputs each step's top 10 logits when the driver asks for them (design e, (1): the host-side cut) |
 | `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the constructor, `draft_chain`, the draft loop | `chain_cut`, `draft_stops` | with p_min or `--spec-draft-cum`, the chain is cut on the host by the loop's own stop rule, now shared by both |
 | `tests/CMakeLists.txt`, `tests/test-llama-archs.cpp` | file, `mtp_arch` | `test-mtp-chain`, `LLM_ARCH_QWEN35` | the chain against one decode per draft on a random Qwen3.5 MTP model, on the CPU |

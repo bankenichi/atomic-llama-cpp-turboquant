@@ -835,3 +835,18 @@ vram-budget	src/llama-elastic.cpp	(file)	\bLLAMA_ELASTIC_GUARD_HYST_MIB\b	1	requ
 vram-budget	tools/server/server-context.cpp	(file)	llama_vram_settle_final\(ctx_tgt, ctx_dft\)	1	required	the server settles after its warm-ups, both contexts
 vram-budget	include/llama.h	(file)	\bllama_vram_settle_final\b	1	required	the API
 dflash2-pack-load	src/llama-model-loader.cpp	(file)	new llama_file\(basalt->path\.c_str\(\)	1	required	a pack part's path (PACK#dflash2, the block drafter) opens the pack's file
+draft-tap-rows	src/llama-context.cpp	llama_context::decode	extract_layer_inputs\(res, n_tokens_prev, ubatch\)	1	required	the ubatch (positions and sequences) reaches the layer-input extraction (round L, the DFlash2 tap rows, --spec-draft-tap-rows)
+draft-tap-rows	src/llama-context.cpp	llama_context::extract_layer_inputs	\blayer_inp_pos_min\b	2	required	the target copies a sequence's layer-input rows from its floor only, by runs at their offsets
+draft-tap-rows	src/llama-context.h	(file)	\bset_embeddings_layer_inp_pos_min\b	1	required	the floor per sequence
+draft-tap-rows	src/llama-ext.h	(file)	\bllama_(set_embeddings_layer_inp_pos_min|embeddings_layer_inp_rows_skipped|model_n_swa_layers)\b	3	required	the API: the floor, the rows not copied and the drafter's sliding-window layers
+draft-tap-rows	src/llama-model.cpp	(file)	\bllama_model_n_swa_layers\b	1	required	the sliding-window layers counted from the hyperparameters (array metadata is not among the model's meta strings)
+draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	llama_set_embeddings_layer_inp_pos_min\(	2	required	a prompt sets the floor (prompt_end), begin clears it
+draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	tap_from\[seq_id\] - pos0	1	required	process skips the prompt rows below the floor and restarts a window that held earlier rows
+draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	Basalt's tap rows %s	1	required	the switch with its ON/OFF line (on only when every drafter layer attends at most 2048 positions)
+draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	draft-dflash tap rows: 	1	required	the use counters: prompts, rows not fed, rows not copied, windows restarted
+draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	tap_rows \|\| target_pos == 0	1	required	a cached prefix that ends before the window is reused: the window restarts there (Basalt's forget_before) instead of a full target re-read
+draft-tap-rows	common/speculative.cpp	(file)	void common_speculative_prompt_end\(	1	required	the prompt's last position reaches the drafters (none beside EAGLE3, which reads every row)
+draft-tap-rows	common/speculative.h	(file)	\bcommon_speculative_prompt_end\b	1	required	the API
+draft-tap-rows	common/common.h	common_params_speculative_draft	\bdraft_tap_rows\b	1	required	the switch, off by default
+draft-tap-rows	common/arg.cpp	(file)	--spec-draft-tap-rows	1	required	the flag
+draft-tap-rows	tools/server/server-context.cpp	(file)	common_speculative_prompt_end\(	1	required	the server gives a prompt's last position before filling its batch (-1 with media)
