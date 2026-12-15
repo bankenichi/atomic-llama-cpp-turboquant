@@ -24,6 +24,7 @@ set(LLAMA_CORE_SOURCES
     llama-impl.cpp
     llama-elastic.cpp
     llama-elastic-arena.cpp
+    llama-crash-trace.cpp
     llama-io.cpp
     llama-kv-cache.cpp
     llama-kv-cache-iswa.cpp

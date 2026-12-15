@@ -913,3 +913,4 @@ ple-ahead	src/llama-context.cpp	(file)	^void llama_prefetch_prompt\(	1	required	
 ple-ahead	include/llama.h	(file)	\bllama_prefetch_prompt\(	1	required	the API, declared
 ple-ahead	tools/server/server-context.cpp	(file)	\bllama_prefetch_prompt\(ctx_tgt,	1	required	the server reads the next prompt batch's rows ahead before it decodes this one (the one-chunk order)
 ple-ahead	src/models/qwen4exp.cpp	(file)	\bstruct pt_end\b	1	required	the PLE input's host time by part under LLAMA_HOST_TIMING (predecessors, rows, table read, the rest)
+crash-trace	src/CMakeLists.txt	(file)	llama-crash-trace\.cpp	1	required	a crash's stack on stderr under LLAMA_CRASH_TRACE=1 (Windows; a diagnostic for card runs)
