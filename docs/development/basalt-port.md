@@ -2616,6 +2616,15 @@ DFlash2 from the pack against drafting off, the QSA ids' KLD at 16k). What it fo
   refill's order now take the tier's routed counts and then its profile rank, as Basalt's `plan_routed_trades` takes
   the decoding slots' recent routing and `order_loan_return` the routing histogram and then the profile (CPU test:
   the trades and the order follow the caller's counts and rank).
+- After it, on the card (build c730d12da, `-b 2048 -ub 512`, every switch of pieces 2-5 on, and the stack less the
+  warm-up and less the refill): no crash, the greedy output of both requests equal to the cell-ids arm's in every
+  arm, the DFlash2 drafter accepting 103 and 102 of 133 and 131 drafted tokens, and the lent path's 8k KLD against
+  one piece of 8,192 0.0156 (the piece path 0.0164; floor 0.019). Two counters the arm requires were missing: the
+  elastic KV's ON line and the refill's counter went through the library's info log, which the server drops. They
+  now print on stderr as round L's other switch lines, and `LLAMA_MOE_CACHE_LOAN_REFILL` prints OFF as well as ON.
+  On the lent prompt path the refill is always on, so the switch's part there is the trades: the counter line
+  carries both (`a prompt's loan returned: N experts refilled (...), K traded out before its lends (...)`), printed
+  when either path's loan returns, and the stacked arms require K above zero.
 
 ### Round L, piece 3: the prompt as one chunk on lent buffers
 
@@ -2687,7 +2696,9 @@ two conversations at 175.3 and 174.9 tok/s against the default's 194.3 and 205.2
 40. The likely cause: a prompt's streaming ring borrows about 896 slots from the cache, and the give-back returns
 them empty unless `LLAMA_MOE_CACHE_LOAN_REFILL=1` (round K's design d, opt-in); Basalt's loan return always
 refills. The refill now prints one line when a prompt's loan comes back (`a prompt's loan returned: N experts
-refilled`), and the job has the refill alone (`loan_refill`), the warm-up alone (`pw`) and both (`pw_refill`).
+refilled (...), K traded out before its lends (...)`), and the job has the refill alone (`loan_refill`), the warm-up
+alone (`pw`) and both (`pw_refill`). On the lent prompt path (piece 3) the refill is always on and the line prints
+there too; the stacked arms require its trades.
 
 The DFlash2 engagement regex. The job's DFlash2 arms required the line `speculative decoding enabled:
 draft-dflash2`, which the fork never prints, so they would have failed on zero uses; they now require the

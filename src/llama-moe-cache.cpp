@@ -1254,6 +1254,7 @@ struct llama_moe_cache::impl {
     size_t n_loan_traded     = 0;
     size_t n_loan_refilled   = 0;
     size_t loan_refill_bytes = 0;
+    size_t n_traded_said     = 0; // n_loan_traded at the last loan-returned line
 
     // round B of the Basalt port (llama-elastic.h): the one cached group whose banks give way to the elastic KV, in
     // elastic buffers backed by the segments of elastic_arena; the slots below its first backed segment are retired
@@ -2936,11 +2937,15 @@ struct llama_moe_cache::impl {
             basalt::prefill::Prefill::kStreamAllMinDefault, basalt::prefill::Prefill::kStreamAllMinCap);
         stream_desc.stream      = stream_hook;
         stream_desc.stream_user = this;
+        // on stderr as round L's other switch lines: the server's log drops the library's info lines
         if (const char * e = getenv("LLAMA_MOE_CACHE_LOAN_REFILL"); e != nullptr && strcmp(e, "1") == 0) {
             loan_refill = true;
-            LLAMA_LOG_INFO("%s: prefill streaming: before a ring's lend the experts used lately trade places out of its "
-                "slots, and after the prompt its slots are refilled (LLAMA_MOE_CACHE_LOAN_REFILL)\n", __func__);
         }
+        fprintf(stderr, "%s: the loan's trades and refill (LLAMA_MOE_CACHE_LOAN_REFILL): %s\n", __func__,
+            loan_refill ? "ON (before a lend the experts used lately trade places out of its slots, and the slots are "
+                          "refilled when the prompt's loan returns)"
+                        : "OFF (a ring's lend gives its slots back empty; the lent prompt path refills them)");
+        fflush(stderr);
         if (const char * e = getenv("LLAMA_MOE_STREAM_INPLACE"); e == nullptr || strcmp(e, "0") != 0) {
             init_stream_inplace();
         }
@@ -3217,8 +3222,7 @@ struct llama_moe_cache::impl {
             }
             // round L piece 5: the use counter once a prompt's loan comes back (the arm requires it non-zero)
             if (loan_refill && stream_list.empty()) {
-                LLAMA_LOG_INFO("llama_moe_cache: a prompt's loan returned: %zu experts refilled (%zu in all)\n",
-                    n_loan_refilled - n_refilled0, n_loan_refilled);
+                loan_returned_line(n_loan_refilled - n_refilled0);
             }
             lm_ig      = -1;
             lm_extra   = 0;
@@ -3607,6 +3611,7 @@ struct llama_moe_cache::impl {
         if (!stream) {
             return;
         }
+        const size_t r0 = n_loan_refilled;
         for (group & g : groups) {
             if (!g.lru.lent.empty()) {
                 const size_t n0 = n_loan_refilled;
@@ -3614,6 +3619,19 @@ struct llama_moe_cache::impl {
                 n_pp_refilled += n_loan_refilled - n0;
             }
         }
+        // the lent path refills always; LLAMA_MOE_CACHE_LOAN_REFILL's part here is the trades before the lends
+        if (loan_refill) {
+            loan_returned_line(n_loan_refilled - r0);
+        }
+    }
+
+    // the use counter of LLAMA_MOE_CACHE_LOAN_REFILL, once a prompt's loan comes back (the job's arms require it
+    // non-zero: the refill on the ring's lend, the trades on the lent prompt path)
+    void loan_returned_line(size_t refilled) {
+        fprintf(stderr, "llama_moe_cache: a prompt's loan returned: %zu experts refilled (%zu in all), %zu traded out "
+            "before its lends (%zu in all)\n", refilled, n_loan_refilled, n_loan_traded - n_traded_said, n_loan_traded);
+        fflush(stderr);
+        n_traded_said = n_loan_traded;
     }
 
     // a prompt batch is over and the next one of the same prompt may follow: the slots come back empty (the elastic KV

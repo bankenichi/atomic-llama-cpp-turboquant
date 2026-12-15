@@ -722,9 +722,11 @@ llama_context::llama_context(
                 if (const char * e = getenv("LLAMA_ELASTIC_KV_FLOOR"); e != nullptr && atoll(e) > 0) {
                     floor = atoll(e);
                 }
-                LLAMA_LOG_INFO("%s: elastic KV: Basalt's server figures (LLAMA_ELASTIC_KV_SLOTS): %s\n", __func__,
+                // on stderr as round L's other switch lines: the server's log drops the library's info lines
+                fprintf(stderr, "%s: elastic KV: Basalt's server figures (LLAMA_ELASTIC_KV_SLOTS): %s\n", __func__,
                     elastic_slots ? "ON (pooled slots: 4096 cells at start, a grow of 4096)"
                                   : "OFF (a solo session's: 32768 cells at start, a grow of 16384)");
+                fflush(stderr);
                 ereq = std::make_unique<llama_elastic_request>(floor);
             }
         }
