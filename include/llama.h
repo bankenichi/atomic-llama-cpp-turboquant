@@ -1332,6 +1332,11 @@ extern "C" {
     LLAMA_API void llama_prefetch_tokens(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos,
                                          const llama_token * tokens, int32_t n_tokens, int32_t i_first);
 
+    // The next prompt batch, read for as llama_prefetch_tokens does when the context's read-ahead is on
+    // (LLAMA_PLE_AHEAD=1, fork); a no-op otherwise. A server calls it before it decodes the batch before them.
+    LLAMA_API void llama_prefetch_prompt(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos,
+                                         const llama_token * tokens, int32_t n_tokens, int32_t i_first);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

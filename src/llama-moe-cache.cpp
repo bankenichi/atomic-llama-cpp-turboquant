@@ -1236,6 +1236,16 @@ struct llama_moe_cache::impl {
     size_t   n_lm_batches = 0, n_lm_reused = 0;
     ggml_context_ptr lm_ctx;    // the boundary tensor
 
+    // round L piece 3 (LLAMA_PROMPT_LEND, Basalt's prompt loan: serve/loans.cpp, serve/prompt.cpp): a prompt batch's
+    // buffers sit in slots lent below the ring, with it, from the streamed group with the most slots, and a layer's
+    // experts stay cached besides them (the boundary's rule); after the batch the slots come back and are refilled in
+    // Basalt's batches of a loan's return
+    bool     pp_on    = false; // a prompt batch holds the loan
+    bool     pp_paused = false; // between the batches of one prompt: the slots are back, the refill waits for pp_end
+    int32_t  pp_ig    = -1;    // the cache group that lends
+    int32_t  pp_extra = 0;     // its slots lent below the ring for the buffers
+    size_t   n_pp_lends = 0, n_pp_grown = 0, n_pp_batches = 0, n_pp_refilled = 0;
+
     // design d, opt-in until its run on the card (LLAMA_MOE_CACHE_LOAN_REFILL=1): before the ring's lend, the experts
     // their layers used lately trade places out of the lent slots, and after the prompt the slots are refilled with the
     // experts the lend took (Basalt's loan rules, moe_cache_lru::trade_before_lend and refill)
@@ -3184,7 +3194,7 @@ struct llama_moe_cache::impl {
         // layer-major batch's 2g entries and its boundary, or the default two before one): back as well, then lent
         // again below with a fence, since the copies of one layout's entries are not ordered after the graphs that read
         // the other's
-        if (lent && ((stream_list.empty() && !lm_on) || lend_n_buf != stream_n_buf)) {
+        if (lent && ((stream_list.empty() && !lm_on && !pp_on) || lend_n_buf != stream_n_buf)) {
             stream->drain();
             for (group & g : groups) {
                 if (g.lru.n_lent > 0) {
@@ -3456,6 +3466,165 @@ struct llama_moe_cache::impl {
         return t;
     }
 
+    // round L piece 3: the group that lends a prompt batch its buffers, and its slots' storage (as lm_begin's)
+    int32_t pp_group() const {
+        int32_t ig = -1;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (stream_group_ok(groups[i], stream_device) && (ig < 0 || groups[i].n_slots > groups[ig].n_slots)) {
+                ig = (int32_t) i;
+            }
+        }
+        return ig;
+    }
+
+    static ggml_tensor * slot_store(const group & g) {
+        ggml_tensor * base = g.blob_bank;
+        for (ggml_tensor * b : g.banks) {
+            if (base == nullptr || (g.blob_bank == nullptr && b->nb[2] > base->nb[2])) {
+                base = b;
+            }
+        }
+        return base != nullptr && base->buffer != nullptr ? base : nullptr;
+    }
+
+    // the bytes a prompt loan can hold now: the slots below the ring above the retired ones and a layer's experts
+    size_t pp_lendable() const {
+        if (!stream || lm_on) {
+            return 0;
+        }
+        const int32_t ig = pp_group();
+        if (ig < 0) {
+            return 0;
+        }
+        const group & g = groups[ig];
+        const ggml_tensor * base = slot_store(g);
+        if (base == nullptr) {
+            return 0;
+        }
+        const int64_t n = (int64_t) stream_ring0(g) - g.lru.n_retired - stream_n_expert(g);
+        return n > 0 ? (size_t) n*base->nb[2] : 0;
+    }
+
+    // a prompt batch's buffers of `bytes`: the slots below the ring, lent with it (the default ring of two); nullptr when
+    // the cache cannot lend them and keep a layer's experts. A larger request in the same batch lends more slots below
+    // (the allocator frees its buffer before it asks for the larger one); the experts every lend took come back at pp_end
+    void * pp_lend(size_t bytes) {
+        if (!stream || lm_on) {
+            return nullptr;
+        }
+        const int32_t ig = pp_group();
+        if (ig < 0) {
+            return nullptr;
+        }
+        group & g = groups[ig];
+        ggml_tensor * base = slot_store(g);
+        if (base == nullptr) {
+            return nullptr;
+        }
+        const size_t  S     = base->nb[2];
+        const int32_t extra = (int32_t) ((bytes + S - 1)/S);
+        if (stream_ring0(g) - extra < g.lru.n_retired + stream_n_expert(g)) {
+            return nullptr;
+        }
+        stream_n_buf = 2;
+        bool lent = false;
+        for (const group & gg : groups) {
+            lent = lent || gg.lru.n_lent > 0;
+        }
+        std::vector<std::vector<llama_moe_loan::LentEntry>> taken(groups.size());
+        if (lent && (pp_ig != ig || pp_extra < extra || lend_n_buf != stream_n_buf)) {
+            // the slots lent now hold no buffer this large (or only the ring): back, and lent again below; what the
+            // earlier lends took stays listed for the refill
+            stream->drain();
+            for (size_t i = 0; i < groups.size(); ++i) {
+                group & gg = groups[i];
+                if (gg.lru.n_lent > 0) {
+                    taken[i] = std::move(gg.lru.lent);
+                    gg.lru.lent.clear();
+                    gg.lru.give_back();
+                }
+            }
+            if (pp_on) {
+                n_pp_grown++;
+            }
+            lm_ig      = -1;
+            lm_extra   = 0;
+            lend_n_buf = 0;
+        }
+        if (g.lru.n_lent == 0) {
+            // what a paused loan of the same prompt took waits for pp_end's refill: lend() starts its list anew
+            for (size_t i = 0; i < groups.size(); ++i) {
+                auto & l = groups[i].lru.lent;
+                taken[i].insert(taken[i].end(), l.begin(), l.end());
+                l.clear();
+            }
+            admit_wait(g);
+            if (loan_refill) {
+                trade_loan(g, stream_ring0(g) - extra);
+            }
+            g.lru.lend(stream_ring0(g) - extra, g.n_slots);
+            n_stream_lends++;
+            n_pp_lends++;
+            lend_n_buf = stream_n_buf;
+            lm_fence   = true; // the ring's copies wait for the graphs queued before, which may read these slots
+            pp_ig      = ig;
+            pp_extra   = extra;
+        }
+        for (size_t i = 0; i < groups.size(); ++i) {
+            auto & l = groups[i].lru.lent;
+            l.insert(l.end(), taken[i].begin(), taken[i].end());
+        }
+        pp_on = true;
+        return (char *) base->data + (size_t) (stream_ring0(g) - pp_extra)*S;
+    }
+
+    // the prompt batch is over: its slots come back and the experts the lends took are uploaded again, in Basalt's
+    // batches of a loan's return (through the admitter when the hosted MoE runs, else on the compute stream ahead of
+    // the next graph; either way after the graphs that used the buffers)
+    void pp_end() {
+        if (!pp_on && !pp_paused) {
+            return;
+        }
+        pp_pause();
+        pp_paused = false;
+        n_pp_batches++;
+        if (!stream) {
+            return;
+        }
+        for (group & g : groups) {
+            if (!g.lru.lent.empty()) {
+                const size_t n0 = n_loan_refilled;
+                refill_loan(g);
+                n_pp_refilled += n_loan_refilled - n0;
+            }
+        }
+    }
+
+    // a prompt batch is over and the next one of the same prompt may follow: the slots come back empty (the elastic KV
+    // can take them, the next batch lends them again) and the experts the lends took wait for pp_end's refill, so a
+    // long prompt read in many batches refills once
+    void pp_pause() {
+        if (!pp_on) {
+            return;
+        }
+        pp_on     = false;
+        pp_paused = true;
+        if (!stream) {
+            return;
+        }
+        stream->drain();
+        for (group & g : groups) {
+            if (g.lru.n_lent > 0) {
+                g.lru.give_back();
+            }
+        }
+        pp_ig      = -1;
+        pp_extra   = 0;
+        lm_ig      = -1;
+        lm_extra   = 0;
+        lend_n_buf = 0;
+    }
+
     ggml_tensor * get_stream_weight(const ggml_tensor * w) const {
         const auto it = stream_views.find(w);
         return it != stream_views.end() ? it->second : nullptr;
@@ -3692,6 +3861,11 @@ struct llama_moe_cache::impl {
             return true;
         }
         const int32_t k = (int32_t) (g.n_slots - live_after);
+        if (pp_on && g.lru.n_lent > 0 && k > g.lru.lent0) {
+            // round L piece 3: a prompt batch's buffers are in the lent slots until it ends
+            err = "the prompt batch holds the slots the cut needs";
+            return false;
+        }
         if (stream) {
             stream->release_all();
             stream->drain();
@@ -4106,6 +4280,34 @@ ggml_tensor * llama_moe_cache::lm_begin(int64_t width, int64_t rows, int64_t n_p
 void llama_moe_cache::lm_piece(int32_t group, uint32_t piece) {
     pimpl->lm_gi = group;
     pimpl->lm_k  = piece;
+}
+
+ggml_backend_buffer_type_t llama_moe_cache::pp_buft() const {
+    const int32_t ig = pimpl->stream ? pimpl->pp_group() : -1;
+    return ig >= 0 ? pimpl->devices[pimpl->groups[ig].id].buft : nullptr;
+}
+
+size_t llama_moe_cache::pp_lendable() const {
+    return pimpl->pp_lendable();
+}
+
+void * llama_moe_cache::pp_lend(size_t bytes) {
+    return pimpl->pp_lend(bytes);
+}
+
+void llama_moe_cache::pp_end() {
+    pimpl->pp_end();
+}
+
+void llama_moe_cache::pp_pause() {
+    pimpl->pp_pause();
+}
+
+void llama_moe_cache::pp_stats(size_t & lends, size_t & grown, size_t & batches, size_t & refilled) const {
+    lends    = pimpl->n_pp_lends;
+    grown    = pimpl->n_pp_grown;
+    batches  = pimpl->n_pp_batches;
+    refilled = pimpl->n_pp_refilled;
 }
 
 void llama_moe_cache::lm_end() {

@@ -2538,6 +2538,9 @@ the default one switch at a time, then stack; every arm carries a DFlash2 column
 | DFlash2 adaptive window | `--spec-draft-cum` | a4978512d | Basalt's `DraftCumAdapt` over the DFlash2 bins (its acceptance over 76,100 windows), in the walk since design e | `df7_pack_rows_tap_cum` |
 | Verify window up to 8 as kept graphs (shape graphs) | `LLAMA_SHAPE_GRAPHS=draft,verify` | this round | the drafter as in the job, 160 tokens: the target's verify graphs reused 122 of 128 times (0 without), with `--spec-draft-cum` 136 of 146 and its one-token steps 13 of 14 (0 of 14); the drafter's decodes 123 of 128 on their kept graphs (about 90 % reused without); outputs equal to the arms without (with and without the cumulative rule) | `df7_pack_rows_tap_cum_shape`, the stack |
 | Basalt's QSA form (piece 4) | `LLAMA_QSA_IDS=1` | this round | the same selection: with the lists sorted ascending (`LLAMA_QSA_IDS_SORT=1`, the mask path's sum order) the KLD against the mask path equals the default's against itself in every figure (one 4,096-token chunk, PPL 7.744197, max 0.000054 from the stored base); unsorted 0.0097 (96.3 % same top), the sum order alone, the same to 6 digits with 1 or 8 score windows an ubatch; greedy output at ~4.8k equal to the mask path's, with and without the DFlash2 verify; compute buffers at 512k, -ub 4096 (CPU estimate): 1,453 MiB without the ubatch fit against the mask path's 7,848 (1,560 with the fit) | `qsa_ids`, `qsa_ids_full` (no fit), `qsa_ids_df7`, the stack and `stack_mtp` without the fit, KLD at 16k |
+| The prompt as one chunk on lent buffers (piece 3) | `LLAMA_PROMPT_LEND=1` (`=host`: the CPU check) | this round | KLD on the pack, 2 chunks of 2,048, each one batch: the lent path at `-ub 512` (one chunk of 2,048 on the prompt scheduler, its buffer released and taken again for the second batch) against one piece of 2,048: mean 0.000000, max 0.000052, 100 % same top (the piece path at `-ub 512`: 0.0058, 97.2 %); the server at `-b 4096 -ub 512`: a 4,096-token batch and a 1,707-token batch each one chunk, the loan returned at the next prompt, greedy output equal to the piece path's on both requests | `qsa_ids_lend`, the stack |
+| Single-piece prompts | `-ub 8192`, `-ub 16384` | (flags) | | `qsa_ids_ub8192`, `qsa_ids_ub16384` |
+| The PLE input read ahead (piece 3, B) | `LLAMA_PLE_AHEAD=1` | this round | ON on the pack (its table is read from the mapping); the PLE input's host time by part: the table read about 15 ms of a 512-token input, the predecessors and the rows about 0.1 ms; with the read-ahead the read about 6 ms (CPU, not a speed result); greedy output equal | `ple_ahead`, the stack |
 
 The device-side stop rule (piece 2): Basalt has one only for its MTP chain, a conditional graph node per chain step
 (`mtp_draft_cond`, `mtp_chain_keep` in `verify_kernels.cu`: step j+1 runs only while the product of the bins'
@@ -2585,6 +2588,48 @@ DFlash2 from the pack against drafting off, the QSA ids' KLD at 16k). What it fo
   prints once a request and at exit as well.
 - The KLD runs' MoE cache went from 8,000 to 6,000 MiB: at 8,000 the 16k pass spilled the CUDA pool into system memory
   (59 s a pass; 13 s at 6,000).
+
+### Round L, piece 3: the prompt as one chunk on lent buffers
+
+Basalt reads a prompt in chunks sized by the bytes its loan can hold (`plan_lend`, `serve/prompt.cpp`), on buffers lent
+from the expert cache's slots and returned when the prompt ends (`serve/loans.cpp`). The fork's form, behind
+`LLAMA_PROMPT_LEND=1`:
+
+- A batch above `n_ubatch` is split again into chunks of up to `n_batch` tokens, once the memory has grown for it. The
+  chunk is the largest on the 256-token grid whose compute buffer the loan holds. The buffer is a line in the chunk's
+  tokens and outputs, measured at reserve over all cells (two corners of the scheduler's split-only reserve).
+- The chunks run on a scheduler of their own (`pp_e`, swapped in as the kept verify graphs are). Its device buffer type
+  allocates through a lender: the expert cache lends the slots below the streaming ring, and a CUDA buffer wraps them
+  without owning them (`ggml_backend_cuda_buffer_from_device_ptr`, `borrowed`).
+- The allocator keeps its plan and frees the buffers at the batch's end (`ggml_gallocr_release_buffers`); the next
+  batch takes them again at the plan's sizes. So the loan holds only while a batch runs.
+- Between the batches of one prompt the slots go back empty and the list of what the loan took is kept
+  (`pp_pause`). At the first decode that is not a prompt chunk the experts the loans took are refilled, in Basalt's
+  batches of a loan's return (`pp_end`). A 150k read does not refill the cache every 16k batch.
+- Off: a draft context, embeddings, non-causal attention, the KV host tail, the layer-major order, a batch grid too
+  narrow for a larger chunk (`n_batch / 256 < n_ubatch / 256 + 2`), no memory, no lender. Each prints its reason.
+
+The line measured over all cells is an upper bound when every token is an output: at 2,048 outputs (perplexity) it
+gives 2,087 MiB where the buffer took 1,117 MiB, because the logits and the layers' tensors do not live at once. A
+server prompt has one output; the line and the buffer then agree (1,445.6 MiB at 4,096 tokens on the CPU check).
+
+Part A, the layer-major graph reuse: decided against, with its blocker named. On the one-chunk path a batch is one
+graph, so the layer-major order's purpose (one upload of each expert a batch) is served without it, and the
+layer-major order is excluded from it. A graph per group shared across depths needs every depth-dependent shape (the
+KV views' `n_kv`, the QSA pool count) as a run-time input; ggml's graphs take them as shapes, and Basalt's kernels
+take lengths at run time. The CPU check shows the cost the piece order pays: a 4,096-token batch at `-ub 512` built
+8 graphs (none reused, each an allocator run) where the lent path built 1. Each prompt batch now prints its graphs
+built and reused, the host time outside the compute calls and the chunks on lent buffers; the job reads it.
+
+Part B, the PLE input once a batch: the input's host time is almost all the read of the per-layer table's rows from
+the mapping (by part under `LLAMA_HOST_TIMING`: table read about 15 ms for a 512-token input on the CPU check, the
+predecessors and the rows about 0.1 ms). `LLAMA_PLE_AHEAD=1` reads the next ubatch's rows in the background while
+this one computes (the piece order) and, from the server, the next prompt batch's rows while this batch decodes (the
+one-chunk order). The unread-row filter is now linear (it was quadratic in the rows).
+
+Not CPU-checkable, each with its arm: the cache's loan and the borrowed CUDA buffers (`smoke_pp` before the job:
+the ON line, chunks and returned loans non-zero, the 16k KLD of the lent path against the piece path under the 0.019
+floor), the chunk sizes the card's loan allows at depth, and the speed of both parts.
 
 ## Not yet ported
 

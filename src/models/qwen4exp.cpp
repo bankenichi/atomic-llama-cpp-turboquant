@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <unordered_set>
 
 // the beta and alpha matrices of a GDN layer, views of the merged one where the loader merged them (beta rows first)
 static std::pair<ggml_tensor *, ggml_tensor *> qwen4exp_gdn_beta_alpha(ggml_context * ctx, const llama_layer & layer, int64_t h_v) {
@@ -1898,11 +1899,51 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(ubatch->n_seq_id[i] == 1 && "PLE n-gram embeddings do not support tokens shared by multiple sequences");
     }
 
+    // fork (round L piece 3, B): with LLAMA_HOST_TIMING, a prompt-sized input's parts on stderr every 8 calls
+    static const bool pt_on = [] {
+        const char * e = getenv("LLAMA_HOST_TIMING");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    struct pt_acc { int64_t n = 0, tok = 0, prev = 0, rows = 0, read = 0, set = 0; };
+    static pt_acc pt;
+    const bool pt_this = pt_on && ubatch->n_tokens > 64;
+    int64_t pt_t = pt_this ? ggml_time_us() : 0;
+    const auto pt_lap = [&](int64_t & acc) {
+        if (pt_this) {
+            const int64_t t = ggml_time_us();
+            acc += t - pt_t;
+            pt_t = t;
+        }
+    };
+
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, hparams.ple_ngram_size - 1, prev);
+    pt_lap(pt.prev);
 
     std::vector<int32_t> idx;
     qwen4exp_ple_rows(hparams, *ubatch, prev, idx);
+    pt_lap(pt.rows);
+
+    struct pt_end {
+        bool on; const int64_t & t; const int64_t n_tok;
+        ~pt_end() {
+            if (!on) {
+                return;
+            }
+            pt.set += ggml_time_us() - t;
+            pt.n++;
+            pt.tok += n_tok;
+            if (pt.n % 8 == 0) {
+                const double n = (double) pt.n;
+                fprintf(stderr, "qwen4exp: PLE input (LLAMA_HOST_TIMING): %lld inputs of more than 64 tokens, %.0f "
+                    "tokens each; ms each: predecessors %.2f, rows %.2f, table read %.2f, the rest %.2f\n",
+                    (long long) pt.n, pt.tok / n, pt.prev / n / 1e3, pt.rows / n / 1e3, pt.read / n / 1e3,
+                    pt.set / n / 1e3);
+                fflush(stderr);
+            }
+        }
+    };
+    pt_end pt_e { pt_this, pt_t, (int64_t) ubatch->n_tokens };
 
     if (defer != nullptr) {
         // gathered by the worker while the scheduler launches the graph; rows a draft already read for in the
@@ -1926,6 +1967,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             llama_prefetch_rows(ple, need.data(), need.size());
         }
     }
+    pt_lap(pt.read);
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
@@ -2026,15 +2068,20 @@ std::vector<int32_t> llama_model_qwen4exp::take_unread(const std::vector<int32_t
     if (pf_rows.empty()) {
         return idx;
     }
-    // a row still queued for the background thread is asked for here, so its read starts beside the others
+    // a row still queued for the background thread is asked for here, so its read starts beside the others (a set of
+    // the rows read: a prompt's read-ahead lists tens of thousands, round L piece 3)
     const uint64_t done = llama_prefetch_async_done();
+    std::unordered_set<int32_t> read;
+    read.reserve(pf_rows.size());
+    for (const auto & e : pf_rows) {
+        if (e.second != 0 && e.second <= done) {
+            read.insert(e.first);
+        }
+    }
     std::vector<int32_t> need;
     need.reserve(idx.size());
     for (const int32_t r : idx) {
-        const auto f = std::find_if(pf_rows.begin(), pf_rows.end(), [&](const auto & e) {
-            return e.first == r && e.second != 0 && e.second <= done;
-        });
-        if (f == pf_rows.end()) {
+        if (read.count(r) == 0) {
             need.push_back(r);
         }
     }

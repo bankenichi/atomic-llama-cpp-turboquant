@@ -880,3 +880,31 @@ shape-graphs	src/llama-context.cpp	llama_context::decode	shape_graphs_report\(sh
 shape-graphs	src/llama-context.cpp	(file)	LLAMA_SHAPE_GRAPHS	1	required	the switch with its ON/OFF lines
 shape-graphs	src/llama-context.cpp	llama_context::mtp_chain_entry_for	\(uint64_t\) kind << 40	1	required	the entry key carries the kind
 shape-graphs	src/llama-context.h	(file)	\bshape_graphs_(draft|verify)\b	2	required	the two switches
+prompt-lend	ggml/src/ggml-alloc.c	ggml_gallocr_alloc_graph	failed to allocate %s buffer again	1	required	buffers that ggml_gallocr_release_buffers freed come back at the plan's sizes before the graph's tensors are placed (the prompt scheduler's lent buffers between batches)
+prompt-lend	ggml/src/ggml-alloc.c	(file)	^void ggml_gallocr_release_buffers\(	1	required	frees a buffer type's compute buffers and keeps the plan
+prompt-lend	ggml/include/ggml-alloc.h	(file)	\bggml_gallocr_release_buffers\(	1	required	the allocator's release, declared
+prompt-lend	ggml/include/ggml-backend.h	(file)	\bggml_backend_sched_release_buffers\(	1	required	the scheduler's release of one buffer type's compute buffers, declared
+prompt-lend	ggml/include/ggml-backend.h	(file)	\bggml_backend_lend_buft_new\(	1	required	a buffer type that allocates through a lender (the expert cache's slots below the ring), declared
+prompt-lend	ggml/src/ggml-backend.cpp	ggml_backend_sched_release_buffers	\bggml_gallocr_release_buffers\(	1	required	the scheduler's release goes to its allocator, without a device wait
+prompt-lend	ggml/src/ggml-backend.cpp	(file)	\bggml_backend_lend_buft_alloc_buffer\b	2	required	the lending type's allocation: lend, wrap, else the base type allocates
+prompt-lend	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_buffer_from_device_ptr\"	1	required	a CUDA buffer over device memory it does not own (the lent slots)
+prompt-lend	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	if \(borrowed\)	1	required	freeing a borrowed buffer gives nothing back to the driver
+prompt-lend	src/llama-context.cpp	llama_context::llama_context	\"LLAMA_PROMPT_LEND\"	1	required	the switch (1: the expert cache lends, host: the CPU check)
+prompt-lend	src/llama-context.cpp	llama_context::sched_reserve	\bpp_setup\(mctx\.get\(\)\)	1	required	the prompt scheduler and its buffer's line, measured over all cells after the reserve
+prompt-lend	src/llama-context.cpp	llama_context::sched_reserve	\bgraph_max_nodes\(cparams\.n_batch\)	1	required	the reserve's graph result holds a chunk of up to n_batch tokens
+prompt-lend	src/llama-context.cpp	llama_context::decode	\bpp_plan\(n_tokens_all, n_outputs_all\)	1	required	the chunk the loan holds once the memory grew for the batch; the batch split again in it
+prompt-lend	src/llama-context.cpp	llama_context::decode	pp_ub \? &pp_e	1	required	a chunk above n_ubatch runs on the prompt scheduler
+prompt-lend	src/llama-context.cpp	llama_context::decode	\bpp_end_r\b	2	required	the batch's buffers are released on every exit
+prompt-lend	src/llama-context.cpp	llama_context::~llama_context	\bggml_backend_lend_buft_free\(pp_buft\)	1	required	the prompt scheduler goes before its lending type
+prompt-lend	src/llama-context.cpp	llama_context::~llama_context	\bpp_report\(true\)	1	required	the use counters at exit
+prompt-lend	src/llama-context.h	(file)	\bmtp_chain_entry\s+pp_e;	1	required	the prompt scheduler's entry
+prompt-lend	src/llama-context.cpp	llama_context::decode	\bstruct pb_line\b	1	required	a prompt batch's line: graphs built (each an allocator run), reused, host ms outside the compute calls, chunks on lent buffers
+prompt-lend	src/llama-context.cpp	llama_context::process_ubatch	\bn_built\+\+	1	required	a graph built and allocated, counted for the prompt batch's line
+prompt-lend	src/llama-context.cpp	llama_context::process_ubatch	\bt_compute_us \+=	1	required	the compute call's time, for the host time outside it
+ple-ahead	src/llama-context.cpp	llama_context::llama_context	\"LLAMA_PLE_AHEAD\"	1	required	the switch, ON only when the per-layer table is read from the mapping
+ple-ahead	src/llama-context.cpp	llama_context::process_ubatch	\bmodel\.prefetch_next\(\*next,	1	required	the next ubatch's table rows read in the background while this one computes (the piece order)
+ple-ahead	src/llama-context.cpp	llama_context::~llama_context	\bple_ahead_report\(true\)	1	required	the read-ahead's counters at exit
+ple-ahead	src/llama-context.cpp	(file)	^void llama_prefetch_prompt\(	1	required	the API: the next prompt batch's rows, read ahead
+ple-ahead	include/llama.h	(file)	\bllama_prefetch_prompt\(	1	required	the API, declared
+ple-ahead	tools/server/server-context.cpp	(file)	\bllama_prefetch_prompt\(ctx_tgt,	1	required	the server reads the next prompt batch's rows ahead before it decodes this one (the one-chunk order)
+ple-ahead	src/models/qwen4exp.cpp	(file)	\bstruct pt_end\b	1	required	the PLE input's host time by part under LLAMA_HOST_TIMING (predecessors, rows, table read, the rest)

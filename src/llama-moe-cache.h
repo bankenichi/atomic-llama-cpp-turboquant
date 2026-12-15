@@ -110,6 +110,19 @@ public:
     // and to the default ring of two
     void lm_end();
 
+    // round L piece 3 (LLAMA_PROMPT_LEND, Basalt's prompt loan): the device buffer type of the group that lends a prompt
+    // batch its buffers (nullptr without prefill streaming); the bytes it can lend now; a loan of `bytes` below the ring,
+    // with it (nullptr if the cache cannot lend them and keep a layer's experts; a larger request in the same batch
+    // lends more); a batch's end with more of the prompt to come (pp_pause: the slots back empty, the refill waits);
+    // the prompt's end (pp_end: the slots back, refilled in Basalt's batches of a loan's return)
+    ggml_backend_buffer_type_t pp_buft() const;
+    size_t pp_lendable() const;
+    void * pp_lend(size_t bytes);
+    void   pp_pause();
+    void   pp_end();
+    // the loan's counters: lends, lends grown within a batch, batches, slots refilled
+    void   pp_stats(size_t & lends, size_t & grown, size_t & batches, size_t & refilled) const;
+
     // prefill streaming's running totals (false without streaming): the expert bytes uploaded from the host, the bytes
     // copied from cached slots, and the streamed graphs. The context prints them with its host timing after each prompt,
     // so a server that is killed still shows what crossed the link per prompt

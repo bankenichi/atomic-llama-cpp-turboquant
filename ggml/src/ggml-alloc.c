@@ -1064,6 +1064,27 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         }
     }
 
+    // fork (round L piece 3): buffers released by ggml_gallocr_release_buffers (or a reserve that only measured) come
+    // back at the plan's sizes; a buffer type used several times shares one buffer
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buffers[i] != NULL) {
+            continue;
+        }
+        for (int j = 0; j < i; j++) {
+            if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
+                galloc->buffers[i] = galloc->buffers[j];
+                break;
+            }
+        }
+        if (galloc->buffers[i] == NULL) {
+            galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+            if (galloc->buffers[i] == NULL) {
+                GGML_LOG_ERROR("%s: failed to allocate %s buffer again\n", __func__, ggml_backend_buft_name(galloc->bufts[i]));
+                return false;
+            }
+        }
+    }
+
     // reset buffers
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] != NULL) {
@@ -1093,6 +1114,22 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
 
     return true;
+}
+
+void ggml_gallocr_release_buffers(ggml_gallocr_t galloc, ggml_backend_buffer_type_t buft) {
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        struct vbuffer * b = galloc->buffers[i];
+        if (b == NULL || (buft != NULL && galloc->bufts[i] != buft)) {
+            continue;
+        }
+        // a buffer shared by several uses of its type: freed once, every use cleared
+        for (int j = i; j < galloc->n_buffers; j++) {
+            if (galloc->buffers[j] == b) {
+                galloc->buffers[j] = NULL;
+            }
+        }
+        ggml_vbuffer_free(b);
+    }
 }
 
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {

@@ -1367,6 +1367,8 @@ private:
 
     server_batch batch;
 
+    std::vector<llama_token> pf_prompt; // fork (round L piece 3, B): the next prompt batch's tokens, read ahead
+
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
 
@@ -5393,6 +5395,21 @@ private:
                                               params_base.checkpoint_every_nt;
                         if (!is_user_start && !near_prompt_end && !every_nt_due) {
                             do_checkpoint = false;
+                        }
+
+                        // fork (round L piece 3, B): the next prompt batch's host rows (a mapped PLE table) are read
+                        // in the background while this batch is decoded; the context's LLAMA_PLE_AHEAD decides
+                        // (8 tokens of this batch before them are their predecessors, not read for)
+                        const int32_t pf_s = slot.prompt.n_tokens();
+                        const int32_t pf_c = std::min<int32_t>(pf_s, 8);
+                        const int32_t pf_e = std::min<int32_t>(slot.task->n_tokens(), pf_s + n_batch);
+                        pf_prompt.clear();
+                        for (int32_t i = pf_s - pf_c; i < pf_e && input_tokens[i] != LLAMA_TOKEN_NULL; ++i) {
+                            pf_prompt.push_back(input_tokens[i]);
+                        }
+                        if ((int32_t) pf_prompt.size() > pf_c && !has_mtmd) {
+                            llama_prefetch_prompt(ctx_tgt, slot.id, pf_s - pf_c, pf_prompt.data(),
+                                                  (int32_t) pf_prompt.size(), pf_c);
                         }
                     }
 

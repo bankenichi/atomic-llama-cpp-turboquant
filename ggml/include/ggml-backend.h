@@ -389,6 +389,21 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_deferred_host_uploads(ggml_backend_sched_t sched, bool enable);
     GGML_API void                 ggml_backend_sched_wait_host_uploads(ggml_backend_sched_t sched);
 
+    // fork (round L piece 3, the prompt on lent buffers): frees the compute buffers of type buft (NULL: all); the
+    // allocation plan stays, and the next graph allocation takes the buffers again at its sizes. It does not wait for
+    // the backends: the caller frees only buffers whose memory no queued work needs back (a lender's, whose own fence
+    // orders its reuse), or synchronizes first
+    GGML_API void                 ggml_backend_sched_release_buffers(ggml_backend_sched_t sched, ggml_backend_buffer_type_t buft);
+
+    // fork (round L piece 3): a buffer type that the backends take for base (base's interface and context) and that
+    // allocates through a lender: lend(user_data, size) gives size bytes of memory or NULL, wrap(buft, ptr, size) makes
+    // a buffer of type buft over it that does not own it; when either gives NULL, base allocates the buffer
+    typedef void *                (*ggml_backend_lend_fn)(void * user_data, size_t size);
+    typedef ggml_backend_buffer_t (*ggml_backend_wrap_fn)(ggml_backend_buffer_type_t buft, void * ptr, size_t size);
+    GGML_API ggml_backend_buffer_type_t ggml_backend_lend_buft_new(ggml_backend_buffer_type_t base, ggml_backend_lend_fn lend,
+                                                                   ggml_backend_wrap_fn wrap, void * user_data);
+    GGML_API void                       ggml_backend_lend_buft_free(ggml_backend_buffer_type_t buft);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

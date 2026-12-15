@@ -199,6 +199,8 @@ struct llama_context {
 
     // llama_prefetch_tokens (fork, round K3 D3)
     void prefetch_tokens(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, int32_t n_tokens, int32_t i_first);
+    // fork (round L piece 3, B): the next prompt batch's rows, read ahead when LLAMA_PLE_AHEAD is on (ple_ahead)
+    void prefetch_prompt(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, int32_t n_tokens, int32_t i_first);
 
     // ARC-LAB: chained MTP drafts (llama-ext.h llama_mtp_chain_support / llama_set_mtp_chain / llama_get_mtp_chain_ids)
     int32_t         mtp_chain_support() const;
@@ -346,7 +348,7 @@ private:
     //
 
 public:
-    uint32_t graph_max_nodes() const;
+    uint32_t graph_max_nodes(uint32_t n_tokens = 0) const; // fork: n_tokens > 0, the nodes of a ubatch that size (round L piece 3)
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -621,6 +623,44 @@ private:
     int64_t                 shape_uses[2]   = { 0, 0 }; // draft, verify: decodes on an entry
     int64_t                 shape_reused[2] = { 0, 0 }; // of them, on the entry's graph as it was
     void                    shape_graphs_report(int which, bool at_exit) const;
+
+    // fork (round L piece 3, LLAMA_PROMPT_LEND; Basalt's prompt loan, serve/loans.cpp and serve/prompt.cpp): a prompt
+    // batch of more than n_ubatch tokens runs in chunks of up to n_batch tokens on a scheduler of its own (pp_e), whose
+    // device buffers the expert cache lends (its slots below the ring). Between the batches of one prompt the slots go
+    // back empty and the buffers are released; at the prompt's end (the first decode that is not a prompt batch) the
+    // experts the loan took are refilled in Basalt's batches of a loan's return. The chunk is Basalt's plan_lend: the
+    // largest on the 256-token grid whose buffers (pp_a + pp_b x T + pp_c x outputs bytes, measured at reserve over all
+    // cells) the loan holds. "host": the CPU check, a buffer of the context lends. ON/OFF line at load; uses at the 1st,
+    // 2nd, 4th ... batch and at exit
+    bool                       pp_lend_on   = false;
+    bool                       pp_lend_host = false;
+    bool                       pp_said      = false;   // the ON/OFF line was printed
+    mtp_chain_entry            pp_e;
+    ggml_backend_buffer_type_t pp_buft      = nullptr; // the lending type, in pp_e's scheduler in place of pp_base
+    ggml_backend_buffer_type_t pp_base      = nullptr;
+    std::unique_ptr<uint8_t[]> pp_host;                // the CPU check's lender
+    size_t                     pp_host_size = 0;
+    double                     pp_a = 0.0, pp_b = 0.0, pp_c = 0.0;
+    bool                       pp_batch     = false;   // this batch runs its large ubatches on pp_e
+    bool                       pp_held      = false;   // a loan of this prompt waits for its refill (pp_return)
+    int64_t                    pp_batches = 0, pp_chunks = 0, pp_tokens = 0, pp_asks = 0, pp_short = 0, pp_returns = 0;
+    size_t                     pp_bytes_max = 0;
+    uint32_t                   pp_chunk_max = 0;
+    static void *              pp_lend_cb(void * user_data, size_t size);
+    void *                     pp_lend_bytes(size_t size);
+    uint32_t                   pp_plan(uint32_t n_tokens_all, uint32_t n_outputs_all) const;
+    void                       pp_setup(const llama_memory_context_i * mctx);
+    void                       pp_batch_end();
+    void                       pp_return();
+    void                       pp_report(bool at_exit) const;
+
+    // fork (round L piece 3, B, LLAMA_PLE_AHEAD=1): the PLE input once a batch on the host's critical path at most: a
+    // mapped table's rows of a prompt batch's next ubatch are read in the background while this one computes (the piece
+    // order), and the next prompt batch's while this batch is decoded (llama_prefetch_prompt, from the server: the one
+    // chunk's order). ON/OFF line at load; uses (next ubatches, next batches) at the 1st, 2nd, 4th ... and at exit
+    bool                       ple_ahead    = false;
+    int64_t                    ple_ahead_n[2] = { 0, 0 };
+    void                       ple_ahead_report(bool at_exit) const;
     uint32_t                mtp_chain_n_out = 0;
     // fork (Basalt port design e): the last chain decode's top logits per step (llama_set_mtp_chain_top_k), read back
     // asynchronously with the ids; mtp_chain_top_k_out values per step, 0 when the chain produced none
@@ -770,4 +810,9 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // fork (round L piece 3, the prompt batch's line): graphs built (each one an allocator run), and the host time in
+    // the compute calls; decode prints a prompt batch's share of them with its host time outside the compute calls
+    int64_t n_built      = 0;
+    int64_t t_compute_us = 0;
 };

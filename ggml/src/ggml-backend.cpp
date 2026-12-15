@@ -3070,6 +3070,49 @@ void ggml_backend_sched_wait_host_uploads(ggml_backend_sched_t sched) {
     ggml_backend_sched_wait_host_uploads_impl(sched);
 }
 
+void ggml_backend_sched_release_buffers(ggml_backend_sched_t sched, ggml_backend_buffer_type_t buft) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_release_buffers(sched->galloc, buft);
+}
+
+// fork (round L piece 3): the lending buffer type; the struct starts with the type, so the handle is the struct
+struct ggml_backend_lend_buft {
+    ggml_backend_buffer_type   buft;
+    ggml_backend_buffer_type_t base;
+    ggml_backend_lend_fn       lend;
+    ggml_backend_wrap_fn       wrap;
+    void *                     user_data;
+};
+
+static ggml_backend_buffer_t ggml_backend_lend_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_lend_buft * l = (ggml_backend_lend_buft *) buft;
+    void * ptr = l->lend != nullptr ? l->lend(l->user_data, size) : nullptr;
+    if (ptr != nullptr && l->wrap != nullptr) {
+        if (ggml_backend_buffer_t buf = l->wrap(buft, ptr, size)) {
+            return buf;
+        }
+    }
+    return ggml_backend_buft_alloc_buffer(l->base, size);
+}
+
+ggml_backend_buffer_type_t ggml_backend_lend_buft_new(ggml_backend_buffer_type_t base, ggml_backend_lend_fn lend,
+                                                      ggml_backend_wrap_fn wrap, void * user_data) {
+    GGML_ASSERT(base);
+    ggml_backend_lend_buft * l = new ggml_backend_lend_buft;
+    l->buft                    = *base;
+    l->buft.iface.alloc_buffer = ggml_backend_lend_buft_alloc_buffer;
+    l->buft.iface.alloc_buffer_n = nullptr;
+    l->base      = base;
+    l->lend      = lend;
+    l->wrap      = wrap;
+    l->user_data = user_data;
+    return &l->buft;
+}
+
+void ggml_backend_lend_buft_free(ggml_backend_buffer_type_t buft) {
+    delete (ggml_backend_lend_buft *) buft;
+}
+
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
     GGML_ASSERT(sched);
     sched->callback_eval = callback;

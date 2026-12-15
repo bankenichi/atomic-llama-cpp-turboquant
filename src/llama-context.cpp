@@ -517,6 +517,23 @@ llama_context::llama_context(
         }
     }
 
+    // fork (round L piece 3): LLAMA_PROMPT_LEND=1 (the expert cache lends a prompt batch its buffers) or =host (the CPU
+    // check: the context lends), see pp_lend_on; decided at the first reserve, when the MoE cache exists (pp_setup)
+    if (const char * e = getenv("LLAMA_PROMPT_LEND"); e != nullptr && *e != '\0' && strcmp(e, "0") != 0) {
+        pp_lend_on   = true;
+        pp_lend_host = strcmp(e, "host") == 0;
+    }
+
+    // fork (round L piece 3, B): LLAMA_PLE_AHEAD=1, see ple_ahead; only a model whose table is read from the mapping
+    if (const char * e = getenv("LLAMA_PLE_AHEAD"); e != nullptr && atoi(e) != 0) {
+        const bool can = model.per_layer_tok_embd != nullptr && model.can_prefetch.count(model.per_layer_tok_embd) > 0;
+        ple_ahead = can;
+        fprintf(stderr, "llama_context: PLE read-ahead: %s\n", can ?
+            "ON (a prompt batch's next ubatch, and the next prompt batch from the server, read in the background)" :
+            "OFF (the model has no per-layer table read from its mapping)");
+        fflush(stderr);
+    }
+
     // fork (layer-major prompt order, Basalt port prefill row 4b): asked with LLAMA_PROMPT_LAYER_MAJOR=g (layers a
     // group); decided once the memory exists, before the MoE cache is made (which is told the decision), see lm_prefix
     if (const char * e = getenv("LLAMA_PROMPT_LAYER_MAJOR"); e != nullptr && atoi(e) > 0) {
@@ -1063,6 +1080,12 @@ llama_context::~llama_context() {
             shape_graphs_report(w, true);
         }
     }
+    if (pp_lend_on) {
+        pp_report(true);
+    }
+    if (ple_ahead) {
+        ple_ahead_report(true);
+    }
     if (lm_group > 0) {
         // stderr: a server's log hides the library's info lines
         uint64_t skipped = 0;
@@ -1087,6 +1110,13 @@ llama_context::~llama_context() {
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // round L piece 3: the prompt scheduler goes before its lending buffer type (a loan held now needs no refill)
+    pp_e = {};
+    if (pp_buft != nullptr) {
+        ggml_backend_lend_buft_free(pp_buft);
+        pp_buft = nullptr;
+    }
 
     if (auto peer = elastic_peer.lock()) {
         for (llama_kv_cache * kv : elastic_joined) {
@@ -1447,7 +1477,8 @@ void llama_context::sched_reserve() {
 
     gf_res_prev_active = nullptr;
 
-    gf_res_reserve->set_max_nodes(max_nodes);
+    // round L piece 3: the prompt scheduler's graphs (pp_setup) are reserved with this result as well
+    gf_res_reserve->set_max_nodes(pp_lend_on ? std::max<size_t>(max_nodes, graph_max_nodes(cparams.n_batch)) : max_nodes);
     gf_res_reserve->reset();
     for (auto & res : gf_res_prev) {
         res->set_max_nodes(max_nodes);
@@ -1616,6 +1647,9 @@ void llama_context::sched_reserve() {
                 val(n_inputs_pp, n_inputs_tg).c_str(),
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
     }
+
+    // round L piece 3 (LLAMA_PROMPT_LEND): the prompt scheduler and its buffers' line, over all cells as above
+    pp_setup(mctx.get());
 
     const int64_t t_end_us = ggml_time_us();
 
@@ -2522,6 +2556,24 @@ void llama_context::prefetch_tokens(llama_seq_id seq_id, llama_pos pos, const ll
     model.prefetch_next(ub, memory->get_kv_tail_cache(), (uint32_t) i_first);
 }
 
+void llama_context::prefetch_prompt(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, int32_t n_tokens,
+                                    int32_t i_first) {
+    if (!ple_ahead || tokens == nullptr || n_tokens <= i_first) {
+        return;
+    }
+    prefetch_tokens(seq_id, pos, tokens, n_tokens, i_first);
+    const int64_t u = ++ple_ahead_n[1];
+    if ((u & (u - 1)) == 0) {
+        ple_ahead_report(false);
+    }
+}
+
+void llama_context::ple_ahead_report(bool at_exit) const {
+    fprintf(stderr, "llama_context: PLE read-ahead: %lld next ubatches, %lld next prompt batches read ahead%s\n",
+        (long long) ple_ahead_n[0], (long long) ple_ahead_n[1], at_exit ? " (at exit)" : "");
+    fflush(stderr);
+}
+
 // ARC-LAB: chained MTP drafts (independent implementation of the technique described by llamADALL). The draft loop in
 // common/speculative.cpp decodes the NextN head once per drafted token, with a host round trip in between. A chain
 // decode runs all steps in one graph (qwen35 graph_mtp::build_chain): step j+1 takes step j's argmax token and output
@@ -2671,6 +2723,203 @@ void llama_context::shape_graphs_report(int which, bool at_exit) const {
     fprintf(stderr, "llama_context: shape graphs: %s: %lld uses, %lld on the entry's graph as it was, %zu entries%s\n",
         which == 0 ? "draft" : "verify", (long long) shape_uses[which], (long long) shape_reused[which], entries,
         at_exit ? " (at exit)" : "");
+}
+
+// round L piece 3 (LLAMA_PROMPT_LEND): the lending buffer type's lender and the CPU check's wrapper
+void * llama_context::pp_lend_cb(void * user_data, size_t size) {
+    return static_cast<llama_context *>(user_data)->pp_lend_bytes(size);
+}
+
+static ggml_backend_buffer_t llama_pp_wrap_host(ggml_backend_buffer_type_t /*buft*/, void * ptr, size_t size) {
+    return ggml_backend_cpu_buffer_from_ptr(ptr, size);
+}
+
+void * llama_context::pp_lend_bytes(size_t size) {
+    pp_asks++;
+    pp_bytes_max = std::max(pp_bytes_max, size);
+    void * p = nullptr;
+    if (pp_lend_host) {
+        // the allocator frees its buffer before it asks for a larger one
+        if (pp_host_size < size) {
+            pp_host.reset(new uint8_t[size + 256]);
+            pp_host_size = size;
+        }
+        p = (void *) (((uintptr_t) pp_host.get() + 255) & ~(uintptr_t) 255);
+    } else if (moe_cache) {
+        p = moe_cache->pp_lend(size);
+    }
+    if (p != nullptr) {
+        pp_held = true;
+    } else if (pp_short++ == 0) {
+        fprintf(stderr, "llama_context: prompt on lent buffers: the cache could not lend %.1f MiB, the buffers are "
+            "allocated (the first such request; counted at exit)\n", size / 1048576.0);
+        fflush(stderr);
+    }
+    return p;
+}
+
+uint32_t llama_context::pp_plan(uint32_t n_tokens_all, uint32_t n_outputs_all) const {
+    // Basalt's plan_lend: the largest chunk on the 256-token grid whose buffers the loan holds, up to the batch
+    const double   avail = pp_lend_host ? 1e30 : moe_cache ? (double) moe_cache->pp_lendable() : 0.0;
+    const uint32_t top   = std::min<uint32_t>(cparams.n_batch, GGML_PAD(n_tokens_all, 256u)) / 256u * 256u;
+    for (uint32_t t = top; t > cparams.n_ubatch; t -= 256u) {
+        if (pp_a + pp_b*t + pp_c*std::min(t, n_outputs_all) <= avail) {
+            return t;
+        }
+    }
+    return 0;
+}
+
+void llama_context::pp_setup(const llama_memory_context_i * mctx) {
+    pp_return();
+    pp_e = {};
+    if (!pp_lend_on) {
+        return;
+    }
+    const char * why = nullptr;
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.arch == LLM_ARCH_DFLASH) {
+        why = "a drafter's context";
+    } else if (cparams.embeddings || !cparams.causal_attn) {
+        why = "embeddings or non-causal attention";
+    } else if (cparams.kv_tail > 0) {
+        why = "the exact KV tail sizes its rows by n_ubatch";
+    } else if (lm_group > 0) {
+        why = "the layer-major prompt order is on (its pieces are the ubatches)";
+    } else if (cparams.n_batch/256u < cparams.n_ubatch/256u + 2u) {
+        why = "n_batch is not 512 or more above n_ubatch";
+    } else if (!memory || mctx == nullptr) {
+        why = "the context has no memory";
+    }
+    ggml_backend_wrap_fn wrap = nullptr;
+    if (why == nullptr) {
+        pp_base = nullptr;
+        if (pp_lend_host) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                if (backend_ptrs[i] == backend_cpu) {
+                    pp_base = backend_buft[i];
+                }
+            }
+            wrap = llama_pp_wrap_host;
+            why  = pp_base == nullptr ? "no CPU backend" : nullptr;
+        } else {
+            pp_base = moe_cache ? moe_cache->pp_buft() : nullptr;
+            ggml_backend_dev_t dev = pp_base ? ggml_backend_buft_get_device(pp_base) : nullptr;
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            wrap = reg ? (ggml_backend_wrap_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_from_device_ptr") : nullptr;
+            why  = pp_base == nullptr ? "the MoE cache does not stream prompts" :
+                   wrap    == nullptr ? "the device's backend cannot wrap lent memory" : nullptr;
+        }
+    }
+    int ib = -1;
+    for (size_t i = 0; why == nullptr && i < backend_buft.size(); ++i) {
+        if (backend_buft[i] == pp_base) {
+            ib = (int) i;
+        }
+    }
+    if (why == nullptr && ib < 0) {
+        why = "the lending device's buffer type is not a compute buffer type of this context";
+    }
+    if (why != nullptr) {
+        pp_lend_on = false;
+        fprintf(stderr, "llama_context: prompt on lent buffers: OFF (%s)\n", why);
+        fflush(stderr);
+        return;
+    }
+    if (pp_buft == nullptr) {
+        pp_buft = ggml_backend_lend_buft_new(pp_base, pp_lend_cb, wrap, this);
+    }
+    std::vector<ggml_backend_buffer_type_t> bufts = backend_buft;
+    bufts[ib] = pp_buft;
+    const uint32_t cap       = cparams.n_batch;
+    const size_t   max_nodes = graph_max_nodes(cap);
+    pp_e.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), bufts.data(), backend_ptrs.size(), max_nodes, false,
+                                            cparams.op_offload));
+    // set up as sched_new() sets up the context's own
+    ggml_backend_sched_set_copy_callback(pp_e.sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(pp_e.sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_deferred_host_uploads(pp_e.sched.get(), true);
+    for (auto & res : pp_e.res) {
+        res.reset(new llm_graph_result(max_nodes));
+    }
+
+    // the line of the lent buffer's bytes: two chunk sizes with one output and the first with all it may have, measured
+    // (not allocated) over all cells
+    const uint32_t n_seqs = cparams.n_seq_max;
+    const uint32_t t1     = (cparams.n_ubatch/256u + 1u)*256u;
+    const uint32_t t2     = cap/256u*256u;
+    const uint32_t o2     = std::min(t1, cparams.n_outputs_max);
+    std::vector<size_t> s11(backend_ptrs.size(), 0), s21(backend_ptrs.size(), 0), s12(backend_ptrs.size(), 0);
+    const uint32_t save_inp = n_input_tensors;
+    std::swap(sched,              pp_e.sched);
+    std::swap(gf_res_prev,        pp_e.res);
+    std::swap(gf_res_prev_active, pp_e.active);
+    graph_reserve(t1, n_seqs, 1, mctx, true, s11.data());
+    graph_reserve(t2, n_seqs, 1, mctx, true, s21.data());
+    if (o2 > 1) {
+        graph_reserve(t1, n_seqs, o2, mctx, true, s12.data());
+    } else {
+        s12 = s11;
+    }
+    std::swap(sched,              pp_e.sched);
+    std::swap(gf_res_prev,        pp_e.res);
+    std::swap(gf_res_prev_active, pp_e.active);
+    n_input_tensors = save_inp;
+    pp_b = ((double) s21[ib] - (double) s11[ib]) / (t2 - t1);
+    pp_c = o2 > 1 ? ((double) s12[ib] - (double) s11[ib]) / (o2 - 1) : 0.0;
+    pp_a = (double) s11[ib] - pp_b*t1 - pp_c;
+    if (!pp_said) {
+        pp_said = true;
+        fprintf(stderr, "llama_context: prompt on lent buffers: ON (%s; a prompt batch above n_ubatch %u runs in chunks "
+            "of up to %u tokens on the 256-token grid; %s buffer %.1f MiB + %.4f MiB a token + %.4f MiB an output, "
+            "measured over %u cells: %.1f MiB at %u tokens)\n",
+            pp_lend_host ? "the CPU check: the context lends" : "the MoE cache lends its slots below the ring",
+            cparams.n_ubatch, cap, ggml_backend_buft_name(pp_base), pp_a / 1048576.0, pp_b / 1048576.0,
+            pp_c / 1048576.0, cparams.n_ctx, s21[ib] / 1048576.0, t2);
+        fflush(stderr);
+    }
+}
+
+void llama_context::pp_batch_end() {
+    if (!pp_batch) {
+        return;
+    }
+    pp_batch = false;
+    // the buffers go (the loan's memory, or the CPU check's): no graph on them is reused after, and the next batch's
+    // first allocation takes them again where the cache lends them then
+    ggml_backend_sched_release_buffers(pp_e.sched.get(), pp_buft);
+    pp_e.active = nullptr;
+    if (!pp_lend_host && moe_cache) {
+        moe_cache->pp_pause();
+    }
+    pp_batches++;
+    if ((pp_batches & (pp_batches - 1)) == 0) {
+        pp_report(false);
+    }
+}
+
+void llama_context::pp_return() {
+    if (!pp_held) {
+        return;
+    }
+    pp_held = false;
+    pp_returns++;
+    if (!pp_lend_host && moe_cache) {
+        moe_cache->pp_end();
+    }
+}
+
+void llama_context::pp_report(bool at_exit) const {
+    size_t lends = 0, grown = 0, ended = 0, refilled = 0;
+    if (moe_cache && !pp_lend_host) {
+        moe_cache->pp_stats(lends, grown, ended, refilled);
+    }
+    fprintf(stderr, "llama_context: prompt on lent buffers: %lld chunks (%lld tokens, the largest %u) in %lld batches, "
+        "%lld prompts' loans returned; %lld buffer requests, the largest %.1f MiB, %lld not lent; the cache: %zu lends, "
+        "%zu grown in a batch, %zu loans ended, %zu experts refilled%s\n",
+        (long long) pp_chunks, (long long) pp_tokens, pp_chunk_max, (long long) pp_batches, (long long) pp_returns,
+        (long long) pp_asks, pp_bytes_max / 1048576.0, (long long) pp_short, lends, grown, ended, refilled,
+        at_exit ? " (at exit)" : "");
+    fflush(stderr);
 }
 
 void llama_context::host_timing::report() const {
@@ -3169,6 +3418,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             t_hb = ggml_time_us();
         }
 
+        n_built++;
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -3209,11 +3459,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             model.prefetch_streamed(*next, mctx);
         }
     }
+    // fork (round L piece 3, B, LLAMA_PLE_AHEAD): a mapped table's rows of the next ubatch, read in the background (this
+    // ubatch is in the cells: the next one's predecessors are found)
+    if (ple_ahead && mctx && memory) {
+        if (const llama_ubatch * next = mctx->get_ubatch_next()) {
+            model.prefetch_next(*next, memory->get_kv_tail_cache(), 0);
+            const int64_t u = ++ple_ahead_n[0];
+            if ((u & (u - 1)) == 0) {
+                ple_ahead_report(false);
+            }
+        }
+    }
 
     const int64_t t_cs2 = chain_stats ? ggml_time_us() : 0;
     const int64_t t_hs  = host_on ? ggml_time_us() : 0; // after the inputs
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const int64_t t_gc0  = ggml_time_us();
+    const auto    status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    t_compute_us += ggml_time_us() - t_gc0;
 
     if (host_on) {
         const int64_t t_hc = ggml_time_us();
@@ -3759,6 +4022,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool host_one = batch_inp.tokens.size() == 1;
     const int64_t t_d0 = host_on ? ggml_time_us() : 0;
 
+    // fork (round L piece 3): a prompt batch's line on stderr (above 64 tokens): the graphs built (each one an allocator
+    // run) and reused, the host time outside the compute calls and in them, the chunks on lent buffers
+    struct pb_line {
+        llama_context & ctx;
+        size_t  n_tok;
+        int64_t t0, built0, comp0, chunks0;
+        int32_t reused0;
+        ~pb_line() {
+            if (n_tok <= 64) {
+                return;
+            }
+            const double comp = (ctx.t_compute_us - comp0) / 1000.0;
+            const double all  = (ggml_time_us() - t0) / 1000.0;
+            fprintf(stderr, "llama_context: prompt batch: %zu tokens, %lld graphs built (each an allocator run), %d "
+                "reused, %.1f ms of host time outside the compute calls, %.1f ms in them, %lld chunks on lent buffers\n",
+                n_tok, (long long) (ctx.n_built - built0), ctx.n_reused - reused0, all - comp, comp,
+                (long long) (ctx.pp_chunks - chunks0));
+            fflush(stderr);
+        }
+    } pb { *this, batch_inp.tokens.size(), ggml_time_us(), n_built, t_compute_us, pp_chunks, n_reused };
+
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                 __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
@@ -3906,6 +4190,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // fork (round L piece 3, LLAMA_PROMPT_LEND): a prompt batch above n_ubatch runs in chunks on lent buffers (pp_plan,
+    // after the memory grew for the batch); any other batch first returns the loan of the prompt before, whose refill
+    // runs behind it. pp_r releases a batch's buffers on every exit
+    pp_batch = false;
+    bool pp_try = pp_lend_on && pp_e.sched && n_tokens_all > cparams.n_ubatch && ub_run == cparams.n_ubatch &&
+                  cparams.mtp_chain_n == 0 && !(output_all && balloc->has_spans());
+    if (!pp_try) {
+        pp_return();
+    }
+    struct pp_end_r {
+        llama_context & ctx;
+        ~pp_end_r() { ctx.pp_batch_end(); }
+    } pp_r { *this };
+
     llama_memory_context_ptr mctx;
 
     while (true) {
@@ -3946,6 +4244,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                     return -2;
                 }
+        }
+
+        // round L piece 3: the chunk the loan holds now that the memory grew for the batch; the batch split again in it
+        if (pp_try) {
+            pp_try = false;
+            const uint32_t chunk = pp_plan(n_tokens_all, n_outputs_all);
+            if (chunk > ub_run) {
+                ub_run   = chunk;
+                pp_batch = true;
+                continue;
+            }
+            pp_return();
         }
 
         break;
@@ -4109,19 +4419,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // round L (LLAMA_SHAPE_GRAPHS): a DFlash drafter's decodes by row count and kind (its input, whether it has
         // outputs); a verify window's by row count (a decode call of at most 8 tokens, not a prompt's last ubatch).
         // shape_which: 0 draft, 1 verify, -1 neither
+        // round L piece 3 (LLAMA_PROMPT_LEND): a prompt chunk above n_ubatch runs on the prompt scheduler (pp_e)
+        const bool pp_ub = pp_batch && ubatch.n_tokens > cparams.n_ubatch;
         const bool is_mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
-        const int shape_which = chain_e != nullptr || is_mtp_ctx ? -1 :
+        const int shape_which = chain_e != nullptr || is_mtp_ctx || pp_ub ? -1 :
             shape_graphs_draft && ubatch.n_tokens <= 16 ? 0 :
             shape_graphs_verify && n_tokens_all <= 8 ? 1 : -1;
         const uint32_t shape_kind = shape_which == 0 ? 1u | (ubatch.embd ? 2u : 0u) | (n_outputs > 0 ? 4u : 0u) :
                                     shape_which == 1 ? 8u : 0u;
-        shape_swap shape_e { *this, chain_e == nullptr && mtp_shape_graphs && is_mtp_ctx && ubatch.n_tokens <= 16 ?
+        shape_swap shape_e { *this, pp_ub ? &pp_e :
+                             chain_e == nullptr && mtp_shape_graphs && is_mtp_ctx && ubatch.n_tokens <= 16 ?
                                  mtp_chain_entry_for(ubatch.n_tokens, true) :
                              shape_which >= 0 ? mtp_chain_entry_for(ubatch.n_tokens, true, shape_kind) : nullptr };
         shape_e.swap();
         const int32_t shape_r0 = n_reused;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (pp_ub && res != nullptr) {
+            pp_chunks++;
+            pp_tokens   += ubatch.n_tokens;
+            pp_chunk_max = std::max(pp_chunk_max, ubatch.n_tokens);
+        }
         if (shape_which >= 0 && res != nullptr) {
             shape_uses[shape_which]++;
             shape_reused[shape_which] += n_reused != shape_r0;
@@ -4832,7 +5150,7 @@ void llama_context::output_reorder() {
 // graph
 //
 
-uint32_t llama_context::graph_max_nodes() const {
+uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
@@ -4855,7 +5173,8 @@ uint32_t llama_context::graph_max_nodes() const {
     // narrower), about 32 nodes a window
     if (cparams.qsa_ids) {
         const uint32_t w = cparams.qsa_ids_window > 0 ? std::min<uint32_t>(cparams.qsa_ids_window, 256u) : 256u;
-        res += (32u*((cparams.n_ubatch + w - 1)/w) + 64u)*model.hparams.n_layer_all;
+        const uint32_t nt = n_tokens > 0 ? n_tokens : cparams.n_ubatch; // round L piece 3: a prompt chunk's tokens
+        res += (32u*((nt + w - 1)/w) + 64u)*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
@@ -6964,6 +7283,13 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 void llama_prefetch_tokens(llama_context * ctx, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens,
                            int32_t n_tokens, int32_t i_first) {
     ctx->prefetch_tokens(seq_id, pos, tokens, n_tokens, i_first);
+}
+
+void llama_prefetch_prompt(llama_context * ctx, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens,
+                           int32_t n_tokens, int32_t i_first) {
+    if (ctx != nullptr) {
+        ctx->prefetch_prompt(seq_id, pos, tokens, n_tokens, i_first);
+    }
 }
 
 int32_t llama_mtp_chain_support(const llama_context * ctx) {

@@ -1160,6 +1160,9 @@ struct ggml_backend_cuda_buffer_context {
     // fork (round B of the Basalt port): an elastic buffer's memory, whose address range is dev_ptr; only what the
     // caller mapped is backed (basalt-elastic.cuh)
     ggml_cuda_elastic * elastic = nullptr;
+    // fork (round L piece 3): memory the buffer does not own (the prompt path's buffers on slots the expert cache lent,
+    // ggml_backend_buffer_from_device_ptr): freeing the buffer gives nothing back to the driver
+    bool borrowed = false;
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1167,6 +1170,9 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        if (borrowed) {
+            return;
+        }
         if (elastic != nullptr) {
             ggml_cuda_elastic_free(elastic);
             return;
@@ -4831,6 +4837,19 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_alloc(ggml_backend_buffer
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, ggml_cuda_elastic_reserved(e));
 }
 
+// fork (round L piece 3, the prompt on lent buffers): a buffer of type buft (a CUDA buffer type, or a copy of one's
+// interface and context) over size bytes of device memory at ptr that someone else owns and keeps until the buffer is
+// freed; the caller orders the memory's other uses
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_from_device_ptr(ggml_backend_buffer_type_t buft, void * ptr, size_t size) {
+    if (!ggml_backend_buft_is_cuda(buft) || ptr == nullptr) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, ptr);
+    ctx->borrowed = true;
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
 static ggml_cuda_elastic * ggml_backend_cuda_elastic_of(ggml_backend_buffer_t buffer) {
     if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
         return nullptr;
@@ -5828,6 +5847,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_elastic_mapped") == 0) {
         return (void *)ggml_backend_cuda_elastic_mapped;
+    }
+    // fork: a buffer over device memory it does not own (round L piece 3, the prompt on lent buffers)
+    if (strcmp(name, "ggml_backend_buffer_from_device_ptr") == 0) {
+        return (void *)ggml_backend_cuda_buffer_from_device_ptr;
     }
     // fork: the scheduler's small host inputs of a split in one launch (host-upload.cuh)
     if (strcmp(name, "ggml_backend_host_upload_batch") == 0) {
