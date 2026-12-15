@@ -714,10 +714,17 @@ llama_context::llama_context(
                 LLAMA_LOG_WARN("%s: elastic KV: not when training, the KV stays whole\n", __func__);
             } else {
                 // LLAMA_ELASTIC_KV_FLOOR (cells) is for tests (grows within a short run); the default is Basalt's
-                int64_t floor = LLAMA_ELASTIC_KV_FLOOR;
+                // solo session's, LLAMA_ELASTIC_KV_SLOTS=1 takes its server's (round L piece 5: pooled slots, 4,096
+                // cells at start and a grow of 4,096, the figures of the owner's long run)
+                const char * es = getenv("LLAMA_ELASTIC_KV_SLOTS");
+                elastic_slots = es != nullptr && atoi(es) != 0;
+                int64_t floor = elastic_slots ? LLAMA_ELASTIC_KV_FLOOR_SLOTS : LLAMA_ELASTIC_KV_FLOOR;
                 if (const char * e = getenv("LLAMA_ELASTIC_KV_FLOOR"); e != nullptr && atoll(e) > 0) {
                     floor = atoll(e);
                 }
+                LLAMA_LOG_INFO("%s: elastic KV: Basalt's server figures (LLAMA_ELASTIC_KV_SLOTS): %s\n", __func__,
+                    elastic_slots ? "ON (pooled slots: 4096 cells at start, a grow of 4096)"
+                                  : "OFF (a solo session's: 32768 cells at start, a grow of 16384)");
                 ereq = std::make_unique<llama_elastic_request>(floor);
             }
         }
@@ -763,6 +770,9 @@ llama_context::llama_context(
                 mgr->floor   = ereq->floor;
                 mgr->reserve = (int64_t) cparams.vram_reserve_mib << 20;
                 // LLAMA_ELASTIC_KV_STEP (cells) is for tests as well; the default is Basalt's
+                if (elastic_slots) {
+                    mgr->step = LLAMA_ELASTIC_KV_GROW_SLOTS;
+                }
                 if (const char * e = getenv("LLAMA_ELASTIC_KV_STEP"); e != nullptr && atoll(e) > 0) {
                     mgr->step = atoll(e);
                 }

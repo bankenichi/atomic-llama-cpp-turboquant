@@ -36,6 +36,10 @@ class llama_moe_cache;
 // Basalt's figures (include/basalt/core/elastic_kv.hpp, serve/verify.cpp, load/options.hpp)
 constexpr int64_t LLAMA_ELASTIC_KV_FLOOR     = 32768; // kElasticKvBase: cells backed at start
 constexpr int64_t LLAMA_ELASTIC_KV_GROW      = 16384; // kKvGrowCells: a solo session's grow step
+// Basalt's server (qwen4exp's adapter: pooled_slots when the KV is elastic, o.batch > 0): kElasticKvBaseBatch cells at
+// start and kKvGrowCells = 4096 a grow (serve/verify.cpp); the fork's switch LLAMA_ELASTIC_KV_SLOTS=1 (round L piece 5)
+constexpr int64_t LLAMA_ELASTIC_KV_FLOOR_SLOTS = 4096;
+constexpr int64_t LLAMA_ELASTIC_KV_GROW_SLOTS  = 4096;
 constexpr int64_t LLAMA_ELASTIC_KV_GRID      = 256;   // the cell grid of a grow's fallback (kv_fit's search)
 constexpr int64_t LLAMA_ELASTIC_RESERVE_MIB  = 1024;  // --vram-reserve-mib's default
 // the run-time guard (llama_elastic_kv::guard): a read every this many decode calls, a regrow once the free memory is

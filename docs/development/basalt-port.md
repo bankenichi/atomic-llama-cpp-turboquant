@@ -2541,6 +2541,10 @@ the default one switch at a time, then stack; every arm carries a DFlash2 column
 | The prompt as one chunk on lent buffers (piece 3) | `LLAMA_PROMPT_LEND=1` (`=host`: the CPU check) | this round | KLD on the pack, 2 chunks of 2,048, each one batch: the lent path at `-ub 512` (one chunk of 2,048 on the prompt scheduler, its buffer released and taken again for the second batch) against one piece of 2,048: mean 0.000000, max 0.000052, 100 % same top (the piece path at `-ub 512`: 0.0058, 97.2 %); the server at `-b 4096 -ub 512`: a 4,096-token batch and a 1,707-token batch each one chunk, the loan returned at the next prompt, greedy output equal to the piece path's on both requests | `qsa_ids_lend`, the stack |
 | Single-piece prompts | `-ub 8192`, `-ub 16384` | (flags) | | `qsa_ids_ub8192`, `qsa_ids_ub16384` |
 | The PLE input read ahead (piece 3, B) | `LLAMA_PLE_AHEAD=1` | this round | ON on the pack (its table is read from the mapping); the PLE input's host time by part: the table read about 15 ms of a 512-token input, the predecessors and the rows about 0.1 ms; with the read-ahead the read about 6 ms (CPU, not a speed result); greedy output equal | `ple_ahead`, the stack |
+| Basalt's pooled-slot elastic figures (piece 5) | `LLAMA_ELASTIC_KV_SLOTS=1` | this round | not CPU-checkable (the elastic KV is the CUDA VMM's); the load prints the figures in effect | `kv_slots`, the stack |
+| The cache refilled when a prompt's loan comes back (piece 5) | `LLAMA_MOE_CACHE_LOAN_REFILL=1` (round K, design d) | its counter line this round | not CPU-checkable (the ring's lend is the card's) | `loan_refill`, `pw_refill`, the stack |
+| The prompt path warmed at load (K3 row 5) | `--prompt-warmup` | round K3 | | `pw`, `pw_refill`, the stack |
+| The bytes a cell costs against Basalt's (piece 5) | `--vram-reserve-mib 1276` | (flags) | the gap computed from both layouts (below) | `kv_gap_150k` |
 
 The device-side stop rule (piece 2): Basalt has one only for its MTP chain, a conditional graph node per chain step
 (`mtp_draft_cond`, `mtp_chain_keep` in `verify_kernels.cu`: step j+1 runs only while the product of the bins'
@@ -2640,6 +2644,41 @@ one-chunk order). The unread-row filter is now linear (it was quadratic in the r
 Not CPU-checkable, each with its arm: the cache's loan and the borrowed CUDA buffers (`smoke_pp` before the job:
 the ON line, chunks and returned loans non-zero, the 16k KLD of the lent path against the piece path under the 0.019
 floor), the chunk sizes the card's loan allows at depth, and the speed of both parts.
+
+### Round L, piece 5: the smaller items
+
+The elastic KV's floor and step. Basalt's server runs pooled slots whenever the KV is elastic (qwen4exp's adapter,
+`pooled_slots` when the batch option is set): 4,096 cells backed at start (`kElasticKvBaseBatch`,
+`load/sessions.cpp`'s `elastic_kv_floor`) and a grow of 4,096 (`kKvGrowCells` in `serve/verify.cpp`). Its long
+real-use run grows by 48 MiB per 4,096 cells. The fork used a solo session's figures, 32,768 at start and 16,384 a
+grow, so a short conversation holds up to 28,672 cells more than Basalt's and the expert cache that many slots
+fewer. `LLAMA_ELASTIC_KV_SLOTS=1` takes the server's figures, with an ON/OFF line at load; the floor line
+(`cells backed (floor 4096, grow step 4096`) is its use. Arm `kv_slots`.
+
+The bytes a cell costs. The fork's KV at 512k: 13,600 B a cell, the q8_0 K and V of the 10 QSA layers (10 x 1,088)
+and the indexer's raw and pooled keys (q8_0, 256 values a layer, 10 x 272); with the MTP head about 14,960 B, and
+the load's step (+480 MiB per 32,768 cells) gives about 15,360 B with the granules. Basalt's: 11,840 B, int8 K and
+V with an FP16 scale per 64 values (10 x 1,056) and FP32 pooled keys, one 128-value row per 4 cells (10 x 128),
+besides the raw rows of the incomplete pool (`idx_tail`, a constant). The gap is 1,760 B a cell: 1,440 the
+indexer's layout (the fork keeps a raw key per cell; Basalt keeps the pooled rows only), 320 the K/V format (the
+fork's q8_0 has a scale per 32 values, a finer grid, so it stays). At 150k the gap is about 252 MiB, 149 expert
+slots or 2.1 % of the cache; at 350k about 587 MiB (4.9 %). Porting the pooled-only indexer changes the KV's
+layout, the indexer's graph and the state files, so it is decided by what the slots are worth: arm `kv_gap_150k`
+runs the default with the reserve 252 MiB higher, the cache that much smaller at 150k, and its decode against the
+default's is the gap's cost. Above about 1 % the pooled-only indexer is the next round's first item.
+
+The warm-up's decode loss. In round K3's single-switch runs the warmed arm (`--prompt-warmup`) decoded the first
+two conversations at 175.3 and 174.9 tok/s against the default's 194.3 and 205.2, and the third at the same speed
+(196 and 197). Its cache statistics after the warm-up: 781 empty slots filled, 67.5 MiB uploaded a graph against
+40. The likely cause: a prompt's streaming ring borrows about 896 slots from the cache, and the give-back returns
+them empty unless `LLAMA_MOE_CACHE_LOAN_REFILL=1` (round K's design d, opt-in); Basalt's loan return always
+refills. The refill now prints one line when a prompt's loan comes back (`a prompt's loan returned: N experts
+refilled`), and the job has the refill alone (`loan_refill`), the warm-up alone (`pw`) and both (`pw_refill`).
+
+The DFlash2 engagement regex. The job's DFlash2 arms required the line `speculative decoding enabled:
+draft-dflash2`, which the fork never prints, so they would have failed on zero uses; they now require the
+drafter's load line, `adding speculative implementation 'draft-dflash2'`, beside the acceptance line. The harness
+marks an arm INVALID when a request's free memory fell below 90 % of the reserve (its speed is not reported).
 
 ## Not yet ported
 

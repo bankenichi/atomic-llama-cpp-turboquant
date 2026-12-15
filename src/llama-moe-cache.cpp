@@ -3196,6 +3196,7 @@ struct llama_moe_cache::impl {
         // the other's
         if (lent && ((stream_list.empty() && !lm_on && !pp_on) || lend_n_buf != stream_n_buf)) {
             stream->drain();
+            const size_t n_refilled0 = n_loan_refilled;
             for (group & g : groups) {
                 if (g.lru.n_lent > 0) {
                     g.lru.give_back();
@@ -3203,6 +3204,11 @@ struct llama_moe_cache::impl {
                         refill_loan(g);
                     }
                 }
+            }
+            // round L piece 5: the use counter once a prompt's loan comes back (the arm requires it non-zero)
+            if (loan_refill && stream_list.empty()) {
+                LLAMA_LOG_INFO("llama_moe_cache: a prompt's loan returned: %zu experts refilled (%zu in all)\n",
+                    n_loan_refilled - n_refilled0, n_loan_refilled);
             }
             lm_ig      = -1;
             lm_extra   = 0;

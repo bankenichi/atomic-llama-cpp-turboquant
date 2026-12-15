@@ -565,6 +565,7 @@ basalt-experts	tests/test-backend-ops.cpp	make_test_cases_eval	\bgguf_layout\b	1
 basalt-experts	ggml/src/ggml-cuda/basalt-experts.cu	(file)	\bbasalt_experts_mmq\(ctx, q\);	1	required	the opt-in dispatch of a prompt chunk to Basalt's MMQ walk (design c; review of round K, M4: the file is the fork's own, the row keeps the call)
 moe-stream	tests/CMakeLists.txt	(file)	test-moe-cache-loan	1	required	the CPU test of the ring's loan rules: the trades before a lend, the refill after it, the loan's size (Basalt port design d, 2026-12-13)
 moe-stream	src/llama-moe-cache.cpp	(file)	LLAMA_MOE_CACHE_LOAN_REFILL	1	required	the opt-in trade-and-refill around the ring's lend (design d)
+moe-stream	src/llama-moe-cache.cpp	(file)	a prompt's loan returned: 	1	required	round L piece 5: the refill's use counter once a prompt's loan comes back (the job's arm requires it)
 moe-stream	src/llama-moe-cache.cpp	(file)	\btrade_loan\(g, stream_ring0\(g\)\)	1	required	stream_begin trades the lent slots' residents before the lend (review of round K, M4: the switch alone passed the row)
 moe-stream	src/llama-moe-cache.cpp	(file)	\brefill_loan\(g\);	1	required	the refill of the lent slots after the prompt (review of round K, M4)
 moe-stream	src/basalt/CMakeLists.txt	(file)	serve/loan_moves\.cpp	1	required	Basalt's loan rules compiled into llama-basalt-port
@@ -727,6 +728,9 @@ elastic-kv	src/llama-kv-cache.cpp	(file)	\bn_shift = elastic_cap\(get_size\(\)\)
 elastic-kv	src/llama-context.cpp	(file)	\bllama_elastic_request\b	2	required	the request scope around create_memory
 elastic-kv	src/llama-context.cpp	(file)	\belastic_kv->settle\(	1	required	the KV and the MoE cache settle after the compute buffers are reserved
 elastic-kv	src/llama-context.cpp	(file)	\bbool llama_elastic_trim\(	1	required	the release API (Basalt's slot_kv_trim)
+elastic-kv	src/llama-context.cpp	(file)	\bLLAMA_ELASTIC_KV_SLOTS\b	2	required	round L piece 5: Basalt's server figures (a floor and a grow of 4,096 cells), opt-in, with its ON/OFF line
+elastic-kv	src/llama-context.cpp	(file)	\bmgr->step = LLAMA_ELASTIC_KV_GROW_SLOTS\b	1	required	the switch sets the manager's grow step
+elastic-kv	src/llama-context.h	(file)	\bbool elastic_slots\b	1	required	the switch's state
 elastic-kv	include/llama.h	(file)	\bkv_elastic;	1	required	
 elastic-kv	include/llama.h	(file)	\bvram_reserve_mib;	1	required	
 elastic-kv	include/llama.h	(file)	\bllama_elastic_trim\(	1	required	

@@ -456,6 +456,8 @@ private:
     // the run-time guard of the card's budget (llama_elastic_kv::guard): on from llama_vram_settle_final, unless
     // LLAMA_ELASTIC_GUARD=0
     bool elastic_guard_on = false;
+    // round L piece 5 (LLAMA_ELASTIC_KV_SLOTS=1): Basalt's server figures, a floor and a grow of 4,096 cells
+    bool elastic_slots = false;
     // a draft context (cparams.ctx_other) whose caches joined the target's manager: they leave it when the draft goes
     std::weak_ptr<llama_elastic_kv> elastic_peer;
     std::vector<llama_kv_cache *>   elastic_joined;
