@@ -2705,6 +2705,92 @@ draft-dflash2`, which the fork never prints, so they would have failed on zero u
 drafter's load line, `adding speculative implementation 'draft-dflash2'`, beside the acceptance line. The harness
 marks an arm INVALID when a request's free memory fell below 90 % of the reserve (its speed is not reported).
 
+### Round L: the single 512k job's results (2026-12-14)
+
+Build 7c8224f0f, one card job of 45 minutes: Basalt v0.7.2 first (its `qwen4-daily.json`, the same pack), then every
+arm on one server launch each. The requests: a short prompt (38 tokens) and 600 tokens; a 150,067-token read and
+600 tokens; a turn of 39 new tokens on that cached conversation and 600; a 13,287-token read on it and 600; the stack
+also a 350k read. All greedy. `(x)`: the request's free VRAM fell below 90 % of the 1,024 MiB reserve, so by the
+harness's rule its speed is not a result; it is shown for the record. Table as measured, before any change:
+
+| arm | 150k read, s | decode at 150k, tok/s | DFlash2 / MTP accepted at 150k | turn: first token, s | turn decode | 13k read, s | 13k decode | 350k read, s | 350k decode | short prompt decode | min free while serving, MiB |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Basalt, the owner's long run | 9.55 (150,775 tokens) | 297 (131-196k) | 70.1 % | 0.082 (median turn) | | 0.885 | | 24.6 | 236 (328-393k) | | |
+| Basalt, this job (its engine log: read ms, drafts) | 9.15 (read 8.996: 16,682 tok/s) | 281.9 | 73.6 % (385/523) | 0.26 (read 0.101) | 409.8 | 1.14 (read 1.082) | 524.5 | 23.42 (read 23.263) | 235.6 | 295.0 | 1037 |
+| the default (S) (`base`) | 50.57 | 94.1 | - | 0.51 (x) | 92.3 (x) | 12.29 | 88.8 | - | - | 135.4 | 804 (load 786) |
+| + MTP (n-max 3) (`mtp`) | 60.19 (x) | 128.0 (x) | 55.0 % (373/678) | 0.56 (x) | 145.4 (x) | 13.36 | 152.3 | - | - | 173.6 | 798 (load 786) |
+| + DFlash2 (GGUF drafter, n-max 7) (`df7`) | 57.11 | 116.8 | 25.0 % (381/1523) | 0.58 (x) | 188.5 (x) | 12.83 | 120.8 | - | - | 146.8 | 768 (load 766) |
+| + DFlash2, context rows (`df7_rows`) | 57.43 (x) | 106.5 (x) | 20.3 % (350/1727) | 0.55 (x) | 180.1 (x) | 12.83 | 116.8 | - | - | 147.1 | 753 (load 902) |
+| + DFlash2 from the pack, context rows (`df7_pack_rows`) | 57.75 (x) | 106.2 (x) | 22.2 % (363/1635) | 0.56 (x) | 208.2 (x) | 12.74 | 139.8 | - | - | 149.9 | 677 (load 441) |
+| ... + tap rows (`df7_pack_rows_tap`) | 53.58 (x) | 118.0 (x) | 23.7 % (373/1574) | 0.57 (x) | 186.0 (x) | 12.40 | 153.8 | - | - | 148.7 | 677 (load 659) |
+| ... + the cumulative rule (`df7_pack_rows_tap_cumulative`) | 53.99 (x) | 113.6 (x) | 70.8 % (376/531) | 0.53 (x) | 162.5 (x) | 12.39 | 137.0 | - | - | 121.9 | 832 (load 659) |
+| ... + kept verify/draft graphs (`df7_pack_rows_tap_cumulative_shape`) | 53.60 | 129.1 | 69.8 % (358/513) | 0.58 (x) | 184.9 (x) | 12.71 | 124.6 | - | - | 149.3 | 796 (load 812) |
+| QSA cell ids (S) (`qsa_ids`) | 48.84 | 107.8 | - | 0.48 | 106.3 | 10.01 | 104.3 | - | - | 128.1 | 1035 (load 831) |
+| QSA cell ids, no ubatch fit (S0) (`qsa_ids_full`) | 38.99 | 108.3 | - | 0.45 | 108.6 | 4.69 | 106.3 | - | - | 128.4 | 1041 (load 831) |
+| QSA cell ids (S0) + DFlash2 pack, rows, tap (`qsa_ids_df7`) | 42.20 | 119.9 | 22.4 % (365/1629) | 0.50 | 233.2 | 5.03 | 163.8 | - | - | 142.6 | 1039 (load 831) |
+| QSA ids (S0) + the prompt on lent buffers (`qsa_ids_lend`) | 39.71 (x) | 103.8 (x) | - | 0.49 | 102.9 | 4.30 | 99.6 | - | - | 127.8 | 303 (load 831) |
+| QSA ids (S0), -ub 8192 (`qsa_ids_ub8192`) | 38.59 | 103.2 | - | 0.47 | 101.9 | 4.06 | 96.4 | - | - | 123.7 | 945 (load 1025) |
+| QSA ids (S0), -ub 16384 (`qsa_ids_ub16384`) | failed at 147k | - | - | - | - | - | - | - | - | 112.3 | 299 (load 1027) |
+| the PLE read-ahead (S) (`ple_ahead`) | 50.39 | 92.6 | - | 1.10 (x) | 89.8 (x) | 13.13 | 86.3 | - | - | 133.9 | 916 (load 856) |
+| QSA ids (S0) + lend + PLE read-ahead (`qsa_ids_lend_ple`) | 40.08 (x) | 106.1 (x) | - | 0.50 | 104.4 | 4.29 | 100.2 | - | - | 124.8 | 262 (load 856) |
+| Basalt's pooled-slot KV figures (`kv_slots`) | 50.86 | 94.0 | - | 0.51 (x) | 88.8 (x) | 12.20 | 86.7 | - | - | 135.7 | 907 (load 855) |
+| the reserve +252 MiB (the KV layout's gap) (`kv_gap_150k`) | 50.90 | 92.5 | - | 0.50 | 91.1 | 12.38 | 87.4 | - | - | 129.3 | 1200 (load 1142) |
+| the loan's refill (`loan_refill`) | 51.12 | 92.6 | - | 0.52 | 89.2 | 12.17 | 86.7 | - | - | 134.7 | 940 (load 890) |
+| the prompt-path warm-up (`pw`) | 50.02 | 96.6 | - | 0.51 (x) | 93.9 (x) | 12.05 | 90.7 | - | - | 134.7 | 566 (load 384) |
+| warm-up + refill (`pw_refill`) | 49.84 | 95.5 | - | 0.52 (x) | 92.4 (x) | 12.01 | 89.2 | - | - | 138.4 | 566 (load 776) |
+| the stack (S0, DFlash2 column) (`stack`) | 42.79 (x) | 135.8 (x) | 69.3 % (354/511) | 0.56 | 191.1 | 4.67 (x) | 159.5 (x) | 113.88 (x) | 94.3 (x) | 144.5 (x) | 564 (load 762) |
+| the stack (S0, MTP column) (`stack_mtp`) | 48.77 (x) | 133.1 (x) | 55.2 % (373/676) | 0.58 | 162.8 | 5.20 | 169.1 | - | - | 181.2 | 367 (load 863) |
+
+Basalt's engine log of the same run, per request: the short prompt 382 of 553 drafts accepted, the 150k read 385 of
+523, the turn 489 of 599, the 13k read 523 of 539, the 350k read 388 of 538.
+
+What it says:
+
+- **The gap.** Against Basalt in the same job, the best rows that held the reserve: the 150k read 38.6 s
+  (`qsa_ids_ub8192`) against 9.15, the decode after it 129.1 tok/s (`..._shape`) against 281.9, the 13k read 4.06 s
+  against 1.14, the turn's first token 0.45 s against 0.26. The stack (every switch) is no faster than its parts:
+  42.8 s, and the 350k read 113.9 s against 23.4, its decode 94.3 against 235.6.
+- **The read is kernel time.** The prompt batch lines of the 150k read: the compute calls take 37.7 s
+  (`qsa_ids_full`) to 48.8 s (`base`), the host time outside them 1.1 to 1.7 s. A 16,384-token batch costs 2.0 s of
+  compute at the read's start rising to 6.1 s at its end on the mask path, 3.6 rising to 4.4 s on the cell ids;
+  Basalt's is about 1.0 s at any depth. The lent path's fewer graph builds (10 against 57) change nothing measurable
+  (39.7 s against 39.0); neither do the PLE read-ahead (50.4 against 50.6) nor -ub 8192 (38.6).
+- **Decode at depth is the step's cost.** Without a drafter 135.4 tok/s short and 94.1 after the 150k read (7.4 ->
+  10.6 ms a token). With DFlash2 at 150k, Basalt runs 215 windows of 2.79 tokens in 9.97 ms each; the stack 246
+  windows of 2.44 tokens in 18.0 ms each, the kept-graphs arm 242 of 2.48 in 19.2 ms. Tokens a window explain 13 %
+  of the gap, the milliseconds a window the rest (1.8 to 1.9 times Basalt's).
+- **Per switch.** QSA cell ids are the round's one large change: without the ubatch fit, where they were meant to
+  run, the read 39.0 s against 50.6 (-23 %), the 13k read 4.69 s against 12.29 (-62 %), decode at 150k 108.3 against
+  94.1; KLD at 16k 0.0157 (floor 0.019). The DFlash2 cumulative rule takes Basalt's acceptance (70.8 % against its
+  73.6 % on the same request) and, with the kept graphs, the decode at 150k from 116.8 (plain DFlash2) to 129.1; the
+  rule alone rebuilds a graph per window size (the short prompt 121.9 against 148.7, 149.3 with the kept graphs). The
+  tap rows cut the drafter's share of the read (53.6 s against 57.7). The GGUF and the pack drafters accept the same
+  within launch-to-launch spread. MTP decodes 128.0 at 150k but reads 19 % slower (60.2 s: its head reads the
+  prompt too). The pooled-slot KV figures, the refill and the warm-up change nothing beyond the spread of the arms
+  that cannot change decode (92.6 to 96.6 tok/s at 150k). `kv_gap_150k` (the pooled-only indexer's worth): 92.5
+  against 94.1 (-1.7 %), inside that spread, so one run each does not resolve the 1 % the decision needed.
+- **The fit is not held.** 20 of 24 arms are invalid somewhere. Three leaks: at load, before the final settle, free
+  VRAM falls to 441-902 MiB (384 with the warm-up, whose prompts run before the settle); a turn at depth falls to
+  566-916 MiB (the guard's next check yields 260-500 MiB: something allocates about 500 MiB at the turn); the lent
+  prompt path falls to 262-303 MiB in the 150k read (564 in the stack, 367 in the MTP stack): at the first
+  16,384-token chunk the CUDA pool grows 256 MiB with 6 MiB free ("the driver placed it in shared system memory") and
+  the guard then yields 1,276 MiB. The QSA-ids arms without a drafter held it at every request. Basalt's run never
+  fell below 1,037 MiB.
+- **`-ub 16384` alone** read 131,072 tokens and then stopped: the KV needed 260 MiB more with 219 MiB above the
+  reserve and the expert cache at its floor (1,212 slots, the prompt chunk's need at that ubatch), so the server
+  answered "Context size has been exceeded". Its compute buffers leave the KV no room past about 131k cells.
+- **Greedy equality.** No two arms gave the same output on any request, including arms whose switch cannot change
+  the arithmetic (`kv_slots`, `loan_refill`, `pw` against `base`: the first difference at token 14-16 of the short
+  request). The smoke after the review fixes read the same 4.8k prompt twice in one launch, the plain
+  target with the cell ids and no drafter: the outputs part at token 279 of 600 (164 on a second launch). The
+  hosted configuration does not repeat itself at 600 tokens, so equality across arms tells nothing about a drafter;
+  the drafters' checks are their CPU tests and the KLD gates.
+- **KLD at 16k on the card** (the pack, 2 chunks of 16k): the default against itself 0.000000, the cell ids 0.015699,
+  the lent path 0.016751; floor 0.019.
+- **The job's own faults.** The greedy-equality script stopped on the Basalt run's totals file (fixed). The lent
+  arm failed its engagement check because the counter printed before a prompt's loan returned (fixed in
+  5d89c6644: it prints at the returns too). The exit code does not yet separate an invalid arm from a broken script.
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see
@@ -2829,3 +2915,10 @@ Slips, with their count:
   - Notes 1-6: no change in this round. Note 2 (switches documented only here) goes with the defaults: a switch gets
     its line in the performance-features page when it becomes a default. Note 4 (`ggml_cuda_should_use_mmq` not asked):
     Basalt's walk needs Blackwell, where ggml's own path is MMQ unless `GGML_CUDA_FORCE_CUBLAS` is set; left as is.
+- Round L, the single 512k job's code (pieces 2-5, the switch lines, the loan's tier fix; commits 53e112a8f to
+  7c8224f0f): [`reviews/2026-12-basalt-port-round-l--claude-sonnet-5.5.md`](reviews/2026-12-basalt-port-round-l--claude-sonnet-5.5.md).
+  No blockers, 4 should-fix, 8 minor, 4 notes; what was done with each is in 5d89c6644's message. In short: S1, S2,
+  M1-M6, N2 fixed; S3 confirmed by the 512k job and open (the fit's leaks above); S4's alias declined, its
+  `server-common.cpp` hunk reverted; M7 a note; M8 declined; N1 left with Basalt's own figure (its scale is 1.0 on
+  this card: 0.77 MB of RAM-served experts a slot against the rule's 1.1 MB floor). The card smoke after the fixes:
+  every stacked counter non-zero, the new lines present, free VRAM 1,025-1,059 MiB at load, no crash.
