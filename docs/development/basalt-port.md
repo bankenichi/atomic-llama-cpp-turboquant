@@ -2602,6 +2602,20 @@ DFlash2 from the pack against drafting off, the QSA ids' KLD at 16k). What it fo
   1,353 MiB free and the lent one at 1,027 (reserve 1,024); the lent path's ON line gave chunks of up to 16,384
   tokens (the CUDA buffer 97.2 MiB + 0.3084 MiB a token, measured over 524,288 cells: 5,150 MiB at 16,384); the
   piece path's 8k KLD against one piece of 8,192 was 0.0157 (94.9 % the same top token).
+- With that fixed, a prompt read in several batches on the lent path ended in an access violation, in every arm that
+  lent at `-b 2048 -ub 512` (in the warm-up's second prompt, or at a request's start); one batch a prompt at
+  `-ub 1024` ran, and the stack less the lend ran clean. The process left no trace, so the fork has a crash trace
+  now (`LLAMA_CRASH_TRACE=1`, Windows: a first-chance handler prints the stack, symbolized from the PDBs beside the
+  binaries). It gave `moe_cache_lru::move` reading a class list at index `INT_MIN`, called from the loan's refill at
+  the prompt's end and, with `LLAMA_MOE_CACHE_LOAN_REFILL=1`, from the trades before a lend. The class is
+  `floor(log2(CRF))`, and the adaptive tier's experts have no CRF: its decode windows run no `plan()`, so an expert
+  it places in a slot keeps a CRF of 0, whose log2 is minus infinity. The round K review's "every cached occupant has
+  crf >= 1" held before the tier ran beside the loan. A CRF below 1 is now class 0 (the CPU test's tier case failed
+  with the class `INT_MIN` before the change and passes after). The same cause made the loan's ranks the prompts'
+  routing: with the tier on, the table's CRF moves only while a prompt streams. The trades before a lend and the
+  refill's order now take the tier's routed counts and then its profile rank, as Basalt's `plan_routed_trades` takes
+  the decoding slots' recent routing and `order_loan_return` the routing histogram and then the profile (CPU test:
+  the trades and the order follow the caller's counts and rank).
 
 ### Round L, piece 3: the prompt as one chunk on lent buffers
 

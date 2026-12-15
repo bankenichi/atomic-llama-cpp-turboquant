@@ -2260,12 +2260,22 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // the recent routing a loan's trades and refill rank by: with the adaptive tier on, its routed counts and its
+    // profile rank (the tier's decode windows run no plan(), so the table's CRF holds only the prompts' routing), else
+    // the CRF
+    const float * loan_use(const group & g) const {
+        return tier && &g == &groups[tier_group] ? tier_usage.data() : nullptr;
+    }
+    const int32_t * loan_prof(const group & g) const {
+        return tier && &g == &groups[tier_group] && !tier_prof.empty() ? tier_prof.data() : nullptr;
+    }
+
     // design d (LLAMA_MOE_CACHE_LOAN_REFILL=1): before a lend of [first, n_slots), the experts there that their layers
     // used lately trade places with less-used ones below (moe_cache_lru::trade_before_lend); their bytes move slot to
     // slot on the compute stream, ahead of the fence that the ring's copies wait for
     void trade_loan(group & g, int32_t first) {
         ggml_backend_t backend = devices[g.id].backend;
-        g.lru.trade_before_lend(first, loan_trades);
+        g.lru.trade_before_lend(first, loan_trades, loan_use(g));
         for (const llama_moe_loan::RoutedTrade & t : loan_trades) {
             copy_slot(backend, g, t.from, t.to);
         }
@@ -2276,7 +2286,7 @@ struct llama_moe_cache::impl {
     // (moe_cache_lru::refill), uploaded in Basalt's batches of a loan's return: through the admitter when the hosted MoE
     // runs (a slot is readable once its batch is done), else on the compute stream ahead of the next graph
     void refill_loan(group & g) {
-        const std::vector<llama_moe_loan::LentEntry> back = g.lru.refill();
+        const std::vector<llama_moe_loan::LentEntry> back = g.lru.refill(loan_use(g), loan_prof(g));
         ggml_backend_t backend = devices[g.id].backend;
         std::vector<llama_moe_loan::LentEntry> part;
         std::vector<moe_cache_admitter::job> jobs;

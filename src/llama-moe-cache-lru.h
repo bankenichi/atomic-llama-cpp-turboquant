@@ -258,16 +258,18 @@ struct moe_cache_lru {
         sm[key_expert(key)] = s;
         touch(key_layer(key));
         n_filled++;
-        move(s, crf[key] >= 1.0f ? class_of(key) : 0); // class_of needs a CRF of 1 or more
+        move(s, class_of(key));
         return true;
     }
 
     // design d, before lend(first, n_slots): the experts in [first, n_slots) that their layers used lately trade places
     // with less-used experts of the same layer below first (Basalt's plan_routed_trades, one layer at a time, with the
-    // decayed CRF as the recent routing; every expert has its copy in host memory, and no loan is out). The table takes
-    // the trades at once: the caller copies each hot expert's bytes from slot `from` to slot `to` before the lend. The
-    // cold expert needs no copy, its new slot is lent and refill() brings it back after the prompt.
-    void trade_before_lend(int32_t first, std::vector<loan::RoutedTrade> & out) {
+    // decayed CRF as the recent routing, or the caller's use_of [n_layer*n_expert] when given: the adaptive tier's
+    // routed counts, as its decode windows run no plan() and the CRF holds only the prompts' routing; every expert has
+    // its copy in host memory, and no loan is out). The table takes the trades at once: the caller copies each hot
+    // expert's bytes from slot `from` to slot `to` before the lend. The cold expert needs no copy, its new slot is lent
+    // and refill() brings it back after the prompt.
+    void trade_before_lend(int32_t first, std::vector<loan::RoutedTrade> & out, const float * use_of = nullptr) {
         GGML_ASSERT(n_lent == 0 && 0 <= first && first <= n_slots);
         out.clear();
         std::vector<float>   use(n_expert);
@@ -282,7 +284,7 @@ struct moe_cache_lru {
             for (int32_t e = 0; e < n_expert; ++e) {
                 const int32_t key = make_key(il, e);
                 slot[e] = sm[e] < n_slots ? sm[e] : -1;
-                use[e]  = last_use[key] >= 0 ? decayed_crf(il, key) : 0.0f;
+                use[e]  = use_of != nullptr ? use_of[key] : last_use[key] >= 0 ? decayed_crf(il, key) : 0.0f;
                 any = any || slot[e] >= first;
             }
             if (!any) {
@@ -306,12 +308,13 @@ struct moe_cache_lru {
     }
 
     // design d, after give_back(): the entries the last lend() took go back into their slots, in Basalt's order for a
-    // loan's return (order_loan_return; the fork has no routing histogram, and the rank by decayed CRF stands in for
-    // Basalt's profile rank, so the most used experts come back first). An entry whose expert entered another slot
-    // during the loan, or whose slot holds an expert again, is skipped. Returns the entries put back, in that order,
-    // for the caller's uploads: in batches of loan::kLoanReturnBatch, each slot readable once its batch has
+    // loan's return (order_loan_return: the routing histogram, then the profile rank; the fork ranks by the decayed
+    // CRF, or by the caller's use_of and then prof [n_layer*n_expert] when given: the adaptive tier's routed counts and
+    // its profile rank, see trade_before_lend; so the most used experts come back first). An entry whose expert entered
+    // another slot during the loan, or whose slot holds an expert again, is skipped. Returns the entries put back, in
+    // that order, for the caller's uploads: in batches of loan::kLoanReturnBatch, each slot readable once its batch has
     // landed, as Basalt publishes a loan's return.
-    std::vector<loan::LentEntry> refill() {
+    std::vector<loan::LentEntry> refill(const float * use_of = nullptr, const int32_t * prof = nullptr) {
         GGML_ASSERT(n_lent == 0);
         std::vector<loan::LentEntry> entries;
         entries.swap(lent);
@@ -321,10 +324,16 @@ struct moe_cache_lru {
         std::vector<std::pair<float, int32_t>> by_use;
         by_use.reserve(entries.size());
         for (const auto & x : entries) {
-            by_use.emplace_back(decayed_crf(key_layer(x.first), x.first), x.first);
+            const float u = use_of != nullptr ? use_of[x.first] : decayed_crf(key_layer(x.first), x.first);
+            by_use.emplace_back(u, x.first);
         }
-        std::sort(by_use.begin(), by_use.end(), [](const auto & a, const auto & b) {
-            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        std::sort(by_use.begin(), by_use.end(), [&](const auto & a, const auto & b) {
+            if (a.first != b.first) {
+                return a.first > b.first;
+            }
+            const int32_t pa = prof != nullptr ? prof[a.second] : 0;
+            const int32_t pb = prof != nullptr ? prof[b.second] : 0;
+            return pa != pb ? pa < pb : a.second < b.second;
         });
         std::vector<int32_t> rank(crf.size(), INT32_MAX);
         for (size_t i = 0; i < by_use.size(); ++i) {
@@ -386,8 +395,10 @@ struct moe_cache_lru {
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
     // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
+    // a CRF below 1 is class 0: the experts the adaptive tier places (its decode windows run no plan(), so their CRF
+    // stays 0, whose log2 is -inf) reach the loan's refill and trades, which read the class list at this index
     int class_of(int32_t key) const {
-        return std::min(n_class - 1, (int) std::log2(crf[key]));
+        return crf[key] >= 1.0f ? std::min(n_class - 1, (int) std::log2(crf[key])) : 0;
     }
 
     // the CRF of a key, decayed by the time since its last use

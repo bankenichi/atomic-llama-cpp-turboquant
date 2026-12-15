@@ -151,6 +151,115 @@ static void test_batches() {
     CHECK(llama_moe_loan::loan_return_batch_end(128, 130) == 130);
 }
 
+// every slot is in exactly one class list, its links agree both ways, and the lists hold the slots not lent or retired
+static bool lists_ok(const moe_cache_lru & lru) {
+    int32_t n = 0;
+    for (int c = 0; c < moe_cache_lru::n_class; ++c) {
+        int32_t p = -1;
+        for (int32_t s = lru.head[c]; s >= 0; s = lru.next[s]) {
+            if (s >= lru.n_slots || lru.prev[s] != p || lru.list_of[s] != c || ++n > lru.n_slots) {
+                return false;
+            }
+            p = s;
+        }
+        if (lru.tail[c] != p) {
+            return false;
+        }
+    }
+    return n == lru.n_slots - lru.n_lent - lru.n_retired;
+}
+
+// an expert the adaptive tier puts in a slot (llama-moe-cache.cpp's tier_place: the slot maps only, the table's plan()
+// does not run in the tier's decode windows), so its CRF stays 0
+static void tier_put(table & t, int32_t s, int32_t e) {
+    CHECK(t.lru.key_of[s] < 0);
+    t.lru.key_of[s] = t.lru.make_key(0, e);
+    t.map[e]        = s;
+    t.lru.n_filled++;
+    t.lru.touch(0);
+}
+
+// a CRF below 1 is class 0: the experts the adaptive tier placed (CRF 0, whose log2 is -inf) in a loan's slots come
+// back in list 0, and a tier-placed expert below a loan trades as the coldest; the card's crash (round L piece 3's
+// smoke): the refill and the trade read a class list at index INT_MIN
+static void test_tier_placed() {
+    {
+        table t(9, 8, 0);
+        t.lru.crf[0] = 0.0f;
+        t.lru.crf[1] = 0.3f;
+        t.lru.crf[2] = 1.0f;
+        t.lru.crf[3] = 3.0f;
+        CHECK(t.lru.class_of(0) == 0 && t.lru.class_of(1) == 0 && t.lru.class_of(2) == 0 && t.lru.class_of(3) == 1);
+        if (t.lru.class_of(0) != 0 || t.lru.class_of(1) != 0) {
+            return; // the rest would index a class list out of its array
+        }
+    }
+    {
+        // experts 0..5 placed in slots 0..5, the tier puts 6 and 7 in slots 6 and 7; a loan of slots 5..7
+        table t(9, 8, 6);
+        tier_put(t, 6, 6);
+        tier_put(t, 7, 7);
+        t.lru.lend(5, 8);
+        CHECK(t.lru.lent.size() == 3);
+        t.lru.give_back();
+        const auto back = t.lru.refill();
+        // expert 5 has the CRF of its placement, 6 and 7 have none: 5 first, then 6 and 7 by key
+        CHECK(back.size() == 3 && back[0].first == 5 && back[1].first == 6 && back[2].first == 7);
+        CHECK(t.map[5] == 5 && t.map[6] == 6 && t.map[7] == 7);
+        CHECK(t.lru.list_of[6] == 0 && t.lru.list_of[7] == 0);
+        CHECK(t.lru.n_filled == 8);
+        CHECK(lists_ok(t.lru));
+        // the lists still give a victim
+        t.select(8);
+        CHECK(t.map[8] >= 0 && t.map[8] < 8);
+        CHECK(t.lru.n_filled == 8);
+        CHECK(lists_ok(t.lru));
+    }
+    {
+        // the tier puts expert 6 in slot 0, experts 0..4 are placed in slots 1..5; a loan of slots 4 and 5 (experts 3
+        // and 4): 4 trades with the tier's 6 (no use), 3 with 0 (the least used placed one)
+        table t(8, 6, 0);
+        tier_put(t, 0, 6);
+        for (int32_t e = 0; e < 5; ++e) {
+            CHECK(t.lru.place(t.lru.make_key(0, e), 0.01f*(e + 1)) == e + 1);
+        }
+        std::vector<llama_moe_loan::RoutedTrade> trades;
+        t.lru.trade_before_lend(4, trades);
+        CHECK(trades.size() == 2);
+        if (trades.size() == 2) {
+            CHECK(trades[0].hot == 4 && trades[0].cold == 6 && trades[0].from == 5 && trades[0].to == 0);
+            CHECK(trades[1].hot == 3 && trades[1].cold == 0 && trades[1].from == 4 && trades[1].to == 1);
+        }
+        CHECK(t.map[4] == 0 && t.map[6] == 5 && t.map[3] == 1 && t.map[0] == 4);
+        CHECK(t.lru.list_of[5] == 0);
+        CHECK(lists_ok(t.lru));
+    }
+}
+
+// the caller's routing in place of the table's CRF (the adaptive tier's routed counts and profile rank): the trades and
+// the refill's order follow it. Six experts in six slots as in test_trades, but the tier routed only expert 4 (5.0)
+// and expert 2 (1.0) lately: 4 trades with 3 (unrouted, the highest slot of the unrouted below), 5 (unrouted) stays;
+// the loan of slots 4 and 5 then takes 3 and 5, which come back by the profile rank (5 before 3), both unrouted
+static void test_tier_ranked() {
+    table t(8, 6, 6);
+    const std::vector<float>   use  = { 0.0f, 0.0f, 1.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f };
+    const std::vector<int32_t> prof = { 7, 6, 5, 1, 4, 0, 3, 2 };
+    std::vector<llama_moe_loan::RoutedTrade> trades;
+    t.lru.trade_before_lend(4, trades, use.data());
+    CHECK(trades.size() == 1);
+    if (trades.size() == 1) {
+        CHECK(trades[0].hot == 4 && trades[0].cold == 3 && trades[0].from == 4 && trades[0].to == 3);
+    }
+    CHECK(t.map[4] == 3 && t.map[3] == 4 && t.map[5] == 5);
+    t.lru.lend(4, 6);
+    CHECK(t.lru.lent.size() == 2);
+    t.lru.give_back();
+    const auto back = t.lru.refill(use.data(), prof.data());
+    CHECK(back.size() == 2 && back[0].first == 5 && back[1].first == 3);
+    CHECK(t.map[3] == 4 && t.map[5] == 5 && t.lru.n_filled == 6);
+    CHECK(lists_ok(t.lru));
+}
+
 int main() {
     test_lend_refill();
     test_refill_skips();
@@ -158,6 +267,8 @@ int main() {
     test_no_trades();
     test_loan_size();
     test_batches();
+    test_tier_placed();
+    test_tier_ranked();
     if (g_failures) {
         std::fprintf(stderr, "test-moe-cache-loan: %d failure(s)\n", g_failures);
         return 1;
