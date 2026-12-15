@@ -225,4 +225,8 @@ struct llama_elastic_kv {
     int64_t ceiling() const;
     // Basalt's kv_cache_spare_granules: the granules the cache can give before its floor
     int64_t cache_spare_granules() const;
+    // below the reserve (settle, guard): the cache gives granules until the free memory read again is at the reserve or
+    // the cache is at its floor. The device reads 0 free once the process asked for more than the card has (the
+    // driver's system-memory fallback holds the rest), so one cut by the shortfall seen can leave the reserve short
+    bool give_to_reserve(std::string & err);
 };

@@ -557,6 +557,8 @@ draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id
 draft-cum	common/speculative.cpp	common_speculative_init	--spec-draft-cum applies only to draft-mtp	1	required	a drafter other than draft-mtp says it ignores the switch (review of round K, M5)
 draft-cum	common/common.h	common_params_speculative_draft	\bdraft_cum\b	1	required	the switch, off by default
 draft-cum	common/arg.cpp	(file)	--spec-draft-cum	1	required	the flag
+draft-cum	common/speculative.cpp	common_speculative_impl_draft_dflash	\bcum2_offer\(	2	required	the DFlash2 window: Basalt's cumulative draft rule cuts the selector's walk (--spec-draft-cum on a DFlash2 head)
+draft-cum	common/speculative.cpp	common_speculative_impl_draft_dflash	draft-dflash2 cumulative rule: 	1	required	the use counters: every 256 windows, once a request and at exit (the job checks the rule engaged)
 draft-cum	tests/CMakeLists.txt	(file)	test-draft-cum	1	required	the rule's CPU test
 basalt-experts	tests/CMakeLists.txt	(file)	test-basalt-mmq-prompt	1	required	the CPU test of the MMQ prompt walk's decision, plan and scales (GGML_CUDA_BASALT_ON=mmqprompt; Basalt port design c, 2026-12-13)
 basalt-experts	tests/test-backend-ops.cpp	make_test_cases_eval	\bgguf_layout\b	1	required	test_moe_blob over a GGUF model's three expert tensors (the MMQ prompt walk's third layout)
@@ -834,6 +836,9 @@ vram-budget	src/llama-context.cpp	(file)	elastic_kv->guard\(	1	required	the runt
 vram-budget	src/llama-elastic.cpp	(file)	\bLLAMA_ELASTIC_GUARD_HYST_MIB\b	1	required	the guard's hysteresis
 vram-budget	tools/server/server-context.cpp	(file)	llama_vram_settle_final\(ctx_tgt, ctx_dft\)	1	required	the server settles after its warm-ups, both contexts
 vram-budget	include/llama.h	(file)	\bllama_vram_settle_final\b	1	required	the API
+vram-budget	src/llama-context.cpp	llama_context::vram_settle_final	\belastic_yield\(\)	1	required	Basalt's order: the cache gives its VRAM down to its floor before the last reserves, then the settle maps the rest
+vram-budget	tools/server/server-context.cpp	(file)	\bllama_elastic_yield\(ctx_tgt\)	2	required	the projector's and the slots' yield: the slots' speculative state and the warm-up allocate with the cache at its floor, the final settle maps the rest
+vram-budget	src/llama-elastic.cpp	(file)	\bgive_to_reserve\(	3	required	the settle and the guard give granules until the free memory read again is at the reserve (it reads 0 past the card, the driver spills to system memory)
 dflash2-pack-load	src/llama-model-loader.cpp	(file)	new llama_file\(basalt->path\.c_str\(\)	1	required	a pack part's path (PACK#dflash2, the block drafter) opens the pack's file
 draft-tap-rows	src/llama-context.cpp	llama_context::decode	extract_layer_inputs\(res, n_tokens_prev, ubatch\)	1	required	the ubatch (positions and sequences) reaches the layer-input extraction (round L, the DFlash2 tap rows, --spec-draft-tap-rows)
 draft-tap-rows	src/llama-context.cpp	llama_context::extract_layer_inputs	\blayer_inp_pos_min\b	2	required	the target copies a sequence's layer-input rows from its floor only, by runs at their offsets
@@ -867,6 +872,8 @@ qsa-ids	src/models/qwen4exp.cpp	(file)	\bbuild_qsa_ids\(	2	required	the definiti
 qsa-ids	src/models/qwen4exp.cpp	build_qsa_ids	\bggml_lightning_indexer\(	1	required	the scores in windows of queries
 qsa-ids	src/models/qwen4exp.cpp	build_attn_qsa	res->qsa_ids_layers\+\+	1	required	the attention over each token's cell list (build_attn_mha with kv_rows)
 qsa-ids	src/models/qwen4exp.cpp	build_inp_kpool	inp->pool_range = 	1	required	the range input replaces the pool mask
+qsa-ids	ggml/src/ggml-cuda/fattn.cu	ggml_cuda_flash_attn_ext	ggml_cuda_flash_attn_ext_rows_sliced\(	1	required	a kv_rows call with more slices than a grid dimension holds runs in runs of at most 65,535 blocks (the card smoke: a 4,096-token ubatch with 16 heads is 65,536 blocks, an invalid launch)
+qsa-ids	ggml/src/ggml-cuda/fattn.cu	ggml_cuda_flash_attn_ext_rows_sliced	\bggml_cuda_flash_attn_ext_dispatch\(	1	required	each run of slices goes through the normal kernel choice on views of Q, the mask, the lists and the output
 qsa-ids	src/models/qwen4exp.cpp	build_layer_attn	&rows_mask	1	required	the layer passes the selection's mask on to the attention
 shape-graphs	src/llama-context.cpp	llama_context::decode	mtp_chain_entry_for\(ubatch\.n_tokens, true, shape_kind\)	1	required	a DFlash drafter's decodes and a verify window run on the entry of their row count and kind (round L, LLAMA_SHAPE_GRAPHS=draft,verify)
 shape-graphs	src/llama-context.cpp	llama_context::decode	shape_graphs_report\(shape_which, false\)	1	required	the uses, printed at the 1st, 2nd, 4th ...

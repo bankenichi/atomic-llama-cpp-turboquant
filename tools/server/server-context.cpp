@@ -1788,6 +1788,12 @@ private:
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
         }
 
+        // fork (Basalt port): the slots' speculative state, the warm-up and the switches allocate with an elastic KV's
+        // expert cache at its floor; llama_vram_settle_final, the last act of the load, maps the rest above the reserve
+        // (Basalt makes everything before its cache takes the rest; regrown here, the warm-up's graphs and the device
+        // pool went past the card into the driver's system-memory fallback). A no-op without --kv-elastic
+        llama_elastic_yield(ctx_tgt);
+
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");

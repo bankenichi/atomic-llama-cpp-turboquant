@@ -2563,6 +2563,29 @@ the FlashAttention over K/V rows takes the vector kernel (lists padded to 256 ro
 in place; the device probe at load turns the switch off if it is missing), its speed against the dense read, and its
 KLD on the card (the job's 16k KLD arm, against the floor 0.019).
 
+The card smoke before the job (minutes, no speed numbers: the 512k daily configuration loads, each switch engages,
+DFlash2 from the pack against drafting off, the QSA ids' KLD at 16k). What it found and what changed:
+
+- The QSA ids crashed every prompt ubatch of 4,096 tokens ("invalid argument" at the kernel launch): over each token's
+  cell list every token is its own slice, and the vector kernel puts the slices times the heads in its grid's z
+  (8 x 2 x 4,096 = 65,536, one more than a grid dimension holds; the 2- and 4-token warm-ups ran). A call with more
+  slices than that now runs in runs of slices, each on views of its own Q rows, mask rows, lists and output (the slices
+  share nothing). Not CPU-checkable (the CPU kernel has no grid). After it, on the card: no error, the greedy output
+  with the DFlash2 drafter (context rows, tap rows, the cumulative rule, the kept verify and draft graphs) equal to the
+  target alone over two requests, and the KLD of the ids against the mask path 0.0176 at 16k, under the 0.019 floor.
+- The load with the drafter ended 701 MiB under the reserve: the allocations after the drafter's settle (its warm-up,
+  the slots' speculative state, the last reserves) went past the card, the device then reads 0 free (the driver's
+  system-memory fallback holds the rest), so the final settle's one cut by the shortfall it could see gave back 1 GiB.
+  Now Basalt's order: after the draft model the expert cache stays at its floor while the slots, the warm-up and the
+  last reserves allocate, and the final settle maps the rest; below the reserve the settle and the guard give back until
+  the free memory read again is at the reserve. The regrow's refill itself takes about 285 MiB that the room it was sized
+  from still showed (not a pool growth or a device allocation of 1 MiB or more in the allocation trace), so the settle
+  reads the free memory again after it and gives that back. Both arms now load at 1,024 and 1,026 MiB free.
+- The DFlash2 cumulative rule's counter printed every 256 windows only, so two short requests never showed it; it now
+  prints once a request and at exit as well.
+- The KLD runs' MoE cache went from 8,000 to 6,000 MiB: at 8,000 the 16k pass spilled the CUDA pool into system memory
+  (59 s a pass; 13 s at 6,000).
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see

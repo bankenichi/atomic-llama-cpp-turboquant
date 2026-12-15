@@ -6778,8 +6778,11 @@ bool llama_context::elastic_settle() {
 }
 
 bool llama_context::vram_settle_final(llama_context * other) {
-    // what the switches set since the contexts were made allocates now, before the free memory is read (a drafter's
-    // taps make the target reserve its graphs again at its first batch otherwise, past the settle)
+    // Basalt's order: everything allocates before the expert cache takes the rest. The cache gives its VRAM down to its
+    // floor first (a no-op when the caller yielded before its last allocations); then what the switches set since the
+    // contexts were made allocates (a drafter's taps make the target reserve its graphs again at its first batch
+    // otherwise, past the settle); then the settle maps the room above the reserve
+    elastic_yield();
     sched_reserve();
     if (other != nullptr && other != this) {
         other->sched_reserve();

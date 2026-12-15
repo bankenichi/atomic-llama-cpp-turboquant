@@ -305,23 +305,32 @@ bool llama_elastic_kv::settle(std::string & e) {
         if (r < 0 && settled) {
             // what was allocated since the last settle took part of the reserve: the cache gives it back, down to its
             // floor (Basalt allocates everything before its cache takes the rest, so it never needs this)
-            const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
-            const int64_t mapped = (int64_t) cache->elastic_mapped();
-            const int64_t keep   = std::max<int64_t>(mapped - (-r + g - 1)/g*g, mapped - g*cache_spare_granules());
-            if (keep < mapped) {
-                if (drain) {
-                    drain();
-                }
-                if (!cache->elastic_shrink(keep, e)) {
-                    return false;
-                }
+            if (!give_to_reserve(e)) {
+                return false;
             }
             if (room() < 0) {
                 LLAMA_LOG_WARN("%s: elastic KV: %lld MiB of the %lld MiB reserve are in use after the expert cache gave what "
                     "it can\n", __func__, (long long) (-room() >> 20), (long long) (reserve >> 20));
             }
-        } else if (!cache->elastic_settle(cache->elastic_mapped() + (size_t) std::max<int64_t>(0, r), e)) {
-            return false;
+        } else {
+            const int64_t before = cache->elastic_live();
+            if (!cache->elastic_settle(cache->elastic_mapped() + (size_t) std::max<int64_t>(0, r), e)) {
+                return false;
+            }
+            // the slots mapped again are refilled, and what the refill allocates on the device comes out of the room
+            // the free memory showed before it: the cache gives that back
+            if (room() < 0) {
+                const int64_t mapped    = (int64_t) cache->elastic_mapped();
+                const int64_t grown     = cache->elastic_live();
+                const int64_t short_mib = -room() >> 20;
+                if (!give_to_reserve(e)) {
+                    return false;
+                }
+                LLAMA_ELASTIC_LOG("%s: elastic KV: after its regrow (%lld -> %lld slots) the reserve was %lld MiB short: "
+                    "the expert cache gave %.0f MiB back, %lld slots now\n", __func__, (long long) before,
+                    (long long) grown, (long long) short_mib, (mapped - (int64_t) cache->elastic_mapped())/1048576.0,
+                    (long long) cache->elastic_live());
+            }
         }
     }
     settled = true;
@@ -353,6 +362,39 @@ int64_t llama_elastic_kv::cache_spare_granules() const {
         }
     }
     return lo;
+}
+
+bool llama_elastic_kv::give_to_reserve(std::string & e) {
+    const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
+    const int64_t cfloor = std::min<int64_t>(cache->elastic_floor(), cache->elastic_slots());
+    bool drained = false;
+    for (int i = 0; i < 16; ++i) {
+        const int64_t r = room();
+        if (r >= 0) {
+            break;
+        }
+        const int64_t mapped = (int64_t) cache->elastic_mapped();
+        int64_t keep = std::max<int64_t>(mapped - (-r + g - 1)/g*g, mapped - g*cache_spare_granules());
+        // a segment longer than the cut (the arena's head segments) goes whole, else none of it would
+        const int64_t cand = cache->elastic_seg_start_below(keep + 1);
+        if (cand >= 0 && cand < keep && cache->elastic_slots_after_shrink(cand) >= cfloor) {
+            keep = cand;
+        }
+        if (keep >= mapped) {
+            break;
+        }
+        if (!drained && drain) {
+            drain();
+            drained = true;
+        }
+        if (!cache->elastic_shrink(keep, e)) {
+            return false;
+        }
+        if ((int64_t) cache->elastic_mapped() >= mapped) {
+            break;
+        }
+    }
+    return true;
 }
 
 bool llama_elastic_kv::yield(std::string & e) {
@@ -401,11 +443,8 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
             return true;
         }
         const auto t0 = std::chrono::steady_clock::now();
-        if (drain) {
-            drain();
-        }
         const int64_t before = cache->elastic_live();
-        if (!cache->elastic_shrink(keep, e)) {
+        if (!give_to_reserve(e)) {
             return false;
         }
         n_guard_yields++;

@@ -2148,7 +2148,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<int64_t>      dflash2_seed;
 
     // --spec-draft-cum on a DFlash2 head: one window state per sequence (the DFlash2 bins) and the rule's use counters,
-    // printed every 256 windows (the rows a window offered to the verify, against n_max)
+    // printed every 256 windows, once a request and at exit (the rows a window offered to the verify, against n_max)
     using cum2_seq = common_mtp_cum_seq<basalt::core::DraftCumAdapt>;
     bool                  dflash2_cum = false;
     std::vector<cum2_seq> cum2;
@@ -2167,8 +2167,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         cum2_kept++;
         return true;
     }
-    void cum2_report() {
-        if (!dflash2_cum || ++cum2_windows % 256 != 0) {
+    void cum2_window() {
+        if (dflash2_cum && ++cum2_windows % 256 == 0) {
+            cum2_report();
+        }
+    }
+    void cum2_report() const {
+        if (!dflash2_cum || cum2_windows == 0) {
             return;
         }
         float th = 0.0f;
@@ -2626,6 +2631,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     ~common_speculative_impl_draft_dflash() override {
         ctx_rows_report(true);
+        cum2_report();
         tap_rows_report();
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
@@ -2783,6 +2789,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // the context rows learn the request's prompt: its latest 768 tokens the rows lack (Basalt's qfn_slots read);
         // the counters so far first, once a request
         ctx_rows_report(true);
+        cum2_report();
         // the prompt is read: every row of the sequence is fed and copied again (its generated rows), the counters
         if (tap_rows && (size_t) seq_id < tap_from.size()) {
             if (tap_from[seq_id] > 0) {
@@ -3339,7 +3346,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                 }
                 if (cum_on && !result.empty()) {
-                    cum2_report();
+                    cum2_window();
                 }
                 if (is_dflash2) {
                     ctx_rows_count(seq_id, result);

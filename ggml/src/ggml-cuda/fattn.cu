@@ -1508,10 +1508,51 @@ static bool ggml_cuda_flash_attn_ext_tail_supported(const int device, const ggml
     return true;
 }
 
+// fork (round L piece 4, Basalt's QSA form): with kv_rows every query token is its own slice (Q->ne[3]), and the
+// kernels put the slices times the heads in a grid dimension of at most 65,535 blocks (the vec kernel's z, the mask
+// scan's y): a 4,096-token prompt ubatch with 16 heads is 65,536 ("invalid argument" at launch). Such a call runs in
+// runs of slices; a slice reads only its own Q rows, mask row and list and writes only its own output, so the runs
+// give the result of one call
+static bool ggml_cuda_flash_attn_ext_rows_sliced(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * rows = dst->src[5];
+    const int64_t n   = Q->ne[3];
+    const int64_t per = 65535 / std::max<int64_t>(1, Q->ne[2]);
+    if (rows == nullptr || n <= per || (mask != nullptr && mask->ne[3] != 1 && mask->ne[3] != n)) {
+        return false;
+    }
+    for (int64_t s0 = 0; s0 < n; s0 += per) {
+        const int64_t ns = std::min(per, n - s0);
+        ggml_tensor q = *Q;
+        q.ne[3] = ns;
+        q.data  = (char *) Q->data + s0*Q->nb[3];
+        ggml_tensor m = mask != nullptr ? *mask : ggml_tensor {};
+        if (mask != nullptr && mask->ne[3] == n) {
+            m.ne[3] = ns;
+            m.data  = (char *) mask->data + s0*mask->nb[3];
+        }
+        ggml_tensor r = *rows;
+        r.ne[1] = ns;
+        r.data  = (char *) rows->data + s0*rows->nb[1];
+        ggml_tensor d = *dst;
+        d.ne[3]  = ns;
+        d.data   = (char *) dst->data + s0*dst->nb[3];
+        d.src[0] = &q;
+        d.src[3] = mask != nullptr ? &m : nullptr;
+        d.src[5] = &r;
+        ggml_cuda_flash_attn_ext_dispatch(ctx, &d);
+    }
+    return true;
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     if (ggml_flash_attn_ext_has_tail(dst)) {
         ggml_cuda_flash_attn_ext_tail(ctx, dst);
+        return;
+    }
+    if (ggml_cuda_flash_attn_ext_rows_sliced(ctx, dst)) {
         return;
     }
     ggml_cuda_flash_attn_ext_dispatch(ctx, dst);
