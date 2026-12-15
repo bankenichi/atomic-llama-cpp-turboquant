@@ -210,9 +210,12 @@ public:
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // pool_range (F32 [2, n_tokens], fork, LLAMA_QSA_IDS): in place of pool_mask (then null), each token's visible pools
+    // as their centre p0 + (nv - 1)/2 and their count nv, the range [p0, p0 + nv) of the pool_mask row
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * pool_range = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

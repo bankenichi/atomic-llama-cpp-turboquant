@@ -398,6 +398,15 @@ private:
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
+    // fork (round L piece 4, LLAMA_QSA_IDS): Basalt's QSA form, its device check (once), off reason and use counter
+    bool        qsa_ids_resolved = false;
+    std::string qsa_ids_off;
+    int64_t     qsa_ids_ubatches = 0;
+    int64_t     qsa_ids_passes   = 0;
+    int64_t     qsa_ids_tokens   = 0;
+    void qsa_ids_count(uint32_t n_tokens, int32_t n_layers);
+    void qsa_ids_report(const char * when) const;
+
     // why the automatic flash attention check turned FA off for an op with an exact KV tail (for the --kv-tail error)
     std::string fa_tail_off_reason;
 

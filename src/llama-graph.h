@@ -1252,6 +1252,7 @@ public:
     std::vector<ggml_tensor *> t_mtp_chain;
     ggml_tensor *              t_mtp_chain_ids = nullptr; // I32 [n_steps]: the same ids in one tensor (one readback), or null
     ggml_tensor *              t_mtp_chain_top = nullptr; // fork: F32 [top_k * n_steps], each step's top_k logits (unordered), or null
+    int32_t                    qsa_ids_layers  = 0;       // fork: the QSA layers that attend through their selection ids (cparams.qsa_ids)
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;

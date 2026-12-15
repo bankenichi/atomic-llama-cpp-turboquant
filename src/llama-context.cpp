@@ -146,6 +146,14 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// fork (round L piece 4, LLAMA_QSA_IDS): the QSA layers' attention over each token's selected cells is a FlashAttention
+// over K/V rows, one list a token
+static const llm_fused_op_probe llm_fused_op_qsa_ids_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    /*.name             =*/ "QSA attention over the selected cells",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -258,6 +266,34 @@ llama_context::llama_context(
         if (draft) {
             LLAMA_LOG_INFO("%s: kv tail: not applied to a draft context\n", __func__);
             cparams.kv_tail = 0;
+        }
+    }
+
+    // Basalt's QSA form (round L piece 4): each token attends its selected cells by their ids, the indexer scores in
+    // token windows, so no QSA tensor grows with cells times tokens. Opt-in (LLAMA_QSA_IDS=1); decided before the graph
+    // node budget. The FlashAttention over the K/V rows is checked against the devices in resolve_fused_ops, the ON/OFF
+    // line follows there
+    if (!hparams.vocab_only) {
+        const char * e = getenv("LLAMA_QSA_IDS");
+        if (e != nullptr && atoi(e) != 0) {
+            const bool has_qsa = model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0;
+            const char * off = !has_qsa ? "the model has no QSA layers of the qwen4exp graph" :
+                               cparams.kv_tail > 0 ? "the exact KV tail reads its slots through the mask" : nullptr;
+            cparams.qsa_ids = off == nullptr;
+            qsa_ids_off     = off != nullptr ? off : "";
+            if (const char * w = getenv("LLAMA_QSA_IDS_WINDOW")) {
+                cparams.qsa_ids_window = (uint32_t) std::max(0, atoi(w));
+            }
+            if (const char * s = getenv("LLAMA_QSA_IDS_SORT")) {
+                cparams.qsa_ids_sort = atoi(s) != 0;
+                if (cparams.qsa_ids_sort && off == nullptr) {
+                    fprintf(stderr, "llama_context: QSA selected-cell attention: ascending cell lists (LLAMA_QSA_IDS_SORT, a test)\n");
+                }
+            }
+            if (off != nullptr) {
+                fprintf(stderr, "llama_context: QSA selected-cell attention OFF (%s)\n", off);
+                fflush(stderr);
+            }
         }
     }
     cparams.rope_scaling_type = params.rope_scaling_type;
@@ -412,6 +448,16 @@ llama_context::llama_context(
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
         cparams.kv_unified = true;
+    }
+
+    // fork (LLAMA_QSA_IDS): a cell id indexes one stream's K/V view, and the rows op takes a single stream; the rows
+    // op is a FlashAttention op (an automatic flash attention setting is checked in resolve_fused_ops)
+    if (cparams.qsa_ids && (!cparams.flash_attn || (!cparams.kv_unified && cparams.n_seq_max > 1))) {
+        cparams.qsa_ids = false;
+        qsa_ids_off     = !cparams.flash_attn ? "flash attention is off" :
+                          "the cache has a K/V stream per sequence (use --kv-unified)";
+        fprintf(stderr, "llama_context: QSA selected-cell attention OFF (%s)\n", qsa_ids_off.c_str());
+        fflush(stderr);
     }
 
     cparams.moe_cache_size      = params.moe_cache_size;
@@ -990,6 +1036,9 @@ llama_context::~llama_context() {
     if (host_t.on && (host_t.n_ubatch > 0 || host_t.n_ubatch1 > 0)) {
         host_t.report();
     }
+    if (cparams.qsa_ids) {
+        qsa_ids_report(" (at exit)");
+    }
     if (lm_group > 0) {
         // stderr: a server's log hides the library's info lines
         uint64_t skipped = 0;
@@ -1141,6 +1190,24 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fa) {
         resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
         cparams.auto_fa = false;
+    }
+
+    // fork: Basalt's QSA form, once (LLAMA_QSA_IDS); its probe graph has the selected-cell attention in every QSA layer
+    if (cparams.qsa_ids && !qsa_ids_resolved) {
+        qsa_ids_resolved = true;
+        if (!cparams.flash_attn) {
+            cparams.qsa_ids = false;
+            qsa_ids_off     = "flash attention is off";
+        } else {
+            resolve(llm_fused_op_qsa_ids_probe, cparams.qsa_ids);
+            if (!cparams.qsa_ids) {
+                qsa_ids_off = "a device does not run FlashAttention over the K/V rows, see above";
+            }
+        }
+        fprintf(stderr, "llama_context: QSA selected-cell attention %s%s%s\n", cparams.qsa_ids ? "ON" : "OFF (",
+                cparams.qsa_ids ? " (each token's selected cells by id, the indexer's scores in token windows)" :
+                qsa_ids_off.c_str(), cparams.qsa_ids ? "" : ")");
+        fflush(stderr);
     }
 
     // the fallback attends to the whole unified cache with a dense mask
@@ -3138,9 +3205,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // fork (LLAMA_QSA_IDS): the use counter, the QSA layers that attended through their selection ids
+    if (res->qsa_ids_layers > 0) {
+        qsa_ids_count(ubatch.n_tokens, res->qsa_ids_layers);
+    }
+
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+}
+
+void llama_context::qsa_ids_count(uint32_t n_tokens, int32_t n_layers) {
+    qsa_ids_ubatches++;
+    qsa_ids_passes += n_layers;
+    qsa_ids_tokens += n_tokens;
+    if ((qsa_ids_ubatches & (qsa_ids_ubatches - 1)) == 0) {
+        qsa_ids_report("");
+    }
+}
+
+void llama_context::qsa_ids_report(const char * when) const {
+    // on stderr: a server's log hides the library's info lines, and a job checks the use count
+    fprintf(stderr, "llama_context: QSA selected-cell attention: %lld ubatches, %lld layer passes, %lld tokens%s\n",
+            (long long) qsa_ids_ubatches, (long long) qsa_ids_passes, (long long) qsa_ids_tokens, when);
+    fflush(stderr);
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -4703,6 +4791,13 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    // fork (LLAMA_QSA_IDS): each QSA layer scores and selects in token windows of 256 or more (a test's window can be
+    // narrower), about 32 nodes a window
+    if (cparams.qsa_ids) {
+        const uint32_t w = cparams.qsa_ids_window > 0 ? std::min<uint32_t>(cparams.qsa_ids_window, 256u) : 256u;
+        res += (32u*((cparams.n_ubatch + w - 1)/w) + 64u)*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

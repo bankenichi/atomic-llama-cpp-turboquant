@@ -850,3 +850,21 @@ draft-tap-rows	common/speculative.h	(file)	\bcommon_speculative_prompt_end\b	1	r
 draft-tap-rows	common/common.h	common_params_speculative_draft	\bdraft_tap_rows\b	1	required	the switch, off by default
 draft-tap-rows	common/arg.cpp	(file)	--spec-draft-tap-rows	1	required	the flag
 draft-tap-rows	tools/server/server-context.cpp	(file)	common_speculative_prompt_end\(	1	required	the server gives a prompt's last position before filling its batch (-1 with media)
+qsa-ids	src/llama-cparams.h	(file)	\bqsa_ids\b	1	required	piece 4: Basalt's QSA form, the switch (LLAMA_QSA_IDS, off by default)
+qsa-ids	src/llama-context.cpp	(file)	getenv\("LLAMA_QSA_IDS"\)	1	required	opt-in, decided before the graph node budget
+qsa-ids	src/llama-context.cpp	(file)	the cache has a K/V stream per sequence	1	required	a cell id indexes one stream: off with a stream per sequence or without flash attention, before any graph is built
+qsa-ids	src/llama-context.cpp	resolve_fused_ops	llm_fused_op_qsa_ids_probe	1	required	the FlashAttention over the K/V rows checked against the devices; the ON/OFF line on stderr
+qsa-ids	src/llama-context.cpp	(file)	QSA selected-cell attention: %lld ubatches	1	required	the use counter (stderr, powers of two and at exit)
+qsa-ids	src/llama-context.cpp	process_ubatch	qsa_ids_count\(	1	required	the ubatch, its tokens and QSA layer passes counted
+qsa-ids	src/llama-context.cpp	graph_max_nodes	cparams\.qsa_ids	1	required	the nodes of the score windows
+qsa-ids	src/llama-context.h	(file)	\bqsa_ids_(count|report)\(	2	required	the counter and its report
+qsa-ids	src/llama-graph.h	(file)	\bqsa_ids_layers\b	1	required	the graph's count of QSA layers on the cell lists
+qsa-ids	src/llama-graph.cpp	(file)	\bqsa_ids_layers\b	1	required	reset with the graph result
+qsa-ids	src/llama-memory-hybrid-idx.h	(file)	\bpool_range\b	1	required	the range input of set_input_kpool
+qsa-ids	src/llama-memory-hybrid-idx.cpp	set_input_kpool	\bpool_range\b	3	required	each token's visible pools as a range (centre, count) in place of its mask row of n_pool entries
+qsa-ids	src/models/models.h	(file)	\bbuild_qsa_ids\(	1	required	the declaration
+qsa-ids	src/models/qwen4exp.cpp	(file)	\bbuild_qsa_ids\(	2	required	the definition and its call from build_qsa_sel
+qsa-ids	src/models/qwen4exp.cpp	build_qsa_ids	\bggml_lightning_indexer\(	1	required	the scores in windows of queries
+qsa-ids	src/models/qwen4exp.cpp	build_attn_qsa	res->qsa_ids_layers\+\+	1	required	the attention over each token's cell list (build_attn_mha with kv_rows)
+qsa-ids	src/models/qwen4exp.cpp	build_inp_kpool	inp->pool_range = 	1	required	the range input replaces the pool mask
+qsa-ids	src/models/qwen4exp.cpp	build_layer_attn	&rows_mask	1	required	the layer passes the selection's mask on to the attention

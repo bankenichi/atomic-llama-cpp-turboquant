@@ -1004,7 +1004,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, pool_range);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1019,7 +1019,7 @@ public:
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+        res &= (pool_mask ? pool_mask->ne[1] : pool_range->ne[1]) == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
@@ -1031,7 +1031,9 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens], or null with pool_range
+    ggml_tensor * pool_range    = nullptr; // F32 [2, n_tokens] (LLAMA_QSA_IDS): each token's visible pools, centre and count
+    ggml_tensor * pool_ix       = nullptr; // F32 [n_pool] (LLAMA_QSA_IDS): 0 .. n_pool - 1, built once for the QSA layers
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
@@ -1057,18 +1059,32 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // Basalt's form (LLAMA_QSA_IDS): each token's visible range of pools, not a mask row of n_pool entries
+    ggml_tensor * pool_vis = nullptr;
+    if (cparams.qsa_ids) {
+        inp->pool_range = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 2, n_tokens);
+        pool_vis = inp->pool_range;
+    } else {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+        pool_vis = inp->pool_mask;
+    }
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
+    ggml_set_input(pool_vis);
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
+    ggml_build_forward_expand(gf, pool_vis);
     ggml_build_forward_expand(gf, inp->tail_idxs);
+
+    if (cparams.qsa_ids) {
+        // the pools' indices as a cumulative sum: the meta backend cannot split an arange, which has no source
+        inp->pool_ix = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0,
+                ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pool), 1.0f)), 1.0f, -1.0f);
+    }
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
@@ -1095,7 +1111,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         llm_graph_input_kpool *                 inp_kpool,
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
-        int                                     il) {
+        int                                     il,
+        ggml_tensor **                          rows_mask) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -1147,6 +1164,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
     q = build_rope(q, inp_pos, il);
     cb(q, "indexer_q", il);
+
+    if (cparams.qsa_ids) {
+        GGML_ASSERT(rows_mask != nullptr && inp_kpool->pool_range != nullptr && inp_kpool->pool_ix != nullptr);
+        return build_qsa_ids(inp_kpool, q, pooled, il, rows_mask);
+    }
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
@@ -1227,6 +1249,134 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     return sel;
 }
 
+// Basalt's QSA form (round L piece 4, LLAMA_QSA_IDS; models/qwen4exp/prefill/qsa.cpp and decode/verify/record_qsa.cpp):
+// the indexer scores a window of queries at a time and the top blocks of each query become its cells' ids, which its
+// attention reads (Basalt's sel_ids and steps; here ggml_flash_attn_ext_rows, one list a token). Basalt's window is 256
+// queries, doubled up to 4,096 while its scores fit the room the chunk's other stages take; here 256 doubled while the
+// window's scores and mask rows fit 64 KiB a token of the ubatch. The selection is TOP_K_MASK's: the same picks, a pick
+// live when its score is finite, a cell live unless it is the n_kv sentinel; dead slots and the padding to 256 are -1.
+// No tensor has n_kv x n_tokens entries: the visible range of each token (pool_range) replaces its pool mask row.
+ggml_tensor * llama_model_qwen4exp::graph::build_qsa_ids(
+        llm_graph_input_kpool * inp_kpool,
+        ggml_tensor *           q,        // [idx_dim, n_idx_h, n_tokens]
+        ggml_tensor *           pooled,   // [idx_dim, 1, n_pool]
+        int                     il,
+        ggml_tensor **          rows_mask) {
+    const int64_t idx_dim = hparams.indexer_head_size;
+    const int64_t n_idx_h = hparams.indexer_n_head;
+    const int64_t kpool   = inp_kpool->kpool;
+    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
+    const int64_t n_kv    = inp_kpool->n_kv;
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+
+    // the window: 256 queries (all of a shorter ubatch), doubled up to 4,096 while it fits the chunk's budget
+    int64_t win = std::min<int64_t>(n_tokens, 256);
+    {
+        const int64_t per_query = n_pool*(int64_t) (sizeof(float)*2 + sizeof(ggml_fp16_t)); // scores, mask chain, mask
+        const int64_t budget    = n_tokens*(int64_t) (64*1024);
+        while (2*win <= std::min<int64_t>(n_tokens, 4096) && 2*win*per_query <= budget) {
+            win *= 2;
+        }
+        if (cparams.qsa_ids_window > 0) {
+            win = std::min<int64_t>(n_tokens, cparams.qsa_ids_window);
+        }
+    }
+
+    // every head weighted 1/sqrt(head_dim), as in build_qsa_sel
+    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+
+    // the picks of all windows, -1 for a dead pick; written window by window in place
+    ggml_tensor * picks = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_top_pool, n_tokens), -1.0f);
+
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += win) {
+        const int64_t nw = std::min(win, n_tokens - t0);
+
+        // the window's pool mask from each query's range: |ix - centre| <= (nv - 1)/2 <=> 2(nv/2 - |ix - centre|) >= 1
+        ggml_tensor * range  = ggml_view_2d(ctx0, inp_kpool->pool_range, 2, nw, inp_kpool->pool_range->nb[1],
+                                            t0*inp_kpool->pool_range->nb[1]);
+        ggml_tensor * centre = ggml_view_2d(ctx0, range, 1, nw, range->nb[1], 0);
+        ggml_tensor * count  = ggml_view_2d(ctx0, range, 1, nw, range->nb[1], sizeof(float));
+        // one F32 [n_pool, nw] buffer for the chain (in place), then the F16 mask
+        ggml_tensor * vis = ggml_repeat_4d(ctx0, inp_kpool->pool_ix, n_pool, nw, 1, 1);
+        vis = ggml_sub_inplace(ctx0, vis, centre);
+        vis = ggml_abs_inplace(ctx0, vis);
+        vis = ggml_scale_inplace(ctx0, vis, -2.0f);
+        vis = ggml_add_inplace(ctx0, vis, count);
+        vis = ggml_clamp_inplace(ctx0, vis, 0.0f, 1.0f);
+        vis = ggml_log_inplace(ctx0, vis);
+        ggml_tensor * mask_w = ggml_cast(ctx0, vis, GGML_TYPE_F16); // [n_pool, nw], 0 or -inf
+        cb(mask_w, "indexer_pool_mask_w", il);
+
+        ggml_tensor * q_w = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, nw, q->nb[1], q->nb[2], t0*q->nb[2]);
+        ggml_tensor * w_w = ggml_view_2d(ctx0, weights, n_idx_h, nw, weights->nb[1], t0*weights->nb[1]);
+        ggml_tensor * score_w = ggml_lightning_indexer(ctx0, q_w, pooled, w_w, mask_w); // [n_pool, nw]
+        cb(score_w, "indexer_score_w", il);
+
+        ggml_tensor * top_w = ggml_top_k(ctx0, score_w, n_top_pool); // [n_top_pool, nw], unordered
+        cb(top_w, "indexer_top_k_w", il);
+
+        // a pick is live when its score is finite (a visible score is a rectified sum >= 0, an invisible one -inf)
+        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score_w, 1, n_pool, nw), top_w); // [1, n_top_pool, nw]
+        ggml_tensor * live = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+        live = ggml_reshape_2d(ctx0, live, n_top_pool, nw);
+
+        // the pick + 1 where live, 0 where dead, then - 1
+        ggml_tensor * pick_w = ggml_scale_bias(ctx0, ggml_cast(ctx0, top_w, GGML_TYPE_F32), 1.0f, 1.0f);
+        pick_w = ggml_scale_bias(ctx0, ggml_mul(ctx0, pick_w, live), 1.0f, -1.0f);
+
+        picks = ggml_set_2d_inplace(ctx0, picks, pick_w, picks->nb[1], t0*picks->nb[1]);
+    }
+    cb(picks, "indexer_picks", il);
+
+    // the member cells of the live picks: a dead pick reads pool 0 and keeps no cell
+    ggml_tensor * live_p = ggml_clamp(ctx0, ggml_scale_bias(ctx0, picks, 1.0f, 1.0f), 0.0f, 1.0f); // [n_top_pool, n_tokens]
+    ggml_tensor * pick_i = ggml_cast(ctx0, ggml_clamp(ctx0, picks, 0.0f, (float) (n_pool - 1)), GGML_TYPE_I32);
+    ggml_tensor * cells  = ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, pick_i, n_top_pool*n_tokens));
+    cells = ggml_reshape_3d(ctx0, ggml_cast(ctx0, cells, GGML_TYPE_F32), kpool, n_top_pool, n_tokens);
+
+    // a cell is live in a live pick unless it is the n_kv sentinel (a padded pool)
+    ggml_tensor * live_c = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, live_p, 1, n_top_pool, n_tokens), kpool, n_top_pool, n_tokens, 1);
+    live_c = ggml_mul(ctx0, live_c, ggml_clamp(ctx0, ggml_scale_bias(ctx0, cells, -1.0f, (float) n_kv), 0.0f, 1.0f));
+    ggml_tensor * rows_p = ggml_mul(ctx0, ggml_scale_bias(ctx0, cells, 1.0f, 1.0f), live_c); // cell + 1, or 0
+    rows_p = ggml_reshape_2d(ctx0, rows_p, kpool*n_top_pool, n_tokens);
+
+    // the tail: live unless the n_kv sentinel
+    ggml_tensor * tail   = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32); // [kpool - 1, n_tokens]
+    ggml_tensor * live_t = ggml_clamp(ctx0, ggml_scale_bias(ctx0, tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
+    ggml_tensor * rows_t = ggml_mul(ctx0, ggml_scale_bias(ctx0, tail, 1.0f, 1.0f), live_t);
+
+    // cell + 1 or 0, padded with 0 to a multiple of 256 (the K/V rows FlashAttention takes whole 256-row tiles)
+    ggml_tensor * rows1 = ggml_concat(ctx0, rows_p, rows_t, 0); // [n_sel, n_tokens]
+    const int64_t n_sel  = rows1->ne[0];
+    const int64_t n_list = GGML_PAD(n_sel, 256);
+    GGML_ASSERT(n_sel == inp_kpool->n_sel);
+    if (n_list > n_sel) {
+        rows1 = ggml_pad(ctx0, rows1, (int) (n_list - n_sel), 0, 0, 0);
+    }
+
+    // a test's ascending lists (LLAMA_QSA_IDS_SORT): the cells in the mask path's order, so the attention sums in the
+    // same order (the CPU loop then matches the mask path's bit for bit); a dead slot sorts last as 2^24
+    if (cparams.qsa_ids_sort) {
+        const float big = 16777216.0f;
+        GGML_ASSERT((float) n_kv + 1.0f < big);
+        ggml_tensor * key = ggml_add(ctx0, rows1, ggml_scale_bias(ctx0, ggml_clamp(ctx0, rows1, 0.0f, 1.0f), -big, big));
+        ggml_tensor * ord = ggml_argsort(ctx0, key, GGML_SORT_ORDER_ASC); // [n_list, n_tokens]
+        key   = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, key, 1, n_list, n_tokens), ord);
+        key   = ggml_reshape_2d(ctx0, key, n_list, n_tokens);
+        rows1 = ggml_mul(ctx0, key, ggml_clamp(ctx0, ggml_scale_bias(ctx0, key, -1.0f, big), 0.0f, 1.0f));
+    }
+
+    // the mask: 0 for a cell, -inf for a dead slot or the padding; the ids: the cell, -1 for those
+    ggml_tensor * mask = ggml_cast(ctx0, ggml_log(ctx0, ggml_clamp(ctx0, rows1, 0.0f, 1.0f)), GGML_TYPE_F16);
+    *rows_mask = ggml_reshape_4d(ctx0, mask, n_list, 1, 1, n_tokens);
+    cb(*rows_mask, "kq_mask_qsa_rows", il);
+
+    ggml_tensor * ids = ggml_cast(ctx0, ggml_scale_bias(ctx0, rows1, 1.0f, -1.0f), GGML_TYPE_I32); // [n_list, n_tokens]
+    cb(ids, "indexer_sel_ids", il);
+
+    return ids;
+}
+
 // Dense GQA self-attention over the cells that the QSA mask keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1236,7 +1386,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             sel,
         int64_t                   n_sel,
         float                     kq_scale,
-        int                       il) {
+        int                       il,
+        ggml_tensor *             rows_mask) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
     if (inp->self_k_rot[il]) {
@@ -1275,6 +1426,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    // Basalt's form (LLAMA_QSA_IDS): sel is each token's list of cell ids, rows_mask its 0 / -inf row; the attention
+    // reads the listed cells only (one stream, no exact tail: the context turns the switch off for those at load)
+    if (rows_mask != nullptr) {
+        GGML_ASSERT(!mctx_cur->has_tail() && k->ne[3] == 1);
+        GGML_ASSERT(sel->type == GGML_TYPE_I32 && sel->ne[1] == q->ne[2] && rows_mask->ne[0] == sel->ne[0]);
+
+        ggml_tensor * cur = build_attn_mha(q, k, v, rows_mask, sel, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        cb(cur, "kqv_out", il);
+        res->qsa_ids_layers++;
+
+        if (inp->self_v_rot[il]) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+        }
+
+        return cur;
+    }
 
     // with an exact tail, a selected cell inside the window is read from its slot: the selection gets one column per
     // slot after the cell columns (the sparse bound n_sel still holds, every selected cell stays visible once)
@@ -1320,7 +1488,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
+    // with LLAMA_QSA_IDS, sel is the cells' ids and rows_mask their mask (build_qsa_ids)
+    ggml_tensor * rows_mask = nullptr;
+    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, &rows_mask) : nullptr;
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
@@ -1364,7 +1534,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il, rows_mask);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,

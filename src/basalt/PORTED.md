@@ -393,6 +393,29 @@ switch turns itself off unless every drafter layer attends at most 2,048 positio
 full feed), and no floor is set beside EAGLE3, which reads every row. A prompt with media gives every row. The fork's
 code, no Basalt file.
 
+Round L piece 4, Basalt's QSA form (`LLAMA_QSA_IDS=1`, off by default). Basalt's QSA prompt scores the pooled keys for a
+window of queries at a time (`sel_batch`: 256 queries, doubled up to 4,096 while the scores fit the room of the chunk's
+other stages), keeps each query's top blocks as cell ids (`sel_ids` with its steps) and attends those cells only
+(`qsa_prompt_attn_union`; the verify and decode steps through `qsa_decode_attn_batch` / `qsa_dec_attn`). The fork's QSA
+layers built tensors of cells times tokens: the host pool mask [n_pool, n_tokens] (1 GiB for a 4,096-token ubatch at
+512k), the scores [n_pool, n_tokens], the TOP_K_MASK [n_kv, n_tokens], and a FlashAttention over every cell (with a
+q8_0 cache the CUDA kernel reads all cells densely for the verify and for prompts at depth). With the switch, the cache
+gives each token its visible pools as a range (`pool_range`: centre and count, in place of the mask row); the graph
+(`build_qsa_ids`) builds each window's pool mask from the ranges, scores the window (`ggml_lightning_indexer`), takes
+its top blocks, and writes the picks into one [n_top, n_tokens] tensor in place (`ggml_set_2d_inplace`); the picks'
+member cells and the tail become each token's list of cell ids, padded to 256 with -1 (masked -inf); the attention reads
+each token's list (`build_attn_mha` with kv_rows, `ggml_flash_attn_ext_rows`). The selection is TOP_K_MASK's: the same
+picks, a pick live when its score is finite, a cell live unless it is the n_kv sentinel. The window here is 256 queries
+doubled up to 4,096 while the window's scores and mask fit 64 KiB a token of the ubatch (`LLAMA_QSA_IDS_WINDOW` sets it
+for a test; `LLAMA_QSA_IDS_SORT=1`, a test, sorts each list ascending so the attention sums in the mask path's order). Off with a K/V stream per sequence (a cell id indexes one stream), with the exact KV tail, or where a device
+does not run the FlashAttention over the K/V rows (the probe of `resolve_fused_ops`). ON/OFF line on stderr at load, a
+use counter ("QSA selected-cell attention: N ubatches, N layer passes, N tokens") at powers of two and at exit. The
+fork's code: Basalt's selection and its window rule, on the fork's indexer, top-k and FlashAttention ops; Basalt's own
+kernels (`qsa_prompt_attn_union`, `qsa_dec_attn`) are not ported, its decode kernel has no q8_0 V reader. CPU check
+(the card hidden, the pack): with ascending lists the KLD against the mask path equals the default's against itself
+(the same selection, the same sums); in the default list order 0.0097, the sum order alone; at 512k with 4,096-token
+ubatches the estimated compute buffers are 1,453 MiB against the mask path's 7,848, so the ubatch fit is not needed.
+
 Round K, design d, the residency-table side of a prompt's loan of expert-cache slots: which experts trade places
 before a loan takes the cache's last slots, which entries a loan gives back, and the order and batches in which the
 lent slots are refilled after the prompt. Basalt keeps these rules in plain functions over tables (no engine state);
@@ -712,7 +735,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt`, `vram-budget`, `draft-ctx-rows`, `dflash2-pack-load`, `draft-tap-rows` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt`, `vram-budget`, `draft-ctx-rows`, `dflash2-pack-load`, `draft-tap-rows`, `qsa-ids` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -756,6 +779,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-context.cpp` / `.h`, `src/llama-ext.h` | `llama_context::decode`, `extract_layer_inputs`, the API | `extract_layer_inputs(res, n_tokens_prev, ubatch)`, `layer_inp_pos_min`, `llama_set_embeddings_layer_inp_pos_min`, `llama_embeddings_layer_inp_rows_skipped` | the target copies a sequence's layer-input rows from its floor only (round L, the DFlash2 tap rows) |
 | `src/llama-model.cpp`, `src/llama-ext.h` | the API | `llama_model_n_swa_layers` | the drafter's sliding-window layers from its hyperparameters (the model's meta strings leave out array keys), the tap rows' gate |
 | `common/speculative.cpp` / `.h`, `common/common.h`, `common/arg.cpp`, `tools/server/server-context.cpp` | `common_speculative_impl_draft_dflash` (`prompt_end`, `process`, `begin`, `can_reuse_prefix`), `common_speculative_prompt_end`, flags, the prompt's batch | `tap_from[seq_id] - pos0`, `draft-dflash tap rows: `, `draft_tap_rows`, `--spec-draft-tap-rows`, `common_speculative_prompt_end(` | the drafter takes a prompt's last 2,048 rows, a rewind past its window restarts it, the switch with its ON/OFF line and counters |
+| `src/models/qwen4exp.cpp`, `src/models/models.h`, `src/llama-memory-hybrid-idx.cpp` / `.h`, `src/llama-context.cpp` / `.h`, `src/llama-cparams.h`, `src/llama-graph.cpp` / `.h` | `build_qsa_sel`, `build_qsa_ids`, `build_attn_qsa`, `build_layer_attn`, `build_inp_kpool`, `set_input_kpool`, `resolve_fused_ops`, `process_ubatch`, `graph_max_nodes` | `build_qsa_ids(`, `res->qsa_ids_layers++`, `pool_range`, `llm_fused_op_qsa_ids_probe`, `getenv("LLAMA_QSA_IDS")`, `qsa_ids_count(` | round L piece 4, Basalt's QSA form: the scores in windows of queries, each token's selected cells by id, the attention over each token's list, the visible pools as a range; the switch, its device check, ON/OFF line and counter |
 | `src/models/qwen35.cpp`, `src/llama-context.cpp`, `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-ext.h` | `graph_mtp::build_chain`, the chain's readback, `allow_reuse`, the API | `mtp_chain_top`, `mtp_chain_top_k`, `llama_set_mtp_chain_top_k` | the chained draft also outputs each step's top 10 logits when the driver asks for them (design e, (1): the host-side cut) |
 | `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the constructor, `draft_chain`, the draft loop | `chain_cut`, `draft_stops` | with p_min or `--spec-draft-cum`, the chain is cut on the host by the loop's own stop rule, now shared by both |
 | `tests/CMakeLists.txt`, `tests/test-llama-archs.cpp` | file, `mtp_arch` | `test-mtp-chain`, `LLM_ARCH_QWEN35` | the chain against one decode per draft on a random Qwen3.5 MTP model, on the CPU |

@@ -18,6 +18,11 @@ struct llama_cparams {
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
     bool     gdn_basalt = false; // GDN layers: Basalt's state layout and window ops (llama_model::gdn_basalt_supported)
+    // fork (Basalt port, round L piece 4): QSA layers attend each token's selected cells through their ids
+    // (ggml_flash_attn_ext_rows), the indexer's scores in token windows (LLAMA_QSA_IDS)
+    bool     qsa_ids = false;
+    uint32_t qsa_ids_window = 0; // a test's tokens per score window (LLAMA_QSA_IDS_WINDOW), 0: sized from the ubatch
+    bool     qsa_ids_sort   = false; // a test's ascending cell lists (LLAMA_QSA_IDS_SORT): the mask path's sum order
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
     int32_t  n_threads;       // number of threads to use for generation

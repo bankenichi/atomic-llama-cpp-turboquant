@@ -2536,10 +2536,23 @@ the default one switch at a time, then stack; every arm carries a DFlash2 column
 | DFlash2 tap rows | `--spec-draft-tap-rows` | this round | a ~4.8k prompt, then a ~2.2k one on its 512 cached tokens (checkpoints every 512): ON, 2,768 prompt rows neither fed nor copied, both outputs equal to plain, acceptance as without (60 of 243, 60 of 236), no prompt rebuild; the first try read OFF (array metadata is not among the model's meta strings), the gate now counts the sliding-window layers | `df7_pack_rows_tap` |
 | DFlash2 selector | (none) | | Basalt's `candidate_path` and the fork's walk pick the same path (the same scores up to a constant a position) | |
 | DFlash2 adaptive window | `--spec-draft-cum` | a4978512d | Basalt's `DraftCumAdapt` over the DFlash2 bins (its acceptance over 76,100 windows), in the walk since design e | `df7_pack_rows_tap_cum` |
+| Basalt's QSA form (piece 4) | `LLAMA_QSA_IDS=1` | this round | the same selection: with the lists sorted ascending (`LLAMA_QSA_IDS_SORT=1`, the mask path's sum order) the KLD against the mask path equals the default's against itself in every figure (one 4,096-token chunk, PPL 7.744197, max 0.000054 from the stored base); unsorted 0.0097 (96.3 % same top), the sum order alone, the same to 6 digits with 1 or 8 score windows an ubatch; greedy output at ~4.8k equal to the mask path's, with and without the DFlash2 verify; compute buffers at 512k, -ub 4096 (CPU estimate): 1,453 MiB without the ubatch fit against the mask path's 7,848 (1,560 with the fit) | `qsa_ids`, `qsa_ids_full` (no fit), `qsa_ids_df7`, the stack and `stack_mtp` without the fit, KLD at 16k |
+
+Piece 4 before piece 3: the prompt chunk's buffers can be sized by the chunk alone only once no QSA tensor grows with
+the cells, so the sparse QSA form went first. What the fork's QSA layers held at 512k for a 4,096-token ubatch: the
+host pool mask [n_pool, n_tokens] F16 (1 GiB, filled and uploaded each ubatch), the scores [n_pool, n_tokens] F32
+(2 GiB), TOP_K_MASK [n_kv, n_tokens] F16 (4 GiB), and a FlashAttention over all 524,288 cells: with a q8_0 cache the
+CUDA kernel quantizes in place and has a sparse gather only for F16/F16, so the DFlash2 verify (8 queries) and every
+prompt at depth read the whole cache in each QSA layer; the opt-in qsaunion converts the whole cache to F16 per call and
+refuses more than ~391k cells. With the switch the largest QSA tensors are one window's scores and mask
+([n_pool, 256], 128 + 64 MiB at 512k) and the lists ([2,304, n_tokens] ids and mask).
 
 Not CPU-checkable, each with its arm: the CUDA paths of the I8 row gather (the context rows read the target's int8
 head), the pack drafter on the card (the same tensors as the GGUF's), and the tap rows' copies of row runs at an offset
-(`ggml_backend_tensor_get_async` per run; on the CPU backend the same call runs and is checked).
+(`ggml_backend_tensor_get_async` per run; on the CPU backend the same call runs and is checked). Piece 4's CUDA kernel:
+the FlashAttention over K/V rows takes the vector kernel (lists padded to 256 rows, one query a slice, q8_0 K and V read
+in place; the device probe at load turns the switch off if it is missing), its speed against the dense read, and its
+KLD on the card (the job's 16k KLD arm, against the floor 0.019).
 
 ## Not yet ported
 

@@ -3292,7 +3292,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
-        // dense self-attention over the cells the QSA mask keeps
+        // dense self-attention over the cells the QSA mask keeps; with rows_mask (LLAMA_QSA_IDS) sel is the cells' ids
+        // [n_list, n_tokens] and each token attends its own list (ggml_flash_attn_ext_rows)
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
@@ -3301,18 +3302,31 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel,
                         int64_t   n_sel,
                           float   kq_scale,
-                            int   il);
+                            int   il,
+                    ggml_tensor * rows_mask = nullptr);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
+        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail; with cparams.qsa_ids (Basalt's form,
+        // LLAMA_QSA_IDS) the selected cells' ids [n_list, n_tokens] (-1 for dead slots and padding), the scores in token
+        // windows, and *rows_mask their F16 mask [n_list, 1, 1, n_tokens] (0 live, -inf dead)
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                    ggml_tensor ** rows_mask = nullptr);
+
+        // Basalt's QSA selection (LLAMA_QSA_IDS): the indexer's scores in windows of queries, each token's top blocks and
+        // tail as cell ids [n_list, n_tokens], n_list the selection padded to 256; *rows_mask gets their mask
+        ggml_tensor * build_qsa_ids(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q,
+                    ggml_tensor * pooled,
+                            int   il,
+                    ggml_tensor ** rows_mask);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
