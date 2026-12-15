@@ -868,3 +868,8 @@ qsa-ids	src/models/qwen4exp.cpp	build_qsa_ids	\bggml_lightning_indexer\(	1	requi
 qsa-ids	src/models/qwen4exp.cpp	build_attn_qsa	res->qsa_ids_layers\+\+	1	required	the attention over each token's cell list (build_attn_mha with kv_rows)
 qsa-ids	src/models/qwen4exp.cpp	build_inp_kpool	inp->pool_range = 	1	required	the range input replaces the pool mask
 qsa-ids	src/models/qwen4exp.cpp	build_layer_attn	&rows_mask	1	required	the layer passes the selection's mask on to the attention
+shape-graphs	src/llama-context.cpp	llama_context::decode	mtp_chain_entry_for\(ubatch\.n_tokens, true, shape_kind\)	1	required	a DFlash drafter's decodes and a verify window run on the entry of their row count and kind (round L, LLAMA_SHAPE_GRAPHS=draft,verify)
+shape-graphs	src/llama-context.cpp	llama_context::decode	shape_graphs_report\(shape_which, false\)	1	required	the uses, printed at the 1st, 2nd, 4th ...
+shape-graphs	src/llama-context.cpp	(file)	LLAMA_SHAPE_GRAPHS	1	required	the switch with its ON/OFF lines
+shape-graphs	src/llama-context.cpp	llama_context::mtp_chain_entry_for	\(uint64_t\) kind << 40	1	required	the entry key carries the kind
+shape-graphs	src/llama-context.h	(file)	\bshape_graphs_(draft|verify)\b	2	required	the two switches

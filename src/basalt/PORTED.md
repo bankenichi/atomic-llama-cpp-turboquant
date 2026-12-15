@@ -415,6 +415,16 @@ kernels (`qsa_prompt_attn_union`, `qsa_dec_attn`) are not ported, its decode ker
 (the card hidden, the pack): with ascending lists the KLD against the mask path equals the default's against itself
 (the same selection, the same sums); in the default list order 0.0097, the sum order alone; at 512k with 4,096-token
 ubatches the estimated compute buffers are 1,453 MiB against the mask path's 7,848, so the ubatch fit is not needed.
+Round L, the drafter loop's graphs (`LLAMA_SHAPE_GRAPHS=draft,verify`, off by default). Basalt's verifier keeps one
+captured graph per window size (`Verifier::capture`, `exec_[T]` in `src/models/qwen4exp/decode/verify/capture.cpp`),
+so a window of any size from 1 to 8 runs without a rebuild; its block drafter launches its commit and draft kernels
+directly. A llama context reuses only its last graph: with `--spec-draft-cum` the verify window's size changes from
+step to step and the target rebuilds and reallocates its graph, and the DFlash drafter's context alternates between the
+verification rows it takes (feature rows, no outputs) and the block it drafts (tokens, outputs), so it rebuilds both
+every step. The switch extends the per-shape entries the MTP draft context already has (`mtp_chain_entry_for`, round
+K3): `verify` runs a decode call of at most 8 tokens on the entry of its row count, `draft` runs a DFlash drafter's
+decodes of up to 16 rows on the entry of their row count and kind. Each entry has its own scheduler and compute buffer.
+ON/OFF lines at load, uses at the 1st, 2nd, 4th ... and at exit. The fork's code, no Basalt file.
 
 Round K, design d, the residency-table side of a prompt's loan of expert-cache slots: which experts trade places
 before a loan takes the cache's last slots, which entries a loan gives back, and the order and batches in which the
@@ -735,7 +745,7 @@ without any test failing (the kernel then never runs and the fork falls back to 
 the function that holds the hook and an identifier that is present only while the hook is. A merge check looks for each
 identifier in its file. The check is `scripts/check-fork-hooks.py` over `docs/development/fork-hooks.tsv`, where these
 hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-experts`, `basalt-factor`, `basalt-gdn`,
-`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt`, `vram-budget`, `draft-ctx-rows`, `dflash2-pack-load`, `draft-tap-rows`, `qsa-ids` and
+`basalt-build` and `basalt-loader`, plus the port's rows of `moe-stream`, `moe-host-op`, `host-register`, `qwen4exp`, `staged-copy`, `stream-plan`, `cuda-graph-pad`, `spec-prefetch`, `host-upload`, `greedy-lean`, `ple-defer`, `argmax-cluster`, `greedy-batch`, `mtp-shape-graphs`, `cuda-graph-recapture`, `host-timing`, `step-timing`, `moe-host-pin`, `shexp-stream`, `gdn-basalt-window`, `graph-mem-report`, `prompt-layer-major`, `elastic-kv`, `prompt-warmup`, `ubatch-fit`, `basalt-switches`, `q8prompt`, `qsaunion`, `hcprompt`, `vram-budget`, `draft-ctx-rows`, `dflash2-pack-load`, `draft-tap-rows`, `qsa-ids`, `shape-graphs` and
 `draft-cum`, and for design e's chain the rows of `mtp-nextn` (a fork feature older than the port)
 (`docs/development/fork-inventory.md` explains each). A new hook gets its row here and in the table in the same commit.
 
@@ -780,6 +790,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `src/llama-model.cpp`, `src/llama-ext.h` | the API | `llama_model_n_swa_layers` | the drafter's sliding-window layers from its hyperparameters (the model's meta strings leave out array keys), the tap rows' gate |
 | `common/speculative.cpp` / `.h`, `common/common.h`, `common/arg.cpp`, `tools/server/server-context.cpp` | `common_speculative_impl_draft_dflash` (`prompt_end`, `process`, `begin`, `can_reuse_prefix`), `common_speculative_prompt_end`, flags, the prompt's batch | `tap_from[seq_id] - pos0`, `draft-dflash tap rows: `, `draft_tap_rows`, `--spec-draft-tap-rows`, `common_speculative_prompt_end(` | the drafter takes a prompt's last 2,048 rows, a rewind past its window restarts it, the switch with its ON/OFF line and counters |
 | `src/models/qwen4exp.cpp`, `src/models/models.h`, `src/llama-memory-hybrid-idx.cpp` / `.h`, `src/llama-context.cpp` / `.h`, `src/llama-cparams.h`, `src/llama-graph.cpp` / `.h` | `build_qsa_sel`, `build_qsa_ids`, `build_attn_qsa`, `build_layer_attn`, `build_inp_kpool`, `set_input_kpool`, `resolve_fused_ops`, `process_ubatch`, `graph_max_nodes` | `build_qsa_ids(`, `res->qsa_ids_layers++`, `pool_range`, `llm_fused_op_qsa_ids_probe`, `getenv("LLAMA_QSA_IDS")`, `qsa_ids_count(` | round L piece 4, Basalt's QSA form: the scores in windows of queries, each token's selected cells by id, the attention over each token's list, the visible pools as a range; the switch, its device check, ON/OFF line and counter |
+| `src/llama-context.cpp` / `.h` | `llama_context::decode`, `mtp_chain_entry_for`, the constructor | `mtp_chain_entry_for(ubatch.n_tokens, true, shape_kind)`, `shape_graphs_report`, `LLAMA_SHAPE_GRAPHS`, `shape_graphs_draft`, `shape_graphs_verify` | a verify window and a DFlash drafter's decodes run on one kept graph per row count and kind (round L) |
 | `src/models/qwen35.cpp`, `src/llama-context.cpp`, `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-ext.h` | `graph_mtp::build_chain`, the chain's readback, `allow_reuse`, the API | `mtp_chain_top`, `mtp_chain_top_k`, `llama_set_mtp_chain_top_k` | the chained draft also outputs each step's top 10 logits when the driver asks for them (design e, (1): the host-side cut) |
 | `common/speculative.cpp` | `common_speculative_impl_draft_mtp`: the constructor, `draft_chain`, the draft loop | `chain_cut`, `draft_stops` | with p_min or `--spec-draft-cum`, the chain is cut on the host by the loop's own stop rule, now shared by both |
 | `tests/CMakeLists.txt`, `tests/test-llama-archs.cpp` | file, `mtp_arch` | `test-mtp-chain`, `LLM_ARCH_QWEN35` | the chain against one decode per draft on a random Qwen3.5 MTP model, on the CPU |

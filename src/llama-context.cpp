@@ -498,6 +498,25 @@ llama_context::llama_context(
         mtp_shape_graphs = atoi(e) != 0;  // fork (round K3, D3): see mtp_shape_graphs
     }
 
+    // fork (round L): LLAMA_SHAPE_GRAPHS=draft,verify, see shape_graphs_draft. On stderr: a server's log keeps it
+    if (const char * e = getenv("LLAMA_SHAPE_GRAPHS"); e != nullptr && *e != '\0') {
+        const std::string v = e;
+        const bool dflash = model.arch == LLM_ARCH_DFLASH;
+        const bool mtp    = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        if (v.find("draft") != std::string::npos) {
+            shape_graphs_draft = dflash && !graph_reuse_disable;
+            fprintf(stderr, "llama_context: shape graphs: draft %s\n", shape_graphs_draft ?
+                "ON (a DFlash drafter's decodes of up to 16 rows: one graph per row count and kind)" :
+                dflash ? "OFF (graph reuse is disabled)" : "OFF (not a DFlash drafter's context)");
+        }
+        if (v.find("verify") != std::string::npos) {
+            shape_graphs_verify = !dflash && !mtp && !graph_reuse_disable;
+            fprintf(stderr, "llama_context: shape graphs: verify %s\n", shape_graphs_verify ?
+                "ON (decode calls of up to 8 tokens: one graph per row count)" :
+                dflash || mtp ? "OFF (a drafter's context)" : "OFF (graph reuse is disabled)");
+        }
+    }
+
     // fork (layer-major prompt order, Basalt port prefill row 4b): asked with LLAMA_PROMPT_LAYER_MAJOR=g (layers a
     // group); decided once the memory exists, before the MoE cache is made (which is told the decision), see lm_prefix
     if (const char * e = getenv("LLAMA_PROMPT_LAYER_MAJOR"); e != nullptr && atoi(e) > 0) {
@@ -1038,6 +1057,11 @@ llama_context::~llama_context() {
     }
     if (cparams.qsa_ids) {
         qsa_ids_report(" (at exit)");
+    }
+    for (int w = 0; w < 2; ++w) {
+        if ((w == 0 ? shape_graphs_draft : shape_graphs_verify)) {
+            shape_graphs_report(w, true);
+        }
     }
     if (lm_group > 0) {
         // stderr: a server's log hides the library's info lines
@@ -2608,16 +2632,18 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
             ggml_type_name(src->type), staging.size() / 1048576.0, ggml_backend_dev_name(dev));
 }
 
-llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_tokens, bool plain) {
+llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_tokens, bool plain, uint32_t kind) {
     // fork (Basalt port design e): the top-k output is part of the shape; round K3, D3: a plain draft decode's entry
-    // (mtp_shape_graphs) is keyed by its row count alone, apart from the chains
-    const uint64_t key = plain ? ((uint64_t) 1 << 63) | n_tokens :
+    // (mtp_shape_graphs) is keyed by its row count alone, apart from the chains; round L: and by its kind
+    // (LLAMA_SHAPE_GRAPHS: a drafter's input and outputs, a verify window)
+    const uint64_t key = plain ? ((uint64_t) 1 << 63) | ((uint64_t) kind << 40) | n_tokens :
             ((uint64_t) cparams.mtp_chain_top_k << 48) | ((uint64_t) cparams.mtp_chain_n << 32) | n_tokens;
     auto it = mtp_chain_cache.find(key);
     if (it != mtp_chain_cache.end()) {
         return &it->second;
     }
-    if (mtp_chain_cache.size() >= 16) {  // shapes are catch-up rows (1..n_max+1) + steps: a handful in practice
+    // shapes are catch-up rows (1..n_max+1) + steps: a handful in practice; a drafter's two kinds of up to 16 rows
+    if (mtp_chain_cache.size() >= (shape_graphs_draft || shape_graphs_verify ? 40u : 16u)) {
         synchronize();
         mtp_chain_cache.clear();
     }
@@ -2633,6 +2659,18 @@ llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_t
     }
     for (auto & res : e.res) { res.reset(new llm_graph_result(max_nodes)); }
     return &(mtp_chain_cache[key] = std::move(e));
+}
+
+void llama_context::shape_graphs_report(int which, bool at_exit) const {
+    // stderr: a server's log hides the library's info lines; the uses at the 1st, 2nd, 4th ... so that a server ended
+    // with TerminateProcess still shows them
+    size_t entries = 0;
+    for (const auto & [key, e] : mtp_chain_cache) {
+        entries += (key >> 63) != 0 && ((key >> 40) & (which == 0 ? 7u : 8u)) != 0;
+    }
+    fprintf(stderr, "llama_context: shape graphs: %s: %lld uses, %lld on the entry's graph as it was, %zu entries%s\n",
+        which == 0 ? "draft" : "verify", (long long) shape_uses[which], (long long) shape_reused[which], entries,
+        at_exit ? " (at exit)" : "");
 }
 
 void llama_context::host_timing::report() const {
@@ -4067,11 +4105,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
             ~shape_swap() { swap(); }
-        } shape_e { *this, chain_e == nullptr && mtp_shape_graphs && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                           ubatch.n_tokens <= 16 ? mtp_chain_entry_for(ubatch.n_tokens, true) : nullptr };
+        };
+        // round L (LLAMA_SHAPE_GRAPHS): a DFlash drafter's decodes by row count and kind (its input, whether it has
+        // outputs); a verify window's by row count (a decode call of at most 8 tokens, not a prompt's last ubatch).
+        // shape_which: 0 draft, 1 verify, -1 neither
+        const bool is_mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        const int shape_which = chain_e != nullptr || is_mtp_ctx ? -1 :
+            shape_graphs_draft && ubatch.n_tokens <= 16 ? 0 :
+            shape_graphs_verify && n_tokens_all <= 8 ? 1 : -1;
+        const uint32_t shape_kind = shape_which == 0 ? 1u | (ubatch.embd ? 2u : 0u) | (n_outputs > 0 ? 4u : 0u) :
+                                    shape_which == 1 ? 8u : 0u;
+        shape_swap shape_e { *this, chain_e == nullptr && mtp_shape_graphs && is_mtp_ctx && ubatch.n_tokens <= 16 ?
+                                 mtp_chain_entry_for(ubatch.n_tokens, true) :
+                             shape_which >= 0 ? mtp_chain_entry_for(ubatch.n_tokens, true, shape_kind) : nullptr };
         shape_e.swap();
+        const int32_t shape_r0 = n_reused;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (shape_which >= 0 && res != nullptr) {
+            shape_uses[shape_which]++;
+            shape_reused[shape_which] += n_reused != shape_r0;
+            const int64_t u = shape_uses[shape_which];
+            if ((u & (u - 1)) == 0) {
+                shape_graphs_report(shape_which, false);
+            }
+        }
         const int64_t t_po = host_on ? ggml_time_us() : 0; // LLAMA_HOST_TIMING: the outputs start
         if (!lm_used) {
             lm_cur.replay = false; // a first piece lm_prefix applied (a memory that cannot replay) is the only one

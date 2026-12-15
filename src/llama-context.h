@@ -603,12 +603,24 @@ private:
         llm_graph_result * active = nullptr;
     };
     std::map<uint64_t, mtp_chain_entry> mtp_chain_cache;
-    mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens, bool plain = false);
+    mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens, bool plain = false, uint32_t kind = 0);
     // fork (round K3, D3): an MTP draft context runs its plain (unchained) decodes on the same per-shape entries, keyed
     // by the row count, as Basalt's drafter keeps one captured graph per row count (MtpDrafter::prefill_exec_[T]): the
     // catch-up batch (accepted + 1 rows) and the one-row drafts then stop rebuilding each other's graph every step.
     // Env LLAMA_MTP_SHAPE_GRAPHS=0 turns it off
     bool                    mtp_shape_graphs = true;
+    // fork (round L, the drafter loop's graphs): LLAMA_SHAPE_GRAPHS names the switches, default neither:
+    // - "draft": a DFlash drafter context's decodes of up to 16 rows run on one graph per row count and kind (the
+    //   verification rows it takes, the block it drafts), which otherwise rebuild each other's graph every step;
+    // - "verify": a context's decodes of up to 8 rows (a verify window) run on one graph per row count, as Basalt's
+    //   verifier keeps one captured graph per window size (Verifier::exec_[T]); for a draft length that varies
+    //   (--spec-draft-cum)
+    // Each prints its ON/OFF line at load and its uses (at the 1st, 2nd, 4th ... and at exit)
+    bool                    shape_graphs_draft  = false;
+    bool                    shape_graphs_verify = false;
+    int64_t                 shape_uses[2]   = { 0, 0 }; // draft, verify: decodes on an entry
+    int64_t                 shape_reused[2] = { 0, 0 }; // of them, on the entry's graph as it was
+    void                    shape_graphs_report(int which, bool at_exit) const;
     uint32_t                mtp_chain_n_out = 0;
     // fork (Basalt port design e): the last chain decode's top logits per step (llama_set_mtp_chain_top_k), read back
     // asynchronously with the ids; mtp_chain_top_k_out values per step, 0 when the chain produced none
