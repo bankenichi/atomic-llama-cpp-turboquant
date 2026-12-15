@@ -1366,7 +1366,7 @@ default with `hcmix` (step 5). Basalt's bench samples at temperature 0.6 on the 
 | D1a | The host's share of the missed experts (`--moe-host-op`) | 3.0 ms a step of GPU wait; 31 MiB a token admitted afterwards | none: misses uploaded (17.9 MB a step), hit rate 97.2 % | waiting: the miss rate and the host op's latency per layer (73 us on average over 41 layers) |
 | D2 | Three drafts (one MTP layer and the head each) | 3.3-3.4 ms on the server's timer (1.09-1.15 ms a draft: 0.45-0.75 ms of host-side `llama_decode`, 0.28 ms GPU wait; kernels 0.39 ms a draft) | 1.29 ms for its whole chain (2.47 drafts on average), one CUDA graph a chain | MTP experts on the card: measured, +9 %. The fork's chained drafts (`LLAMA_MTP_CHAIN=1`) are built for the qwen35 graph only and do not engage on the qwen4exp pack (measured: both arms ran the loop). **Waiting, more than two hours**: the chain graph for qwen4exp (hyper-connection streams included); about 2 ms a step |
 | D3 | Host time around the verify (sampling, the speculative bookkeeping, the next batch's inputs) | split on the server's timer (`LLAMA_SERVER_STEP_TIMING`, 100 steps, tier64k conv, greedy): target decode call 0.55 ms (was 1.2 before round K3's D3 items), verify sampling 0.21 ms on the CPU (0.013 with `-bs`), batch build, post and queue 0.06 ms; in the decode call (probe build, steady blocks): batch preparation 0.04 ms a decode (0.08 more in the first block, the scheduler's reserve), the launch 0.58 ms (the CPU split 0.007, the device split's inputs 0.019; 13 CUDA graphs of up to 512 nodes a verify), the PLE device wait 0.095 ms a run | ~0.9 ms (its step's wall minus its two parts) | measured and taken, each with its row: the hosted MoE's graph start 0.19 -> 0.036 ms a graph (f5aecbb7f); `-bs` with the lean greedy chain, sampling 0.20 -> 0.016 ms (446280124; it broke upstream's filtered outputs for direct API users, fixed by the token-only mark, 3bb631a78); the deferred PLE gather, the PLE input 0.40 -> 0.01 ms and the decode call 0.995 -> 0.553 ms; the verify's sampling as Basalt's, one cluster argmax for the window and one token copy (port 17fc9adb2 and its glue): kernels 165 -> 6.5 us a step, the conv row ABBA 12.99 ms a step without `-bs`, 12.41 with it (host sampling copies 3.9 MB of logits a step, 86 us, and samples for 0.21 ms); the draft context's graphs, one per row count as Basalt's drafter keeps them (`mtp-shape-graphs`): the catch-up batch reused 0 of 200 graphs and the one-row drafts 199 of 399 (each replaced the other's graph; 0.20 ms build + 0.06 ms allocation for the catch-up batch, 0.08 ms build for the first one-row draft), now 186 of 201 and 395 of 399; steady-state draft time 1.84 -> 1.51 ms a step; the conv row ABBA (two servers a side, two requests a server, -bs) 11.68 -> 11.14 ms a step on warm requests and 12.60 -> 12.30 on the first request after load, card peak 15,459 -> 15,479 MiB; the verify's CUDA graphs as the context grows (`cuda-graph-recapture`): every 256 tokens the KV view's pad grows, the verify graph is rebuilt and ggml-cuda ran it eagerly for one or two steps (17-31 ms more each) before capturing it again; a captured graph is now captured again at once (graph-level traces: the eager steps gone, a growth's cost 0.39 -> 0.28 ms a step on average; the target decode call 0.70 -> 0.43 ms a step on the step timer; ABBA -0.69 and -0.01 ms a warm step in two runs, card peak unchanged). Measured and left: the token embedding's CPU split, 0.026 ms a decode (0.2 % of the step); one CUDA graph a verify instead of 13 (`GGML_CUDA_GRAPH_CHUNK_SIZE=0`): the first kernel starts 654 us after the launch against 66-70 us, more than the 32-83 us of idle between the 13 graphs. The `-bs` texts: the conv fixture's first token is a near tie ("#" against "Storage", ~0.1 nats, moving by that much with the hosted MoE's placement); over 18 fresh servers 12 began with "#" and 6 with "Storage", host sampling among them, CUDA graphs and the argmax kernel making no difference. Decisions: `-bs` stays a flag with upstream's default, the lean chain and the batched rows are on inside it, the decode table gets a `-bs` column; the PLE gather is deferred by default for ubatches of up to 16 tokens; the per-shape draft graphs are on by default (decision 2026-12-14: -0.54 ms a warm step for +20 MiB). Found on the step timer every 50 steps: the target decode call is 0.21 ms in some windows and 0.9-1.4 ms in others (0.4 ms a step on average above its floor), and the first ~100 steps after a load run ~3 ms a step slower (draft +1.1, target wait +2.1); the second request on the same server has no slow start. The decode call's periodic host time was the verify graph's rebuild as the KV view grows (`mem_hybrid` and `kpool` reuse misses on the host timer, one every ~100 steps); decision 2026-12-14: immediate recapture on by default. Measured and left: fewer growths through a coarser KV pad for ubatches of up to 16 tokens (2,048 cells against 256, the K pool's pad to match; ABBA, two servers a side, two requests a server): the verify's rebuilds within a request were gone (`mem_hybrid` and `kpool` misses 8 and 6 -> 0) and the decode call fell 0.44 -> 0.26 ms a step, but the target wait rose 9.09 -> 9.45 ms (attention, the indexer and its top-k over the masked cells; the FA kernel scans the mask for its bound only from 1,024 query rows), so the step stayed 11.06 -> 11.00 ms on warm requests and 12.01 -> 12.14 on the first (noise ~0.5 ms); the experiment is reverted (decision 2026-12-14). The first steps after load: their extra time is the adaptive tier still adapting, not first-use graphs (the MoE cache's totals every 50 steps: the CPU computed 13.8 % of the routed rows in the first 50, 7.0 % in the next, ~2.5 % after; resident when read 85.5 -> 89 -> 97 %). Measured and left: an internal warm-up of 80 tokens at start with the tier held absorbed a 4.9 ms first decode call but left the first request at 11.95 and 11.74 ms a step against 12.09 and 11.94 (ABBA; reverted, decision 2026-12-14); a client warm-up request of 64 tokens moved the first conv request 12.24 -> 11.31 ms a step (its own tokens pay instead); `--load-mode none` turned the hosted MoE off (14.97 and 13.95 against 11.98 and 11.38 ms a step, the load 41-43 s against 14-15 s). The swaps' source memory: the host experts were locked resident but pageable for the driver, and the link probe read 6.7-40 GB/s from one load to the next (13 to 80 swaps a round). The loader's registration of the whole mapping (`GGML_CUDA_REGISTER_HOST=1`, 28.8 GB pinned) made the first request 0.66 ms a step faster and the warm one 0.40 slower: the drafts' copies waited behind the admitter's whole batches (draft decode 0.40-0.74 -> 1.27-1.37 ms); with Basalt's 1 MiB pieces (`ExpertTier::issue`) the draft decode was back at 0.40-0.44 and the step went 12.49 -> 11.76 ms on the first request and 11.01 -> 10.66 warm (ABCCBA, two servers a variant). Taken (`moe-host-pin`, decision 2026-12-14): the MoE cache pins its 16.88 GiB of host experts in place, copies the swaps in 1 MiB pieces and probes the link from the pinned experts; ABBA against the old default (two servers a side, two requests a server, -bs): first request 12.06 -> 11.34 ms a step, warm 11.04 -> 10.99, both pooled 11.48 -> 11.17; the probe 41.2-41.7 GB/s in every load against 8.7 and 40.6; card peak 15,478 MiB on both; KLD at -ub 8 (WikiText-2, 24 x 512, the conv placement) against the old default 0.0173 with the floor (the old default against itself) 0.0195, same top token 94.62 % on both. Measured and left: the PLE device wait, 0.095 ms a run, 0.86 % of an 11 ms step (under the 1 % rule). Next: the verify's kernels on the card (a per-kernel table for both engines) |
-| D4 | Tokens a step | 2.5-2.8 | ~2.65 | equal: nothing to take here; the draft rule (`--spec-draft-cum`) stays opt-in (13 % slower) |
+| D4 | Tokens a step | 2.5-2.8 | ~2.65 | equal: nothing to take here; the draft rule (`--spec-draft-cumulative`) stays opt-in (13 % slower) |
 
 Sizes against the 9.8 ms target (unprofiled greedy step 17.0 ms on the new default): the step must lose about 7.2 ms;
 D1a (3.0), D2's excess over Basalt's chain (~2.0) and D3 (~2.4 over Basalt's) hold about 7.4 ms between them.
@@ -2007,7 +2007,7 @@ the width measurement.
 **Basalt.** The pack carries the drafter: `mtp/dense`, `mtp/dense.index`, `mtp/experts`, `mtp/draft_vocab`
 (`include/basalt/models/qwen4exp/decode/mtp.hpp` `MtpFiles`), a draft head and one MTP layer with its own experts; a
 chain runs up to `kMtpChainMax` = 16 drafts and a verify window holds at most `kVerifyMaxT` = 256 rows (`kernels/verify_kernels.hpp`). The draft rule
-(`include/basalt/core/draft_cum.hpp`): keep draft j while the product over i <= j of acc(p_i) stays at or above a
+(Basalt's draft-rule header in `include/basalt/core/`): keep draft j while the product over i <= j of acc(p_i) stays at or above a
 threshold, acc being the acceptance rate the drafter's bin table gives a draft probability; the per-request threshold
 falls from the base as the request's drafts are accepted more often than the table predicts, and rises with the
 CPU-served expert bytes per slot (a pack that reads more experts from RAM pays more per verified token). Host and device
@@ -2023,19 +2023,19 @@ loader) and the DFlash2 drafter of the pack. Not pack-only: the rule. It needs o
 bin table, both available to a GGUF MTP head, so it applies to every model the fork drafts for; the bin tables are per
 drafter (a GGUF MTP head needs its own calibration, as Basalt's DFlash2 table was measured over 76,100 windows).
 
-**Change.** Port `draft_cum.hpp` (the rule and the per-request threshold) unchanged; glue it into the fork's speculative
+**Change.** Port Basalt's draft-rule header (the rule and the per-request threshold) unchanged; glue it into the fork's speculative
 loop as a draft-length policy beside `--spec-draft-auto` (the auto tuner decides the window's cost model, the rule which
 drafts to keep). The device-side early stop (the conditional draft graph) is round C. The n-gram path stays as is (it
 has no probabilities for the rule).
 
-**Ported against glue.** Ported: `draft_cum.hpp` with its MTP table (Basalt has no `.cpp` for it). Glue: the policy hook in
+**Ported against glue.** Ported: the draft-rule header with its MTP table (Basalt has no `.cpp` for it). Glue: the policy hook in
 `common/speculative.cpp` and the calibration tool for a GGUF head's table (fork addition).
 
-**Status (2026-12-13).** The rule is in (`draft-cum`): `src/basalt/include/basalt/core/draft_cum.hpp` unchanged but
-for the experiment gate, `--spec-draft-cum` (off by default) in the MTP draft loop of `common/speculative.cpp`: each
+**Status (2026-12-13).** The rule is in (`draft-cumulative`): Basalt's draft-rule header unchanged but
+for the experiment gate, `--spec-draft-cumulative` (off by default) in the MTP draft loop of `common/speculative.cpp`: each
 draft's probability goes into the request's window, the draft stops where `DraftCumAdapt::keep` says, and `accept`
 feeds the window's verdict to `observe`. With the flag on, `--spec-draft-p-min` no longer stops MTP drafts; the
-length cap (`--spec-draft-n-max`) still does. `tests/test-draft-cum.cpp` checks the bins, the products and the stop
+length cap (`--spec-draft-n-max`) still does. `tests/test-draft-cumulative.cpp` checks the bins, the products and the stop
 index, the threshold's movement, the CPU-bytes scale and the cost-aware rule against values computed by hand. Not
 yet: the calibration of a GGUF head's table, the device-side stop (round C), the cost-aware rule's caller.
 
@@ -2058,14 +2058,14 @@ at temperature 0, one greedy request of up to 1,200 tokens per server, `LLAMA_MT
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 3 drafts, no stop (`p_min` 0) | 1,200 | 129.6 | 459 | 2.61 | 2.99 | 54 % | 20.2 | 5.49 | 3.00 | 1.83 |
 | `--spec-draft-auto` (today's daily-driver row) | 1,132 | 128.3 | 424 | 2.67 | 2.70 | 62 % | 20.8 | 5.52 | 2.93 | 1.89 |
-| `--spec-draft-cum` | 1,200 | 113.2 | 484 | 2.48 | 2.07 | 72 % | 21.9 | 4.43 | 2.62 | 1.69 |
-| `--spec-draft-cum` with `--spec-draft-auto` | 1,117 | 121.7 | 640 | 1.75 | 0.92 | 81 % | 14.3 | 1.96 | 1.08 | 1.81 |
+| `--spec-draft-cumulative` | 1,200 | 113.2 | 484 | 2.48 | 2.07 | 72 % | 21.9 | 4.43 | 2.62 | 1.69 |
+| `--spec-draft-cumulative` with `--spec-draft-auto` | 1,117 | 121.7 | 640 | 1.75 | 0.92 | 81 % | 14.3 | 1.96 | 1.08 | 1.81 |
 
 Each policy produced its own text (the four agree only up to a near-tie; see Risks), so the steps' expert traffic
 differs and single runs resolve only large gaps. Read: (D2) Basalt's MTP table cuts the drafts by a third at higher
 acceptance, but tokens per step fall and decode is 13 % slower than three fixed drafts; with the auto tuner the two
 rules settle on one draft a step (the tuner's histogram: 620 of 639 windows at length 1), 6 % slower. The table is
-calibrated for Basalt's drafter and kernels, not the fork's; `--spec-draft-cum` stays opt-in, and a table measured on
+calibrated for Basalt's drafter and kernels, not the fork's; `--spec-draft-cumulative` stays opt-in, and a table measured on
 the fork's head (the calibration tool, not written) is what it would need. (D3) A draft costs about 1.8 ms, nearly
 all of it inside `llama_decode` (1.5 to 1.6 ms of the draft call's "decode" phase against 0.1 ms of wait and readback
 per draft): the draft graph's compute itself, with its routed experts on the hosted op, not host syncs between
@@ -2079,7 +2079,7 @@ written on this evidence.
   `src/models/qwen4exp/decode/mtp/conditional.cpp`) and replayed each round: the round (the first draft from the
   verified rows) and then one conditional IF node per further draft, up to `kMtpChainMax - 1`. After each step a
   one-thread kernel (`mtp_draft_cond`, `src/models/qwen4exp/kernels/verify_kernels.cu`) reads the draft's probability
-  on the device, applies the same `draft_cum` product against the request's threshold, and sets the next step's
+  on the device, applies the same `draft_cumulative` product against the request's threshold, and sets the next step's
   condition (and clears the later ones). One graph launch per chain, no host round trip between drafts; the host
   applies the same rule to the same probabilities and waits only for the drafts the graph made. If the capture fails, it
   falls back to one graph per step.
@@ -2100,7 +2100,7 @@ written on this evidence.
 **The port that closes it.** (1) Keep the chain graph across drafts: the fork's chain mode, with its graph reused
 (the cause of the measured loss), so a chain is one launch. (2) The device-side stop: port `mtp_draft_cond` and the
 conditional-node capture into ggml-cuda, so the chain graph's step j+1 runs only if the rule keeps draft j.
-`draft_cum.hpp` is already host-and-device (`DRAFT_CUM_HD`), so the device evaluates the same products as the host
+Basalt's draft-rule header is already host-and-device (its host-device macro), so the device evaluates the same products as the host
 hook. ggml graphs have no conditionals, so the chain's steps are marked in the graph (one marker op per step boundary)
 and the CUDA backend captures each step as an IF body behind the marker; other backends run every step and the host
 rule trims the result, which keeps the output identical. Needs CUDA 12.4 or newer (conditional nodes), as in Basalt.
@@ -2121,7 +2121,7 @@ Order: (1) first, since it alone removes the per-draft launches; (2) once (1) is
   step are refused in `mtp_chain_support`: a fused `wqkv` (`build_qkv`'s views span the whole ubatch), a `d2t`
   vocabulary map (the chain maps its argmax only through a draft head's ids) and an exact KV tail.
 - *p_min and the cumulative rule with the chain (the interim before the device-side stop).* With
-  `--spec-draft-p-min` above 0 or `--spec-draft-cum`, the chain graph also outputs each step's 10 highest logits
+  `--spec-draft-p-min` above 0 or `--spec-draft-cumulative`, the chain graph also outputs each step's 10 highest logits
   (`llama_set_mtp_chain_top_k`, one more read in the same wait as the ids). The draft driver computes from them the
   probability the loop's sampler gives its top candidate (`common/speculative-mtp-rule.h`: top-k, then the dist
   sampler's softmax, summed in descending order in double) and cuts the drafts where the loop would have stopped, with
@@ -2277,7 +2277,7 @@ The owner's dinner window (2026-12-13, about 45 minutes) ran these, each result 
 | Run | Result | Where |
 |---|---|---|
 | The GPU gate on the merge-loss fix branch | the first run failed 125 plain TQ4_1S MUL_MAT cases at n <= 8 and two MUL_MAT_ID cases: the dp4a kernel's centroid lookup passed byte-packed selectors to `__byte_perm` (dead code until the restore); fixed on that branch, then 6130/6130 and the TQ cases 174/174 with f32 and with bf16 accumulation | that branch's commit |
-| `--spec-draft-cum` (D2) and a draft's cost (D3) | the rule 13 % slower than three fixed drafts; a draft is 1.8 ms, 1.5 of it the draft graph's compute | design e |
+| `--spec-draft-cumulative` (D2) and a draft's cost (D3) | the rule 13 % slower than three fixed drafts; a draft is 1.8 ms, 1.5 of it the draft graph's compute | design e |
 | One load with `GGML_CUDA_REGISTER_HOST=1` | 28,785.89 MiB page-locked | the page-locking note |
 | `GGML_CUDA_STREAM_PLAN=1` | about one small side branch a layer: the side-branch launch stays unwritten | design a |
 | `MOE_BLOB` and the pack with `mmqprompt` | on the KLD floor, 5-6 % slower at 4,096: stays opt-in | design c |
@@ -2301,7 +2301,7 @@ excluded):
 
 Done without the card, each opt-in with its row in the table above: the staged batched copies (P13,
 `GGML_CUDA_STAGED_COPY_MIB`), the stream plan's first step (design a, `GGML_CUDA_STREAM_PLAN=1`, log only) and the draft
-rule (design e, `--spec-draft-cum`), the 8-bit NVFP4 prompt experts on Basalt's MMQ (design c, `mmqprompt`), and
+rule (design e, `--spec-draft-cumulative`), the 8-bit NVFP4 prompt experts on Basalt's MMQ (design c, `mmqprompt`), and
 the loan rules on the MoE cache's residency table (design d's cache side, `LLAMA_MOE_CACHE_LOAN_REFILL=1` on the
 ring's lend; the P8 row now gives the copies' whole bus time, 1,292 ms per 16k prompt, and d is on the critical path).
 Design d's steps 2 and 3 (the chunk's buffers in the lent slots) need the card. Basalt's prompt attention compiled (design b,
@@ -2314,7 +2314,7 @@ run in the table above. Its step (1) on the CPU: the `qwen35` chain keeps its gr
 decode since a merge and now runs again, takes p_min and the cumulative rule by a host-side cut, and is checked against
 one decode per draft (`test-mtp-chain`, on the CPU and, in the dinner window, on the card); the pack's `qwen4exp` head
 has no chain graph, and the D3 run says not to write one (a draft's cost is its graph's compute).
-The dinner window's runs settled: `mmqprompt`, the staging (P13) and `--spec-draft-cum` stay opt-in, `GGML_CUDA_GRAPH_OPT`
+The dinner window's runs settled: `mmqprompt`, the staging (P13) and `--spec-draft-cumulative` stay opt-in, `GGML_CUDA_GRAPH_OPT`
 stays off, the side-branch launch stays unwritten, and P9's split points at P14. Design d2 (layer-major prompt order)
 is assessed next to design d, with the recommendation to write it before d's steps 2 and 3; the width run (a quarter
 of the copies: +2.7 % at 16k, nothing at 64k) puts both behind the kernel work.
@@ -2535,8 +2535,8 @@ the default one switch at a time, then stack; every arm carries a DFlash2 column
 | DFlash2 drafter from the pack | `-md PACK#dflash2` | 189aee1c4 | 84 of 84 tensors equal to the converted GGUF; the same tokens and acceptance | `df7_pack_rows` |
 | DFlash2 tap rows | `--spec-draft-tap-rows` | this round | a ~4.8k prompt, then a ~2.2k one on its 512 cached tokens (checkpoints every 512): ON, 2,768 prompt rows neither fed nor copied, both outputs equal to plain, acceptance as without (60 of 243, 60 of 236), no prompt rebuild; the first try read OFF (array metadata is not among the model's meta strings), the gate now counts the sliding-window layers | `df7_pack_rows_tap` |
 | DFlash2 selector | (none) | | Basalt's `candidate_path` and the fork's walk pick the same path (the same scores up to a constant a position) | |
-| DFlash2 adaptive window | `--spec-draft-cum` | a4978512d | Basalt's `DraftCumAdapt` over the DFlash2 bins (its acceptance over 76,100 windows), in the walk since design e | `df7_pack_rows_tap_cum` |
-| Verify window up to 8 as kept graphs (shape graphs) | `LLAMA_SHAPE_GRAPHS=draft,verify` | this round | the drafter as in the job, 160 tokens: the target's verify graphs reused 122 of 128 times (0 without), with `--spec-draft-cum` 136 of 146 and its one-token steps 13 of 14 (0 of 14); the drafter's decodes 123 of 128 on their kept graphs (about 90 % reused without); outputs equal to the arms without (with and without the cumulative rule) | `df7_pack_rows_tap_cum_shape`, the stack |
+| DFlash2 adaptive window | `--spec-draft-cumulative` | a4978512d | Basalt's `DraftCumAdapt` over the DFlash2 bins (its acceptance over 76,100 windows), in the walk since design e | `df7_pack_rows_tap_cumulative` |
+| Verify window up to 8 as kept graphs (shape graphs) | `LLAMA_SHAPE_GRAPHS=draft,verify` | this round | the drafter as in the job, 160 tokens: the target's verify graphs reused 122 of 128 times (0 without), with `--spec-draft-cumulative` 136 of 146 and its one-token steps 13 of 14 (0 of 14); the drafter's decodes 123 of 128 on their kept graphs (about 90 % reused without); outputs equal to the arms without (with and without the cumulative rule) | `df7_pack_rows_tap_cumulative_shape`, the stack |
 | Basalt's QSA form (piece 4) | `LLAMA_QSA_IDS=1` | this round | the same selection: with the lists sorted ascending (`LLAMA_QSA_IDS_SORT=1`, the mask path's sum order) the KLD against the mask path equals the default's against itself in every figure (one 4,096-token chunk, PPL 7.744197, max 0.000054 from the stored base); unsorted 0.0097 (96.3 % same top), the sum order alone, the same to 6 digits with 1 or 8 score windows an ubatch; greedy output at ~4.8k equal to the mask path's, with and without the DFlash2 verify; compute buffers at 512k, -ub 4096 (CPU estimate): 1,453 MiB without the ubatch fit against the mask path's 7,848 (1,560 with the fit) | `qsa_ids`, `qsa_ids_full` (no fit), `qsa_ids_df7`, the stack and `stack_mtp` without the fit, KLD at 16k |
 | The prompt as one chunk on lent buffers (piece 3) | `LLAMA_PROMPT_LEND=1` (`=host`: the CPU check) | this round | KLD on the pack, 2 chunks of 2,048, each one batch: the lent path at `-ub 512` (one chunk of 2,048 on the prompt scheduler, its buffer released and taken again for the second batch) against one piece of 2,048: mean 0.000000, max 0.000052, 100 % same top (the piece path at `-ub 512`: 0.0058, 97.2 %); the server at `-b 4096 -ub 512`: a 4,096-token batch and a 1,707-token batch each one chunk, the loan returned at the next prompt, greedy output equal to the piece path's on both requests | `qsa_ids_lend`, the stack |
 | Single-piece prompts | `-ub 8192`, `-ub 16384` | (flags) | | `qsa_ids_ub8192`, `qsa_ids_ub16384` |
@@ -2546,7 +2546,7 @@ The device-side stop rule (piece 2): Basalt has one only for its MTP chain, a co
 (`mtp_draft_cond`, `mtp_chain_keep` in `verify_kernels.cu`: step j+1 runs only while the product of the bins'
 acceptance stays above the threshold). Its DFlash2 drafter drafts the whole block in one pass and the window is cut on
 the host (`QfnSession::own_window`: `draft_keep` over the block's probabilities against `DraftCumAdapt`'s threshold),
-which `--spec-draft-cum` already does on the fork's DFlash2 path. So nothing is left to port for DFlash2. For the MTP
+which `--spec-draft-cumulative` already does on the fork's DFlash2 path. So nothing is left to port for DFlash2. For the MTP
 column the device-side stop needs a qwen4exp chain graph first (design e above); the job's `stack_mtp` step timing gives
 the draft time per cycle that sizes it.
 
@@ -2635,7 +2635,7 @@ floor), the chunk sizes the card's loan allows at depth, and the speed of both p
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see
   above).
-- **Round C:** the draft window and the device-side stop of the draft rule (the host-side rule is in: `--spec-draft-cum`),
+- **Round C:** the draft window and the device-side stop of the draft rule (the host-side rule is in: `--spec-draft-cumulative`),
   vision lending, parked conversations.
 
 ## Process notes
@@ -2720,10 +2720,10 @@ Slips, with their count:
     for each planned product with the rows it runs. CPU test `test_plan_fits`: n_ff = 192 with adjacent gate and up
     rows, on a card with only MMQ's fallback tiles (rows not a multiple of 128): the first version's check said yes for
     the 384-row product that runs; the fixed one refuses it.
-  - S3 (draft-cum observed another drafter's verdict, and windows dropped before verification): fixed. The window
-    moved into `common_mtp_cum_seq` (`common/speculative-mtp-rule.h`: begin, offer, discard, accept): `accept` with
+  - S3 (draft-cumulative observed another drafter's verdict, and windows dropped before verification): fixed. The window
+    moved into `common_mtp_cumulative_seq` (`common/speculative-mtp-rule.h`: begin, offer, discard, accept): `accept` with
     `is_other` closes the window without observing it, and the loop and the chain discard a window whose drafts fell
-    below `n_min`. CPU test `test_window` in `test-draft-cum` (a real `DraftCumAdapt`: the other drafter's verdict and
+    below `n_min`. CPU test `test_window` in `test-draft-cumulative` (a real `DraftCumAdapt`: the other drafter's verdict and
     a dropped window leave the threshold where it was; the window's own verdict moves it as before).
   - M1 (the "alloc" bucket's label): fixed. The report names the buckets as `process_ubatch` takes them: "graph reset
     and build" and "reuse check or allocation" (`can_reuse` for a reused graph, the scheduler's allocation otherwise).
@@ -2731,17 +2731,17 @@ Slips, with their count:
   - M3 (the split's "no CUDA calls" claim): right, the claim is gone. The P9 paragraph now says any of the six parts
     can make CUDA calls (allocation, inputs, the reuse check), so nsys's CUDA-call time is subtracted from all six.
   - M4 (hook rows): taken. Rows for `trade_loan(g, stream_ring0(g))` and `refill_loan(g);` (the loan's switch alone
-    passed before), the destructor's `host_t.report();`, the `begin()` reset of the draft-cum window (with S3), and the
+    passed before), the destructor's `host_t.report();`, the `begin()` reset of the draft-cumulative window (with S3), and the
     `mmqprompt` dispatch `basalt_experts_mmq(ctx, q);` (a fork-owned file, so merges do not touch it; the row costs
     nothing). The new rows pass on the branch and fail at `4f96610ea`.
-  - M5 (`--spec-draft-cum` ignored silently): both halves done. The chain half went with item 1 of this run (the chain
+  - M5 (`--spec-draft-cumulative` ignored silently): both halves done. The chain half went with item 1 of this run (the chain
     runs with the rule, cut on the host after it returns); a drafter other than draft-mtp now logs that it ignores the
     switch when the speculative state is built.
   - M6 (the shared pattern runs the private/fuse check first): no change. The result is the same and the check is
     a few comparisons per MoE chain per graph; the order of the `GGML_CUDA_BASALT_LOG` skip lines is diagnostic only.
   - M7 ("outputs stay exact"): right; the doc now says the tokens are target-verified and the texts are not
     bit-identical across window sizes (batch-size numerics at near-ties). The card's D2/D3 run shows it: the texts of
-    `auto`, `cum` and `cum_auto` differ from `fixed3`'s at temperature 0.
+    `auto`, `cumulative` and `cumulative_auto` differ from `fixed3`'s at temperature 0.
   - M8 (test coverage): stated, partly closed. The `speculative.cpp` window glue is now in a header with its own CPU
     test (S3's `test_window`); the chain's host cut has `test-mtp-chain`. The `basalt_mmqp_req` construction in the
     `.cu` is covered on the card by `MOE_BLOB` with `mmqprompt` on (130/130, and 130/130 with a 1 MiB cap, where the

@@ -24,7 +24,7 @@
 #endif
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
-#include "../src/basalt/include/basalt/core/draft_cum.hpp" // Basalt's cumulative draft rule (--spec-draft-cum)
+#include "draft-cumulative.h" // Basalt's cumulative draft rule (--spec-draft-cumulative)
 #include "speculative-mtp-rule.h" // the loop sampler's top probability from logits (chained drafts, design e)
 
 #include <algorithm>
@@ -2147,42 +2147,45 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
-    // --spec-draft-cum on a DFlash2 head: one window state per sequence (the DFlash2 bins) and the rule's use counters,
-    // printed every 256 windows, once a request and at exit (the rows a window offered to the verify, against n_max)
-    using cum2_seq = common_mtp_cum_seq<basalt::core::DraftCumAdapt>;
-    bool                  dflash2_cum = false;
-    std::vector<cum2_seq> cum2;
-    int64_t cum2_windows = 0, cum2_offered = 0, cum2_kept = 0, cum2_cut = 0, cum2_accepted = 0;
+    // --spec-draft-cumulative on a DFlash2 head: one window state per sequence (the DFlash2 bins) and the rule's use
+    // counters, printed every 256 windows, once a request and at exit (the rows a window offered to the verify, against
+    // n_max)
+    using dflash2_rule_seq = common_mtp_cumulative_seq<draft_cumulative_adapt>;
+    bool                  dflash2_cumulative = false;
+    std::vector<dflash2_rule_seq> dflash2_rules;
+    int64_t dflash2_rule_windows = 0, dflash2_rule_offered = 0, dflash2_rule_kept = 0, dflash2_rule_cut = 0;
+    int64_t dflash2_rule_accepted = 0;
 
     // the walk's draft of probability p: false when the cumulative rule ends the window before it
-    bool cum2_offer(llama_seq_id seq_id, float p) {
-        if (!dflash2_cum || seq_id < 0 || (size_t) seq_id >= cum2.size()) {
+    bool dflash2_rule_offer(llama_seq_id seq_id, float p) {
+        if (!dflash2_cumulative || seq_id < 0 || (size_t) seq_id >= dflash2_rules.size()) {
             return true;
         }
-        cum2_offered++;
-        if (!cum2[seq_id].offer(p)) {
-            cum2_cut++;
+        dflash2_rule_offered++;
+        if (!dflash2_rules[seq_id].offer(p)) {
+            dflash2_rule_cut++;
             return false;
         }
-        cum2_kept++;
+        dflash2_rule_kept++;
         return true;
     }
-    void cum2_window() {
-        if (dflash2_cum && ++cum2_windows % 256 == 0) {
-            cum2_report();
+    void dflash2_rule_window() {
+        if (dflash2_cumulative && ++dflash2_rule_windows % 256 == 0) {
+            dflash2_rule_report();
         }
     }
-    void cum2_report() const {
-        if (!dflash2_cum || cum2_windows == 0) {
+    void dflash2_rule_report() const {
+        if (!dflash2_cumulative || dflash2_rule_windows == 0) {
             return;
         }
         float th = 0.0f;
-        for (const auto & c : cum2) {
+        for (const auto & c : dflash2_rules) {
             th = std::max(th, c.adapt.th());
         }
         LOG_INF("draft-dflash2 cumulative rule: %" PRId64 " windows, %.2f drafts kept a window of %d (%" PRId64
-                " cut early), %.2f accepted a window, threshold %.3f\n", cum2_windows,
-                (double) cum2_kept / cum2_windows, params.n_max, cum2_cut, (double) cum2_accepted / cum2_windows, th);
+                " cut early), %.2f accepted a window, threshold %.3f\n", dflash2_rule_windows,
+                (double) dflash2_rule_kept / dflash2_rule_windows, params.n_max, dflash2_rule_cut,
+                (double) dflash2_rule_accepted / dflash2_rule_windows, th);
     }
 
     // --spec-draft-tap-rows (Basalt's Dflash2Drafter::kTapRows): of a text prompt, the drafter is fed only the rows at
@@ -2419,16 +2422,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
-        // --spec-draft-cum on a DFlash2 head (Basalt port, DFlash2 row e): Basalt's cumulative rule with the DFlash2 bin
-        // table (core/draft_cum.hpp, DraftCumTable::Dflash2: its acceptance over 76,100 verified DFlash2 windows) keeps
-        // draft j while the product of the bins' acceptance over drafts 0..j stays at or above the request's threshold,
-        // so a window ends where its joint chance decays instead of always verifying n_max drafts. The greedy and the
-        // sampled walk; not the beam walk (LLAMA_DFLASH2_BEAM_WIDTH)
-        dflash2_cum = is_dflash2 && this->params.draft_cum;
-        if (dflash2_cum) {
-            cum2.assign(n_seq, cum2_seq(basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Dflash2)));
-            LOG_INF("%s: draft-dflash2: Basalt's cumulative draft rule ON (the DFlash2 bins, base threshold %.3f, at most "
-                    "%d drafts a window)%s\n", __func__, basalt::core::draft_cum_base(), this->params.n_max,
+        // --spec-draft-cumulative on a DFlash2 head (Basalt port, DFlash2 row e): Basalt's cumulative rule with the
+        // DFlash2 bin table (Basalt's draft-rule header, draft_cumulative_table::Dflash2: its acceptance over 76,100
+        // verified DFlash2 windows) keeps draft j while the product of the bins' acceptance over drafts 0..j stays at
+        // or above the request's threshold, so a window ends where its joint chance decays instead of always verifying
+        // n_max drafts. The greedy and the sampled walk; not the beam walk (LLAMA_DFLASH2_BEAM_WIDTH)
+        dflash2_cumulative = is_dflash2 && this->params.draft_cumulative;
+        if (dflash2_cumulative) {
+            dflash2_rules.assign(n_seq, dflash2_rule_seq(draft_cumulative_adapt(draft_cumulative_table::Dflash2)));
+            LOG_INF("%s: draft-dflash2: Basalt's cumulative draft rule ON (the DFlash2 bins, base threshold %.3f, "
+                    "at most %d drafts a window)%s\n", __func__, draft_cumulative_base(), this->params.n_max,
                     selector_beam_width > 1 ? "; not with the beam walk, which keeps its own window" : "");
         }
         // --spec-draft-ctx-rows on a DFlash2 head (Basalt port): Basalt's context rows. The head also scores up to 1,024
@@ -2631,7 +2634,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     ~common_speculative_impl_draft_dflash() override {
         ctx_rows_report(true);
-        cum2_report();
+        dflash2_rule_report();
         tap_rows_report();
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
@@ -2789,7 +2792,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // the context rows learn the request's prompt: its latest 768 tokens the rows lack (Basalt's qfn_slots read);
         // the counters so far first, once a request
         ctx_rows_report(true);
-        cum2_report();
+        dflash2_rule_report();
         // the prompt is read: every row of the sequence is fed and copied again (its generated rows), the counters
         if (tap_rows && (size_t) seq_id < tap_from.size()) {
             if (tap_from[seq_id] > 0) {
@@ -3275,10 +3278,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 std::vector<float>   probs;
                 std::vector<int32_t> sorted_idx;
 
-                // --spec-draft-cum: a new window of this sequence
-                const bool cum_on = dflash2_cum && (size_t) seq_id < cum2.size();
-                if (cum_on) {
-                    cum2[seq_id].begin();
+                // --spec-draft-cumulative: a new window of this sequence
+                const bool cumulative_on = dflash2_cumulative && (size_t) seq_id < dflash2_rules.size();
+                if (cumulative_on) {
+                    dflash2_rules[seq_id].begin();
                 }
 
                 int32_t predecessor = 0;
@@ -3289,7 +3292,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     predecessor = (int32_t) std::distance(scores,
                             std::max_element(scores, scores + top_k));
-                    if (params.p_min > 0.0f || sample || cum_on) {
+                    if (params.p_min > 0.0f || sample || cumulative_on) {
                         // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                         probs.resize(top_k);
                         float sum = 0.0f;
@@ -3323,7 +3326,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         }
                     }
                     // the cumulative rule reads the picked draft's probability (the argmax's when greedy)
-                    if (cum_on && !cum2_offer(seq_id, probs[predecessor])) {
+                    if (cumulative_on && !dflash2_rule_offer(seq_id, probs[predecessor])) {
                         break;
                     }
                     if (sample) {
@@ -3341,12 +3344,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (sample) {
                         dp.result_q->clear();
                     }
-                    if (cum_on) {
-                        cum2[seq_id].discard(); // dropped before verification: not observed
+                    if (cumulative_on) {
+                        dflash2_rules[seq_id].discard(); // dropped before verification: not observed
                     }
                 }
-                if (cum_on && !result.empty()) {
-                    cum2_window();
+                if (cumulative_on && !result.empty()) {
+                    dflash2_rule_window();
                 }
                 if (is_dflash2) {
                     ctx_rows_count(seq_id, result);
@@ -3431,13 +3434,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
-        // --spec-draft-cum: the window's verdict moves the request's threshold (DraftCumAdapt::observe), unless it was
-        // another drafter's window (common_mtp_cum_seq::accept)
-        if (dflash2_cum && seq_id >= 0 && (size_t) seq_id < cum2.size()) {
-            if (!is_other && !cum2[seq_id].probs.empty()) {
-                cum2_accepted += std::min<int64_t>(n_accepted, (int64_t) cum2[seq_id].probs.size());
+        // --spec-draft-cumulative: the window's verdict moves the request's threshold
+        // (draft_cumulative_adapt::observe), unless it was another drafter's window (common_mtp_cumulative_seq::accept)
+        if (dflash2_cumulative && seq_id >= 0 && (size_t) seq_id < dflash2_rules.size()) {
+            if (!is_other && !dflash2_rules[seq_id].probs.empty()) {
+                dflash2_rule_accepted += std::min<int64_t>(n_accepted, (int64_t) dflash2_rules[seq_id].probs.size());
             }
-            cum2[seq_id].accept(n_accepted, is_other);
+            dflash2_rules[seq_id].accept(n_accepted, is_other);
         }
         // --spec-draft-ctx-rows: the accepted drafts only a context row could have proposed
         if (dflash2_ctx_rows && seq_id >= 0 && (size_t) seq_id < ctx_rows_draft.size()) {
@@ -3561,10 +3564,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // call to pair with, so it's stashed here until that next call fires.
     std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
 
-    // --spec-draft-cum: Basalt's per-request threshold and the probabilities of the window's drafts, per sequence
-    using cum_seq = common_mtp_cum_seq<basalt::core::DraftCumAdapt>;
-    std::vector<cum_seq> cum;
-    static cum_seq cum_fresh() { return cum_seq(basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp)); }
+    // --spec-draft-cumulative: Basalt's per-request threshold and the probabilities of the window's drafts, per
+    // sequence
+    using cumulative_seq = common_mtp_cumulative_seq<draft_cumulative_adapt>;
+    std::vector<cumulative_seq> cumulative;
+    static cumulative_seq cumulative_fresh() {
+        return cumulative_seq(draft_cumulative_adapt(draft_cumulative_table::Mtp));
+    }
 
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
@@ -3611,40 +3617,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // next step on the device, and the n draft tokens are read back once, instead of n decodes with a host sample in
     // between. Same greedy drafts and the same draft K/V as the loop below. Set in the ctor.
     bool chain_mode = false;
-    // fork (Basalt port design e): with p_min > 0 or --spec-draft-cum the chain also returns each step's top logits and
-    // is cut on the host where the loop would have stopped (draft_stops); the chain still runs all its steps (the
-    // device-side stop is the next step)
+    // fork (Basalt port design e): with p_min > 0 or --spec-draft-cumulative the chain also returns each step's top
+    // logits and is cut on the host where the loop would have stopped (draft_stops); the chain still runs all its steps
+    // (the device-side stop is the next step)
     bool chain_cut = false;
 
     // the draft sampler's top_k (also the number of logits a chain step returns for the cut)
     static constexpr int32_t k_draft_top_k = 10;
 
-    // the loop's stop rule for a draft of probability p, also the chain's cut: p_min, or with --spec-draft-cum Basalt's
-    // cumulative rule over the window's probabilities so far (draft j stays while the product over i <= j holds)
+    // the loop's stop rule for a draft of probability p, also the chain's cut: p_min, or with --spec-draft-cumulative
+    // Basalt's cumulative rule over the window's probabilities so far (draft j stays while the product over i <= j
+    // holds)
     bool draft_stops(llama_seq_id seq_id, float p) {
-        if (params.draft_cum) {
-            return !cum[seq_id].offer(p);
+        if (params.draft_cumulative) {
+            return !cumulative[seq_id].offer(p);
         }
         return p < params.p_min;
     }
 
-    // a new draft window for --spec-draft-cum (the loop and the chain)
-    void cum_window_begin() {
-        if (!params.draft_cum) {
+    // a new draft window for --spec-draft-cumulative (the loop and the chain)
+    void cumulative_window_begin() {
+        if (!params.draft_cumulative) {
             return;
         }
-        if (cum.size() != (size_t) n_seq) {
-            cum.assign(n_seq, cum_fresh());
+        if (cumulative.size() != (size_t) n_seq) {
+            cumulative.assign(n_seq, cumulative_fresh());
         }
-        for (auto & c : cum) {
+        for (auto & c : cumulative) {
             c.begin();
         }
     }
 
     // a window's drafts dropped before verification (fewer than n_min): not offered, so not observed (review K, S3)
-    void cum_discard(llama_seq_id seq_id) {
-        if (params.draft_cum && seq_id >= 0 && (size_t) seq_id < cum.size()) {
-            cum[seq_id].discard();
+    void cumulative_discard(llama_seq_id seq_id) {
+        if (params.draft_cumulative && seq_id >= 0 && (size_t) seq_id < cumulative.size()) {
+            cumulative[seq_id].discard();
         }
     }
 
@@ -3782,8 +3789,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // chained drafts: default OFF for now (B580, 2026-10-10, before the port added the per-shape graph cache
         // (mtp_chain_cache): identical drafts but -0.2..-0.8%, the chain graph rebuilt on every draft; not measured
-        // since). LLAMA_MTP_CHAIN=1 turns it on. Greedy single-sequence drafting only. p_min > 0 and --spec-draft-cum
-        // cut the chain on the host (chain_cut; Basalt port design e).
+        // since). LLAMA_MTP_CHAIN=1 turns it on. Greedy single-sequence drafting only. p_min > 0 and
+        // --spec-draft-cumulative cut the chain on the host (chain_cut; Basalt port design e).
         {
             const char *  env  = getenv("LLAMA_MTP_CHAIN");
             const int32_t sup  = llama_mtp_chain_support(ctx_dft);
@@ -3799,13 +3806,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 why = "more than one sequence";
             }
             chain_mode = why == nullptr;
-            chain_cut  = chain_mode && (this->params.p_min > 0.0f || this->params.draft_cum);
+            chain_cut  = chain_mode && (this->params.p_min > 0.0f || this->params.draft_cumulative);
             if (chain_cut) {
                 llama_set_mtp_chain_top_k(ctx_dft, k_draft_top_k);
             }
             if (chain_mode) {
                 SPC_INF("MTP chained drafts on (%s%s)\n", (sup & 2) ? "draft head" : "full head, host token lookups",
-                        !chain_cut ? "" : this->params.draft_cum ? "; cut on the host by the cumulative rule"
+                        !chain_cut ? "" : this->params.draft_cumulative ? "; cut on the host by the cumulative rule"
                                                                  : "; cut on the host by p_min");
             } else {
                 SPC_INF("MTP chained drafts off: %s\n", why);
@@ -3838,7 +3845,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         g_mtp_dt.lap(g_mtp_dt.pre);
         common_sampler_reset(smpls[0].get());
-        cum_window_begin();
+        cumulative_window_begin();
         batch.clear();
 
         // catch-up rows and the anchor exactly as the loop's first decode, then one placeholder row per later step
@@ -3878,8 +3885,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
-        // fork (Basalt port design e): with p_min or --spec-draft-cum, each step's top logits give the probability the
-        // loop's sampler would have computed, and the drafts are cut where the loop would have stopped
+        // fork (Basalt port design e): with p_min or --spec-draft-cumulative, each step's top logits give the
+        // probability the loop's sampler would have computed, and the drafts are cut where the loop would have stopped
         int32_t       k_top = 0;
         const float * top   = chain_cut ? llama_get_mtp_chain_top(ctx_dft, &k_top) : nullptr;
         if (chain_cut && top == nullptr) {
@@ -3934,9 +3941,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
-        if (params.draft_cum && seq_id >= 0 && (size_t) seq_id < cum.size()) {
+        if (params.draft_cumulative && seq_id >= 0 && (size_t) seq_id < cumulative.size()) {
             // a new request starts from the base threshold
-            cum[seq_id] = cum_fresh();
+            cumulative[seq_id] = cumulative_fresh();
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -4345,7 +4352,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto & dp = dparams[0];
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
-                cum_discard(0);
+                cumulative_discard(0);
             }
             return;
         }
@@ -4357,7 +4364,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
         std::vector<char> catchup_in_batch(n_seq, 0);
-        cum_window_begin();
+        cumulative_window_begin();
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -4491,8 +4498,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
-                // only collect very high-confidence draft tokens; with --spec-draft-cum, Basalt's cumulative rule
-                // decides instead: draft j stays while the product of the bins' acceptance rates of drafts 0..j
+                // only collect very high-confidence draft tokens; with --spec-draft-cumulative, Basalt's cumulative
+                // rule decides instead: draft j stays while the product of the bins' acceptance rates of drafts 0..j
                 // stays at or above the request's threshold (draft_stops, the chain's cut too)
                 if (draft_stops(seq_id, cur_p->data[0].p)) {
                     drafting[seq_id] = false;
@@ -4566,7 +4573,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
-                cum_discard(seq_id);
+                cumulative_discard(seq_id);
             }
         }
     }
@@ -4576,10 +4583,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
-        if (params.draft_cum && (size_t) seq_id < cum.size()) {
-            // the window's verdict moves the request's threshold (DraftCumAdapt::observe), unless the verified window
-            // was another drafter's (review of round K, S3)
-            cum[seq_id].accept(n_accepted, is_other);
+        if (params.draft_cumulative && (size_t) seq_id < cumulative.size()) {
+            // the window's verdict moves the request's threshold (draft_cumulative_adapt::observe), unless the verified
+            // window was another drafter's (review of round K, S3)
+            cumulative[seq_id].accept(n_accepted, is_other);
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
@@ -5869,14 +5876,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
     }
 
-    // --spec-draft-cum is read by the MTP drafter and a DFlash2 head (its own bin table): say so instead of ignoring it
-    // silently (a draft-dflash config whose head is not DFlash2 says so at its own load: no ON line)
-    if (params.draft.draft_cum) {
+    // --spec-draft-cumulative is read by the MTP drafter and a DFlash2 head (its own bin table): say so instead of
+    // ignoring it silently (a draft-dflash config whose head is not DFlash2 says so at its own load: no ON line)
+    if (params.draft.draft_cumulative) {
         for (const common_speculative_config & config : configs) {
             if (config.type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP && config.type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
                     config.type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
-                LOG_WRN("%s: --spec-draft-cum applies only to draft-mtp and DFlash2 heads; '%s' ignores it\n", __func__,
-                        common_speculative_type_to_str(config.type).c_str());
+                LOG_WRN("%s: --spec-draft-cumulative applies only to draft-mtp and DFlash2 heads; '%s' ignores it\n",
+                        __func__, common_speculative_type_to_str(config.type).c_str());
             }
         }
     }

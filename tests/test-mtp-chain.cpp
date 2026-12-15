@@ -11,7 +11,8 @@
 // does so right after drafting) and a number of the drafts count as accepted, so the next round's catch-up rows are
 // those positions with new trunk states. Context L drafts with one decode per draft (the loop: argmax of the logits,
 // its h_nextn row into the next decode); context C with one chain decode per round; context T the same with each
-// step's top 10 logits as an output (llama_set_mtp_chain_top_k, the host-side cut of p_min and --spec-draft-cum).
+// step's top 10 logits as an output (llama_set_mtp_chain_top_k, the host-side cut of p_min and
+// --spec-draft-cumulative).
 //
 // Checked: C's and T's drafts equal L's in every round; the probability the loop's sampler gives each draft
 // (common_mtp_top_p over the whole vocabulary) equals the one computed from T's 10 logits; C and T reuse their

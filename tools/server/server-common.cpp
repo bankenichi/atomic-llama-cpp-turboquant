@@ -2143,16 +2143,16 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
         // adding a term below half an ulp of the sum does not change the sum. while the sum is in [2^e, 2^(e+1)), e >= 0,
         // that holds for every term expf(x) with x < x_skip = (e - 24)*ln(2) - 0.01 (the margin covers the rounding of
         // x_skip and of expf), so these terms are skipped. the sum starts with the maximum (expf(0) = 1), so e >= 0.
-        float cum_sum  = 0.0f;
-        float x_skip   = -INFINITY;
-        float next_pow = 1.0f; // x_skip is updated when cum_sum reaches next_pow
-        int   e        = -1;
+        float cumulative_sum = 0.0f;
+        float x_skip         = -INFINITY;
+        float next_pow       = 1.0f; // x_skip is updated when cumulative_sum reaches next_pow
+        int   e              = -1;
 
         const auto add = [&](float logit) {
             const float x = logit - max_l;
             if (!(x < x_skip)) {
-                cum_sum += expf(x);
-                while (cum_sum >= next_pow && e < 127) {
+                cumulative_sum += expf(x);
+                while (cumulative_sum >= next_pow && e < 127) {
                     e++;
                     next_pow *= 2.0f;
                     x_skip = (float) ((e - 24) * 0.6931471805599453 - 0.01);
@@ -2194,11 +2194,11 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
         }
 
         for (auto & t : cur) {
-            t.p = expf(t.logit - max_l) / cum_sum;
+            t.p = expf(t.logit - max_l) / cumulative_sum;
         }
 
         if (tok >= 0 && tok < n_logits) {
-            *p_tok = expf(logits[tok] - max_l) / cum_sum;
+            *p_tok = expf(logits[tok] - max_l) / cumulative_sum;
         }
 
         return cur;

@@ -616,7 +616,7 @@ private:
     //   verification rows it takes, the block it drafts), which otherwise rebuild each other's graph every step;
     // - "verify": a context's decodes of up to 8 rows (a verify window) run on one graph per row count, as Basalt's
     //   verifier keeps one captured graph per window size (Verifier::exec_[T]); for a draft length that varies
-    //   (--spec-draft-cum)
+    //   (--spec-draft-cumulative)
     // Each prints its ON/OFF line at load and its uses (at the 1st, 2nd, 4th ... and at exit)
     bool                    shape_graphs_draft  = false;
     bool                    shape_graphs_verify = false;

@@ -550,16 +550,16 @@ host-upload	ggml/include/ggml-backend.h	(file)	\bggml_backend_sched_set_deferred
 host-upload	ggml/include/ggml-backend.h	(file)	\bggml_backend_sched_wait_host_uploads\b	1	required	the wait
 host-upload	src/llama-context.cpp	llama_context::sched_new	\bggml_backend_sched_set_deferred_host_uploads\b	1	required	llama's scheduler defers the wait
 host-upload	src/llama-context.cpp	llama_context::process_ubatch	\bggml_backend_sched_wait_host_uploads\b	1	required	and waits before set_inputs
-draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\]\.offer\(	1	required	the stop rule in the MTP draft loop and the chain's cut: Basalt's cumulative draft rule with --spec-draft-cum (basalt/core/draft_cum.hpp through common_mtp_cum_seq; Basalt port design e, 2026-12-13)
-draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\]\.accept\(n_accepted, is_other\)	1	required	each verified window moves the request's threshold, unless it was another drafter's (review of round K, S3)
-draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum_discard\((0|seq_id)\);	2	required	a window dropped before verification (fewer than n_min drafts, loop and chain) is not observed (review of round K, S3)
-draft-cum	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcum\[seq_id\] = cum_fresh\(\);	1	required	begin(): a new request starts from the base threshold (review of round K, M4)
-draft-cum	common/speculative.cpp	common_speculative_init	--spec-draft-cum applies only to draft-mtp	1	required	a drafter other than draft-mtp says it ignores the switch (review of round K, M5)
-draft-cum	common/common.h	common_params_speculative_draft	\bdraft_cum\b	1	required	the switch, off by default
-draft-cum	common/arg.cpp	(file)	--spec-draft-cum	1	required	the flag
-draft-cum	common/speculative.cpp	common_speculative_impl_draft_dflash	\bcum2_offer\(	2	required	the DFlash2 window: Basalt's cumulative draft rule cuts the selector's walk (--spec-draft-cum on a DFlash2 head)
-draft-cum	common/speculative.cpp	common_speculative_impl_draft_dflash	draft-dflash2 cumulative rule: 	1	required	the use counters: every 256 windows, once a request and at exit (the job checks the rule engaged)
-draft-cum	tests/CMakeLists.txt	(file)	test-draft-cum	1	required	the rule's CPU test
+draft-cumulative	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcumulative\[seq_id\]\.offer\(	1	required	the stop rule in the MTP draft loop and the chain's cut: Basalt's cumulative draft rule with --spec-draft-cumulative (through common/draft-cumulative.h and common_mtp_cumulative_seq; Basalt port design e, 2026-12-13)
+draft-cumulative	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcumulative\[seq_id\]\.accept\(n_accepted, is_other\)	1	required	each verified window moves the request's threshold, unless it was another drafter's (review of round K, S3)
+draft-cumulative	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcumulative_discard\((0|seq_id)\);	2	required	a window dropped before verification (fewer than n_min drafts, loop and chain) is not observed (review of round K, S3)
+draft-cumulative	common/speculative.cpp	common_speculative_impl_draft_mtp	\bcumulative\[seq_id\] = cumulative_fresh\(\);	1	required	begin(): a new request starts from the base threshold (review of round K, M4)
+draft-cumulative	common/speculative.cpp	common_speculative_init	--spec-draft-cumulative applies only to draft-mtp	1	required	a drafter other than draft-mtp says it ignores the switch (review of round K, M5)
+draft-cumulative	common/common.h	common_params_speculative_draft	\bdraft_cumulative\b	1	required	the switch, off by default
+draft-cumulative	common/arg.cpp	(file)	--spec-draft-cumulative	1	required	the flag
+draft-cumulative	common/speculative.cpp	common_speculative_impl_draft_dflash	\bdflash2_rule_offer\(	2	required	the DFlash2 window: Basalt's cumulative draft rule cuts the selector's walk (--spec-draft-cumulative on a DFlash2 head)
+draft-cumulative	common/speculative.cpp	common_speculative_impl_draft_dflash	draft-dflash2 cumulative rule: 	1	required	the use counters: every 256 windows, once a request and at exit (the job checks the rule engaged)
+draft-cumulative	tests/CMakeLists.txt	(file)	test-draft-cumulative	1	required	the rule's CPU test
 basalt-experts	tests/CMakeLists.txt	(file)	test-basalt-mmq-prompt	1	required	the CPU test of the MMQ prompt walk's decision, plan and scales (GGML_CUDA_BASALT_ON=mmqprompt; Basalt port design c, 2026-12-13)
 basalt-experts	tests/test-backend-ops.cpp	make_test_cases_eval	\bgguf_layout\b	1	required	test_moe_blob over a GGUF model's three expert tensors (the MMQ prompt walk's third layout)
 basalt-experts	ggml/src/ggml-cuda/basalt-experts.cu	(file)	\bbasalt_experts_mmq\(ctx, q\);	1	required	the opt-in dispatch of a prompt chunk to Basalt's MMQ walk (design c; review of round K, M4: the file is the fork's own, the row keeps the call)
@@ -588,7 +588,7 @@ mtp-nextn	src/llama-context.cpp	(file)	\bget_mtp_chain_top\b	1	required	the per-
 mtp-nextn	src/llama-cparams.h	(file)	\bmtp_chain_top_k\b	1	required	
 mtp-nextn	src/llama-graph.h	(file)	\bmtp_chain_top_k\b	1	required	the top-k output is part of the chain graph's topology (allow_reuse)
 mtp-nextn	src/llama-ext.h	(file)	\bllama_set_mtp_chain_top_k\b	1	required	
-mtp-nextn	common/speculative.cpp	common_speculative_impl_draft_mtp	\bchain_cut\b	1	required	p_min and --spec-draft-cum cut the chain on the host (Basalt port design e)
+mtp-nextn	common/speculative.cpp	common_speculative_impl_draft_mtp	\bchain_cut\b	1	required	p_min and --spec-draft-cumulative cut the chain on the host (Basalt port design e)
 mtp-nextn	common/speculative.cpp	common_speculative_impl_draft_mtp	\bdraft_stops\(	3	required	one stop rule for the loop and the chain (definition and two calls)
 mtp-nextn	tests/CMakeLists.txt	(file)	test-mtp-chain	1	required	the chain against one decode per draft, on the CPU
 mtp-nextn	tests/test-llama-archs.cpp	(file)	arch == LLM_ARCH_QWEN35 \|\|	1	required	--mtp gives qwen35 an MTP block (the chain test's model)

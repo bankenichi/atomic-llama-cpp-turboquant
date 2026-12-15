@@ -358,10 +358,10 @@ struct common_params_speculative_draft {
     // measured acceptance and times (common/speculative-auto.h), between n_min and min(auto_max, n_max). Off by
     // default: the length then depends on timing, and greedy texts can change at near-ties when it does.
     bool    auto_len = false;
-    // Basalt's cumulative draft rule (--spec-draft-cum, MTP drafts): keep draft j while the product of the bin
-    // table's acceptance rates of drafts 0..j stays at or above a per-request threshold (src/basalt/include/basalt/
-    // core/draft_cum.hpp). Off by default; with it, p_min does not stop MTP drafts.
-    bool    draft_cum = false;
+    // Basalt's cumulative draft rule (--spec-draft-cumulative, MTP drafts): keep draft j while the product of the bin
+    // table's acceptance rates of drafts 0..j stays at or above a per-request threshold (Basalt's draft-rule
+    // header, through common/draft-cumulative.h). Off by default; with it, p_min does not stop MTP drafts.
+    bool    draft_cumulative = false;
     // Basalt's DFlash2 context rows (--spec-draft-ctx-rows): a reduced-vocabulary draft head also scores up to 1,024
     // tokens the conversations used that its vocabulary lacks, from the target's head rows (llama_draft_ctx_rows_enable
     // in src/llama-ext.h). Off by default.

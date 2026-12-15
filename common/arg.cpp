@@ -4484,16 +4484,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
-        {"--spec-draft-cum"},
-        {"--no-spec-draft-cum"},
-        string_format("MTP and DFlash2 drafts: Basalt's cumulative rule picks how many drafts a window keeps (the product of "
-                      "the drafts' acceptance rates by probability bin, each drafter's own bins, against a per-request "
-                      "threshold) instead of --spec-draft-p-min (default: %s)",
-                      params.speculative.draft.draft_cum ? "enabled" : "disabled"),
+        {"--spec-draft-cumulative"},
+        {"--no-spec-draft-cumulative"},
+        string_format("MTP and DFlash2 drafts: Basalt's cumulative rule picks how many drafts a window keeps (the "
+                      "product of the drafts' acceptance rates by probability bin, each drafter's own bins, against a "
+                      "per-request threshold) instead of --spec-draft-p-min (default: %s)",
+                      params.speculative.draft.draft_cumulative ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
-            params.speculative.draft.draft_cum = value;
+            params.speculative.draft.draft_cumulative = value;
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CUM"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CUMULATIVE"));
     add_opt(common_arg(
         {"--spec-draft-ctx-rows"},
         {"--no-spec-draft-ctx-rows"},

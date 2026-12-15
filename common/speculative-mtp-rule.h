@@ -32,17 +32,17 @@ inline float common_mtp_top_p(const float * logits, int n, int k) {
     return p;
 }
 
-// One sequence's --spec-draft-cum window (Basalt's DraftCumAdapt, basalt/core/draft_cum.hpp, which the includer brings
-// in): the probabilities of the drafts this window kept and the request's threshold. Review of round K, S3: a verdict
-// moves the threshold only when it is about these drafts. With several drafters the server verifies one drafter's
-// window and calls accept on the others with is_other set and that drafter's count; and a window whose drafts were
-// dropped before verification (fewer than n_min) was never offered. Neither may reach observe.
+// One sequence's --spec-draft-cumulative window (Basalt's draft_cumulative_adapt through common/draft-cumulative.h,
+// which the includer brings in): the probabilities of the drafts this window kept and the request's threshold. Review
+// of round K, S3: a verdict moves the threshold only when it is about these drafts. With several drafters the server
+// verifies one drafter's window and calls accept on the others with is_other set and that drafter's count; and a window
+// whose drafts were dropped before verification (fewer than n_min) was never offered. Neither may reach observe.
 template <typename Adapt>
-struct common_mtp_cum_seq {
+struct common_mtp_cumulative_seq {
     Adapt              adapt;
     std::vector<float> probs;
 
-    explicit common_mtp_cum_seq(Adapt a) : adapt(a) {}
+    explicit common_mtp_cumulative_seq(Adapt a) : adapt(a) {}
 
     // a new window
     void begin() { probs.clear(); }
