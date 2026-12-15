@@ -2539,6 +2539,14 @@ the default one switch at a time, then stack; every arm carries a DFlash2 column
 | Verify window up to 8 as kept graphs (shape graphs) | `LLAMA_SHAPE_GRAPHS=draft,verify` | this round | the drafter as in the job, 160 tokens: the target's verify graphs reused 122 of 128 times (0 without), with `--spec-draft-cum` 136 of 146 and its one-token steps 13 of 14 (0 of 14); the drafter's decodes 123 of 128 on their kept graphs (about 90 % reused without); outputs equal to the arms without (with and without the cumulative rule) | `df7_pack_rows_tap_cum_shape`, the stack |
 | Basalt's QSA form (piece 4) | `LLAMA_QSA_IDS=1` | this round | the same selection: with the lists sorted ascending (`LLAMA_QSA_IDS_SORT=1`, the mask path's sum order) the KLD against the mask path equals the default's against itself in every figure (one 4,096-token chunk, PPL 7.744197, max 0.000054 from the stored base); unsorted 0.0097 (96.3 % same top), the sum order alone, the same to 6 digits with 1 or 8 score windows an ubatch; greedy output at ~4.8k equal to the mask path's, with and without the DFlash2 verify; compute buffers at 512k, -ub 4096 (CPU estimate): 1,453 MiB without the ubatch fit against the mask path's 7,848 (1,560 with the fit) | `qsa_ids`, `qsa_ids_full` (no fit), `qsa_ids_df7`, the stack and `stack_mtp` without the fit, KLD at 16k |
 
+The device-side stop rule (piece 2): Basalt has one only for its MTP chain, a conditional graph node per chain step
+(`mtp_draft_cond`, `mtp_chain_keep` in `verify_kernels.cu`: step j+1 runs only while the product of the bins'
+acceptance stays above the threshold). Its DFlash2 drafter drafts the whole block in one pass and the window is cut on
+the host (`QfnSession::own_window`: `draft_keep` over the block's probabilities against `DraftCumAdapt`'s threshold),
+which `--spec-draft-cum` already does on the fork's DFlash2 path. So nothing is left to port for DFlash2. For the MTP
+column the device-side stop needs a qwen4exp chain graph first (design e above); the job's `stack_mtp` step timing gives
+the draft time per cycle that sizes it.
+
 Piece 4 before piece 3: the prompt chunk's buffers can be sized by the chunk alone only once no QSA tensor grows with
 the cells, so the sparse QSA form went first. What the fork's QSA layers held at 512k for a 4,096-token ubatch: the
 host pool mask [n_pool, n_tokens] F16 (1 GiB, filled and uploaded each ubatch), the scores [n_pool, n_tokens] F32
