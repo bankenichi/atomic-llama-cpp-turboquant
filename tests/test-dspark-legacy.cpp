@@ -104,6 +104,26 @@ static void test_draft_window() {
                 state, 0, 1, capacity, reserve, chunk, plan) && plan.reset,
             "position-zero rebuild did not reset the private window");
 
+    // --spec-draft-tap-rows: a target that resumes before the filled window or past its end restarts the window
+    // there (prepare_window empties it); in the window, at its end, an empty window and position zero do not
+    {
+        const common_speculative_draft_window_state filled = { 1024, 3000 };
+        require(common_speculative_draft_window_tap_restart(filled, 1000), "a rewind past the window kept it");
+        require(common_speculative_draft_window_tap_restart(filled, 4025), "a forward gap kept the window");
+        require(!common_speculative_draft_window_tap_restart(filled, 2000), "a resume in the window restarted it");
+        require(!common_speculative_draft_window_tap_restart(filled, 4024), "a resume at the window's end restarted it");
+        require(!common_speculative_draft_window_tap_restart(filled, 0), "position zero restarted the window here");
+        require(!common_speculative_draft_window_tap_restart(common_speculative_draft_window_state{}, 4025),
+                "an empty window was restarted");
+        // the forward gap fails to map while the window is kept, and maps at the resume once it is emptied
+        require(!common_speculative_draft_window_plan_make(filled, 4025, 8, capacity, reserve, chunk, plan),
+                "a forward gap mapped into the filled window");
+        require(common_speculative_draft_window_plan_make(
+                    common_speculative_draft_window_state{}, 4025, 8, capacity, reserve, chunk, plan) &&
+                    plan.reset && plan.origin == 4025 && plan.local_begin == 0 && plan.local_end == 8,
+                "the emptied window did not start at the forward resume");
+    }
+
     // an empty window (a discarded checkpoint) starts where the target resumes, forward or back
     {
         common_speculative_draft_window_state empty;

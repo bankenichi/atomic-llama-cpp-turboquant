@@ -141,6 +141,13 @@ bool common_speculative_draft_window_plan_make(
         common_speculative_draft_window_plan & plan,
         llama_pos keep_max = -1);
 
+// --spec-draft-tap-rows: true when a target span starting at target_begin cannot extend the sequence's
+// filled window (it resumes before the window or past its end) and the window restarts there; an empty
+// window and a position-zero rebuild are left to plan_make
+bool common_speculative_draft_window_tap_restart(
+        const common_speculative_draft_window_state & state,
+        llama_pos target_begin);
+
 // Test hook: the private draft-window capacity (positions per sequence) of the DFlash/DSpark
 // implementation in spec, or 0 if spec has none.
 llama_pos common_speculative_draft_window_capacity(const common_speculative * spec);

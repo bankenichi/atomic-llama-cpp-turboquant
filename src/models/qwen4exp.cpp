@@ -2085,7 +2085,16 @@ std::vector<int32_t> llama_model_qwen4exp::take_unread(const std::vector<int32_t
             need.push_back(r);
         }
     }
-    pf_rows.clear();
+    // the entries of rows this input did not ask for stay listed: the server lists the next prompt batch's rows before
+    // this batch decodes (round L review N2); a list never taken (a request that ended first) goes past 1M entries
+    const std::unordered_set<int32_t> asked(idx.begin(), idx.end());
+    size_t kept = 0;
+    for (const auto & e : pf_rows) {
+        if (asked.count(e.first) == 0) {
+            pf_rows[kept++] = e;
+        }
+    }
+    pf_rows.resize(kept > (1u << 20) ? 0 : kept);
     return need;
 }
 

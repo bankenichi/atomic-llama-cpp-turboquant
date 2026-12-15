@@ -2759,8 +2759,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_pos n_positions,
             common_speculative_draft_window_plan & plan) {
         // --spec-draft-tap-rows: a target that resumes before the window (a rewind past it) restarts the window there,
-        // as Basalt's forget_before starts a copied slot's drafter at the copied position; the target is not re-read
-        if (tap_rows && windows[seq_id].next > 0 && target_begin > 0 && target_begin < windows[seq_id].origin) {
+        // as Basalt's forget_before starts a copied slot's drafter at the copied position; the target is not re-read.
+        // One that resumes past the window's end (a cached prefix longer than the window, which can_reuse_prefix
+        // accepts with tap rows) restarts it there too, as an empty window does; before, the span could not be mapped
+        // and the drafter was off for the request
+        if (tap_rows && common_speculative_draft_window_tap_restart(windows[seq_id], target_begin)) {
             tap_reset_window(seq_id);
         }
         if (!common_speculative_draft_window_plan_make(
@@ -5705,6 +5708,15 @@ common_speculative_output_limits common_speculative_get_output_limits(
         /* .total   = */ (int32_t) std::min<int64_t>(n_batch, total),
         /* .per_seq = */ (int32_t) std::min<int64_t>(n_batch, per_seq),
     };
+}
+
+bool common_speculative_draft_window_tap_restart(
+        const common_speculative_draft_window_state & state,
+        llama_pos target_begin) {
+    if (state.next <= 0 || target_begin <= 0) {
+        return false;
+    }
+    return target_begin < state.origin || (int64_t) target_begin > (int64_t) state.origin + state.next;
 }
 
 bool common_speculative_draft_window_plan_make(

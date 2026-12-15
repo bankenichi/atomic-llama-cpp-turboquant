@@ -294,6 +294,10 @@ llama_context::llama_context(
                 fprintf(stderr, "llama_context: QSA selected-cell attention OFF (%s)\n", off);
                 fflush(stderr);
             }
+        } else if (model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0) {
+            // the OFF line where the switch applies (round L review M1)
+            fprintf(stderr, "llama_context: QSA selected-cell attention OFF (LLAMA_QSA_IDS unset: the mask path)\n");
+            fflush(stderr);
         }
     }
     cparams.rope_scaling_type = params.rope_scaling_type;
@@ -515,6 +519,11 @@ llama_context::llama_context(
                 "ON (decode calls of up to 8 tokens: one graph per row count)" :
                 dflash || mtp ? "OFF (a drafter's context)" : "OFF (graph reuse is disabled)");
         }
+    } else if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        // the OFF line where the switch applies (round L review M1): a DFlash drafter's decodes, a target's verify
+        fprintf(stderr, "llama_context: shape graphs: %s OFF (LLAMA_SHAPE_GRAPHS unset)\n",
+            model.arch == LLM_ARCH_DFLASH ? "draft" : "verify");
+        fflush(stderr);
     }
 
     // fork (round L piece 3): LLAMA_PROMPT_LEND=1 (the expert cache lends a prompt batch its buffers) or =host (the CPU
@@ -531,6 +540,18 @@ llama_context::llama_context(
         fprintf(stderr, "llama_context: PLE read-ahead: %s\n", can ?
             "ON (a prompt batch's next ubatch, and the next prompt batch from the server, read in the background)" :
             "OFF (the model has no per-layer table read from its mapping)");
+        fflush(stderr);
+    } else if (model.per_layer_tok_embd != nullptr && model.can_prefetch.count(model.per_layer_tok_embd) > 0) {
+        // the OFF line where the switch applies (round L review M1)
+        fprintf(stderr, "llama_context: PLE read-ahead: OFF (LLAMA_PLE_AHEAD unset)\n");
+        fflush(stderr);
+    }
+
+    // fork (round L piece 3): LLAMA_PROMPT_BATCH_LINE=1 prints a line for each prompt batch above 64 tokens (see
+    // pb_line in decode); a measurement's output, off by default (round L review S1)
+    if (const char * e = getenv("LLAMA_PROMPT_BATCH_LINE"); e != nullptr && atoi(e) != 0) {
+        pb_line_on = true;
+        fprintf(stderr, "llama_context: prompt batch lines: ON (LLAMA_PROMPT_BATCH_LINE)\n");
         fflush(stderr);
     }
 
@@ -2786,6 +2807,13 @@ void llama_context::pp_setup(const llama_memory_context_i * mctx) {
     pp_return();
     pp_e = {};
     if (!pp_lend_on) {
+        // the OFF line where the cache could lend (round L review M1)
+        if (!pp_said && moe_cache && moe_cache->pp_buft() != nullptr && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+                model.arch != LLM_ARCH_DFLASH) {
+            pp_said = true;
+            fprintf(stderr, "llama_context: prompt on lent buffers: OFF (LLAMA_PROMPT_LEND unset)\n");
+            fflush(stderr);
+        }
         return;
     }
     const char * why = nullptr;
@@ -2917,6 +2945,11 @@ void llama_context::pp_return() {
     pp_returns++;
     if (!pp_lend_host && moe_cache) {
         moe_cache->pp_end();
+    }
+    // the counter line at the 1st, 2nd, 4th, ... return too: the batches' line came before a prompt's return, and a
+    // server stopped by a signal prints no line at exit (the 512k job's lent arm read 0 returns)
+    if ((pp_returns & (pp_returns - 1)) == 0) {
+        pp_report(false);
     }
 }
 
@@ -3141,7 +3174,9 @@ bool llama_context::draft_ctx_rows_enable() {
         }
     }
     if (why != nullptr) {
-        LLAMA_LOG_WARN("%s: draft context rows OFF: %s\n", __func__, why);
+        // the server drops the library's info lines: the switch's lines go to stderr
+        fprintf(stderr, "%s: draft context rows OFF: %s\n", __func__, why);
+        fflush(stderr);
         return false;
     }
 
@@ -3153,9 +3188,15 @@ bool llama_context::draft_ctx_rows_enable() {
     draft_ctx_rows_at = -1;
     draft_ctx_rows_form();
     sched_need_reserve = true;
-    LLAMA_LOG_INFO("%s: draft context rows ON: %lld rows (%lld a prompt at most) beside %zu listed tokens, from the "
-            "target's head (%s)\n", __func__, (long long) basalt::core::Dflash2CtxRows::kRows,
-            (long long) basalt::core::Dflash2CtxRows::kPromptRows, listed.size(), ggml_type_name(head->type));
+    // the listed tokens score on the drafter's own head when it ships one (a reduced vocabulary does; a pack's drafter
+    // carries the target's int8 rows of its vocabulary, copied at load), the context rows on the target's head; Basalt's
+    // Dflash2Drafter reads both from the target's int8 head. The line names both heads (round L review M3)
+    fprintf(stderr, "%s: draft context rows ON: %lld rows (%lld a prompt at most) beside %zu listed tokens; the listed "
+            "tokens score on %s (%s), the context rows on the target's head (%s)\n", __func__,
+            (long long) basalt::core::Dflash2CtxRows::kRows, (long long) basalt::core::Dflash2CtxRows::kPromptRows,
+            listed.size(), model.output != nullptr ? "the drafter's own head" : "the target's head",
+            ggml_type_name(model.output != nullptr ? model.output->type : head->type), ggml_type_name(head->type));
+    fflush(stderr);
     return true;
 }
 
@@ -4034,15 +4075,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool host_one = batch_inp.tokens.size() == 1;
     const int64_t t_d0 = host_on ? ggml_time_us() : 0;
 
-    // fork (round L piece 3): a prompt batch's line on stderr (above 64 tokens): the graphs built (each one an allocator
-    // run) and reused, the host time outside the compute calls and in them, the chunks on lent buffers
+    // fork (round L piece 3, LLAMA_PROMPT_BATCH_LINE=1): a prompt batch's line on stderr (above 64 tokens): the graphs
+    // built (each one an allocator run) and reused, the host time outside the compute calls and in them, the chunks on
+    // lent buffers
     struct pb_line {
         llama_context & ctx;
         size_t  n_tok;
         int64_t t0, built0, comp0, chunks0;
         int32_t reused0;
         ~pb_line() {
-            if (n_tok <= 64) {
+            if (!ctx.pb_line_on || n_tok <= 64) {
                 return;
             }
             const double comp = (ctx.t_compute_us - comp0) / 1000.0;

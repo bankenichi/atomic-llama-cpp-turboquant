@@ -2944,7 +2944,8 @@ struct llama_moe_cache::impl {
         fprintf(stderr, "%s: the loan's trades and refill (LLAMA_MOE_CACHE_LOAN_REFILL): %s\n", __func__,
             loan_refill ? "ON (before a lend the experts used lately trade places out of its slots, and the slots are "
                           "refilled when the prompt's loan returns)"
-                        : "OFF (a ring's lend gives its slots back empty; the lent prompt path refills them)");
+                        : "OFF (a ring's lend gives its slots back empty; with LLAMA_PROMPT_LEND the lent prompt "
+                          "path refills them, without trades)");
         fflush(stderr);
         if (const char * e = getenv("LLAMA_MOE_STREAM_INPLACE"); e == nullptr || strcmp(e, "0") != 0) {
             init_stream_inplace();

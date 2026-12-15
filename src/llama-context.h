@@ -663,6 +663,8 @@ private:
     bool                       ple_ahead    = false;
     int64_t                    ple_ahead_n[2] = { 0, 0 };
     void                       ple_ahead_report(bool at_exit) const;
+    // fork (round L piece 3, LLAMA_PROMPT_BATCH_LINE=1): a line for each prompt batch above 64 tokens (decode's pb_line)
+    bool                       pb_line_on   = false;
     uint32_t                mtp_chain_n_out = 0;
     // fork (Basalt port design e): the last chain decode's top logits per step (llama_set_mtp_chain_top_k), read back
     // asynchronously with the ids; mtp_chain_top_k_out values per step, 0 when the chain produced none

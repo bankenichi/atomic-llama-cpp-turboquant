@@ -854,6 +854,9 @@ draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	tap_f
 draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	Basalt's tap rows %s	1	required	the switch with its ON/OFF line (on only when every drafter layer attends at most 2048 positions)
 draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	draft-dflash tap rows: 	1	required	the use counters: prompts, rows not fed, rows not copied, windows restarted
 draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	tap_rows \|\| target_pos == 0	1	required	a cached prefix that ends before the window is reused: the window restarts there (Basalt's forget_before) instead of a full target re-read
+draft-tap-rows	common/speculative.cpp	common_speculative_impl_draft_dflash	common_speculative_draft_window_tap_restart\(windows\[seq_id\]	1	required	prepare_window restarts a filled window a span resumes before or past (a forward gap no longer turns the drafter off)
+draft-tap-rows	common/speculative.cpp	(file)	bool common_speculative_draft_window_tap_restart\(	1	required	the restart rule: before the window or past its end, not an empty window or position zero
+draft-tap-rows	common/speculative.h	(file)	\bcommon_speculative_draft_window_tap_restart\b	1	required	the API, tested by test-dspark-legacy
 draft-tap-rows	common/speculative.cpp	(file)	void common_speculative_prompt_end\(	1	required	the prompt's last position reaches the drafters (none beside EAGLE3, which reads every row)
 draft-tap-rows	common/speculative.h	(file)	\bcommon_speculative_prompt_end\b	1	required	the API
 draft-tap-rows	common/common.h	common_params_speculative_draft	\bdraft_tap_rows\b	1	required	the switch, off by default
@@ -905,6 +908,7 @@ prompt-lend	src/llama-context.cpp	llama_context::~llama_context	\bpp_report\(tru
 prompt-lend	src/llama-context.h	(file)	\bmtp_chain_entry\s+pp_e;	1	required	the prompt scheduler's entry
 prompt-lend	src/llama-context.cpp	llama_context::decode	\bstruct pb_line\b	1	required	a prompt batch's line: graphs built (each an allocator run), reused, host ms outside the compute calls, chunks on lent buffers
 prompt-lend	src/llama-context.cpp	llama_context::process_ubatch	\bn_built\+\+	1	required	a graph built and allocated, counted for the prompt batch's line
+prompt-lend	src/llama-context.cpp	llama_context::decode	!ctx\.pb_line_on \|\| n_tok <= 64	1	required	the prompt batch's line only under LLAMA_PROMPT_BATCH_LINE=1 (off by default, its ON line in the constructor)
 prompt-lend	src/llama-context.cpp	llama_context::process_ubatch	\bt_compute_us \+=	1	required	the compute call's time, for the host time outside it
 ple-ahead	src/llama-context.cpp	llama_context::llama_context	\"LLAMA_PLE_AHEAD\"	1	required	the switch, ON only when the per-layer table is read from the mapping
 ple-ahead	src/llama-context.cpp	llama_context::process_ubatch	\bmodel\.prefetch_next\(\*next,	1	required	the next ubatch's table rows read in the background while this one computes (the piece order)

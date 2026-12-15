@@ -72,13 +72,13 @@ void llama_crash_where(HANDLE proc, DWORD64 pc, int i) {
 
 volatile LONG llama_crash_n = 0;
 
-// first chance (a vectored handler: another component's unhandled-exception filter or handler cannot hide it); the
-// first four are printed, an exception some code expects and handles is printed too, so the last one before the end
-// is the one that counts
+// first chance (a vectored handler: another component's unhandled-exception filter or handler cannot hide it); an
+// exception some code expects and handles is printed too, so the last trace before the end is the one that counts,
+// and the first 16 are printed (a process that takes more handled ones loses the crash's trace: raise it then)
 LONG WINAPI llama_crash_filter(EXCEPTION_POINTERS * ep) {
     const DWORD  code = ep->ExceptionRecord->ExceptionCode;
     const char * name = llama_crash_code_name(code);
-    if (name == nullptr || InterlockedIncrement(&llama_crash_n) > 4) {
+    if (name == nullptr || InterlockedIncrement(&llama_crash_n) > 16) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     fprintf(stderr, "llama crash trace: %s (0x%08lx) at %p, thread %lu\n", name, (unsigned long) code,
@@ -90,6 +90,9 @@ LONG WINAPI llama_crash_filter(EXCEPTION_POINTERS * ep) {
                 (unsigned long long) ep->ExceptionRecord->ExceptionInformation[1]);
     }
     fflush(stderr);
+    if (code == EXCEPTION_STACK_OVERFLOW) {
+        return EXCEPTION_CONTINUE_SEARCH; // no stack left to walk with: the address above is the trace
+    }
 
     HANDLE proc = GetCurrentProcess();
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
@@ -118,6 +121,7 @@ LONG WINAPI llama_crash_filter(EXCEPTION_POINTERS * ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// a static initializer: the shared library runs it at load (the fork's builds); a static build may drop this object
 struct llama_crash_trace_init {
     llama_crash_trace_init() {
         const char * e = getenv("LLAMA_CRASH_TRACE");

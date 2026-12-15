@@ -467,12 +467,24 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
             return false;
         }
         n_guard_regrows = n_guard_yields;
+        const int64_t grown = cache->elastic_live();
+        // as settle(): the slots mapped again are refilled, and what the refill allocates on the device comes out of
+        // the room read before it; the cache gives that back now, not at the next check (round L review S2)
+        char gave[96] = "";
+        if (room() < 0) {
+            const long long short_mib = (long long) (-room() >> 20);
+            if (!give_to_reserve(e)) {
+                return false;
+            }
+            snprintf(gave, sizeof(gave), ", the refill took %lld MiB of the reserve: %lld slots kept", short_mib,
+                (long long) cache->elastic_live());
+        }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ms_moves += ms;
         LLAMA_ELASTIC_LOG("guard: VRAM: %lld MiB free, %lld MiB above the %lld MiB reserve: the expert cache takes %lld -> "
-            "%lld slots (%.0f MiB) back, in %.1f ms\n", (long long) ((r + reserve) >> 20), (long long) (r >> 20),
-            (long long) (reserve >> 20), (long long) before, (long long) cache->elastic_live(),
-            ((int64_t) cache->elastic_mapped() - mapped)/1048576.0, ms);
+            "%lld slots (%.0f MiB) back%s, in %.1f ms\n", (long long) ((r + reserve) >> 20), (long long) (r >> 20),
+            (long long) (reserve >> 20), (long long) before, (long long) grown,
+            ((int64_t) cache->elastic_mapped() - mapped)/1048576.0, gave, ms);
     }
     return true;
 }
