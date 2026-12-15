@@ -4837,9 +4837,9 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_alloc(ggml_backend_buffer
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, ggml_cuda_elastic_reserved(e));
 }
 
-// fork (round L piece 3, the prompt on lent buffers): a buffer of type buft (a CUDA buffer type, or a copy of one's
-// interface and context) over size bytes of device memory at ptr that someone else owns and keeps until the buffer is
-// freed; the caller orders the memory's other uses
+// fork (round L piece 3, the prompt on lent buffers): a buffer of type buft (the device's CUDA buffer type) over size
+// bytes of device memory at ptr that someone else owns and keeps until the buffer is freed; the caller orders the
+// memory's other uses
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_from_device_ptr(ggml_backend_buffer_type_t buft, void * ptr, size_t size) {
     if (!ggml_backend_buft_is_cuda(buft) || ptr == nullptr) {
         return nullptr;

@@ -887,6 +887,7 @@ prompt-lend	ggml/include/ggml-backend.h	(file)	\bggml_backend_sched_release_buff
 prompt-lend	ggml/include/ggml-backend.h	(file)	\bggml_backend_lend_buft_new\(	1	required	a buffer type that allocates through a lender (the expert cache's slots below the ring), declared
 prompt-lend	ggml/src/ggml-backend.cpp	ggml_backend_sched_release_buffers	\bggml_gallocr_release_buffers\(	1	required	the scheduler's release goes to its allocator, without a device wait
 prompt-lend	ggml/src/ggml-backend.cpp	(file)	\bggml_backend_lend_buft_alloc_buffer\b	2	required	the lending type's allocation: lend, wrap, else the base type allocates
+prompt-lend	ggml/src/ggml-backend.cpp	(file)	\bl->wrap\(l->base,	1	required	the lent memory gets a buffer of the base type: the CUDA async copies assert the device's own type (the card smoke stopped on it)
 prompt-lend	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_buffer_from_device_ptr\"	1	required	a CUDA buffer over device memory it does not own (the lent slots)
 prompt-lend	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	if \(borrowed\)	1	required	freeing a borrowed buffer gives nothing back to the driver
 prompt-lend	src/llama-context.cpp	llama_context::llama_context	\"LLAMA_PROMPT_LEND\"	1	required	the switch (1: the expert cache lends, host: the CPU check)

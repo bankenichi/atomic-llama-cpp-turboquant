@@ -2588,6 +2588,16 @@ DFlash2 from the pack against drafting off, the QSA ids' KLD at 16k). What it fo
   prints once a request and at exit as well.
 - The KLD runs' MoE cache went from 8,000 to 6,000 MiB: at 8,000 the 16k pass spilled the CUDA pool into system memory
   (59 s a pass; 13 s at 6,000).
+- Piece 3's lent path stopped on its first chunk, in the server and in the lent KLD run alike
+  (`GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(device))` in the CUDA async tensor copy). The lending
+  type wrapped the borrowed memory in a buffer of its own type, so every check that compares a buffer's type with the
+  device's failed: the CUDA set, get and 2d async copies assert it, and the scheduler's input uploads compare it with
+  the default type (they would have copied synchronously without a word). The wrapped buffer now has the base type;
+  the lending type only decides where the allocator's memory comes from. Not CPU-checkable: the host lend has no
+  async copies and the CPU backend compares no types. Before the stop, the same smoke: the cell-ids arm loaded at
+  1,353 MiB free and the lent one at 1,027 (reserve 1,024); the lent path's ON line gave chunks of up to 16,384
+  tokens (the CUDA buffer 97.2 MiB + 0.3084 MiB a token, measured over 524,288 cells: 5,150 MiB at 16,384); the
+  piece path's 8k KLD against one piece of 8,192 was 0.0157 (94.9 % the same top token).
 
 ### Round L, piece 3: the prompt as one chunk on lent buffers
 

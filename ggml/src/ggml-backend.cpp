@@ -3088,7 +3088,9 @@ static ggml_backend_buffer_t ggml_backend_lend_buft_alloc_buffer(ggml_backend_bu
     ggml_backend_lend_buft * l = (ggml_backend_lend_buft *) buft;
     void * ptr = l->lend != nullptr ? l->lend(l->user_data, size) : nullptr;
     if (ptr != nullptr && l->wrap != nullptr) {
-        if (ggml_backend_buffer_t buf = l->wrap(buft, ptr, size)) {
+        // of type base: the CUDA backend's async copies assert their buffer's type is the device's own, and the
+        // scheduler's input uploads compare it with the default type (the card smoke stopped on the first)
+        if (ggml_backend_buffer_t buf = l->wrap(l->base, ptr, size)) {
             return buf;
         }
     }
